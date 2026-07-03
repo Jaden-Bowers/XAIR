@@ -17,6 +17,14 @@ typedef enum {
 #define XAIR_BINARY_PERM_WRITE 2u
 #define XAIR_BINARY_PERM_EXEC 4u
 
+#define XAIR_BINARY_SYMBOL_FUNCTION 1u
+#define XAIR_BINARY_SYMBOL_EXPORT 2u
+#define XAIR_BINARY_SYMBOL_IMPORT 4u
+#define XAIR_BINARY_SYMBOL_UNWIND 8u
+#define XAIR_BINARY_SYMBOL_INIT 16u
+#define XAIR_BINARY_SYMBOL_EXTERNAL 32u
+#define XAIR_BINARY_SYMBOL_DYNAMIC 64u
+
 typedef struct {
     uint64_t va;
     uint64_t mem_size;
@@ -28,12 +36,22 @@ typedef struct {
 } xair_binary_segment;
 
 typedef struct {
+    uint64_t va;
+    uint64_t size;
+    uint32_t flags;
+    uint32_t section_id;
+    char name[64];
+} xair_binary_symbol;
+
+typedef struct {
     xair_binary_format format;
     xair_arch arch;
     uint64_t entry;
     uint64_t image_base;
     xair_binary_segment *segments;
     size_t segment_count;
+    xair_binary_symbol *symbols;
+    size_t symbol_count;
 } xair_binary_view;
 
 typedef struct {

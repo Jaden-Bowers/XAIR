@@ -8,7 +8,7 @@ typed SSA values, byte-addressed memory, explicit memory versions, lazy flag
 summaries, and no opaque helper calls in optimized hot paths.
 
 Current status: binary-to-IR frontend prototype with raw byte, PE, and ELF
-entry lifting paths.
+entry lifting paths plus loader metadata for CFG root discovery.
 
 IR version: XAIR v0.1.0.
 
@@ -21,6 +21,8 @@ Implemented pieces:
   instruction subset.
 - `xair_lift_raw` tool for lifting raw byte blobs into XAIR text.
 - `xair_lift_bin` tool for lifting the entry block from PE and ELF binaries.
+- `xair_binary_view` metadata for PE exports, PE imports, PE x64 unwind
+  starts, PE TLS callbacks, ELF function symbols, and ELF init arrays.
 - `xair_bench_lift` tool for in-process lift timing over benchmark cases.
 
 ## Design Boundary
@@ -58,11 +60,14 @@ The x86 lifter consumes a decoder backend interface. The current backend is the
 private `x86_stub` decoder for x86-32 and x86-64, and future Zydis, XED, or
 generated-table decoders can be added without rewriting the lifter.
 
-The binary loader recognizes PE32, PE32+, ELF32, and ELF64 for x86 targets. It
-copies the executable section or load segment containing the requested entry
-address and lifts one basic block from that image slice. This is intentionally
-not a full operating-system loader: relocations, imports, TLS, and full process
-memory layout belong in the later CFG and execution layers.
+The binary loader recognizes PE32, PE32+, ELF32, and ELF64 for x86 targets. The
+legacy `xair_binary_load_path` path copies the executable section or load
+segment containing the requested entry address and lifts one basic block from
+that image slice. The newer `xair_binary_view_load_path` path exposes loaded
+segments plus bounded metadata for function-root discovery. This is
+intentionally not a full operating-system loader: relocation application,
+import binding, and full process memory layout belong in the later CFG and
+execution layers.
 
 For benchmark harnesses, XAIR exposes `xair_module_fingerprint`, JSON output
 from `xair_lift_raw --json`, and a small corpus runner named `xair_case_run`.
