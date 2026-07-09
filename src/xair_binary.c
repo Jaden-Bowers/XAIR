@@ -821,6 +821,152 @@ static xair_status parse_elf_init_array(
     return XAIR_OK;
 }
 
+static const char *elf_symbol_name_for_index(
+    const uint8_t *bytes,
+    size_t size,
+    const xair_elf_section_record *sections,
+    size_t section_count,
+    size_t sym_index,
+    uint64_t symbol_index,
+    size_t ptr_width,
+    uint16_t *out_shndx) {
+    const xair_elf_section_record *symtab;
+    const xair_elf_section_record *strtab;
+    size_t entsize;
+    size_t symbol_i;
+    size_t off;
+    uint32_t name_off;
+
+    if (sym_index >= section_count || out_shndx == NULL ||
+        symbol_index > (uint64_t)SIZE_MAX) {
+        return NULL;
+    }
+    symtab = &sections[sym_index];
+    if (symtab->link >= section_count || symtab->offset > (uint64_t)SIZE_MAX ||
+        symtab->size > (uint64_t)SIZE_MAX) {
+        return NULL;
+    }
+    strtab = &sections[symtab->link];
+    if (strtab->offset > (uint64_t)SIZE_MAX || strtab->size > (uint64_t)SIZE_MAX ||
+        !range_ok(size, (size_t)strtab->offset, (size_t)strtab->size)) {
+        return NULL;
+    }
+    entsize = (size_t)symtab->entry_size;
+    if (entsize == 0) {
+        entsize = ptr_width == 8u ? 24u : 16u;
+    }
+    symbol_i = (size_t)symbol_index;
+    if (entsize == 0 || symbol_i > (size_t)UINT32_MAX ||
+        symbol_i > (size_t)SIZE_MAX / entsize ||
+        symtab->offset > (uint64_t)SIZE_MAX ||
+        !range_ok(size, (size_t)symtab->offset, (size_t)symtab->size)) {
+        return NULL;
+    }
+    off = (size_t)symtab->offset + symbol_i * entsize;
+    if (ptr_width == 8u) {
+        if (!range_ok(size, off, 24u)) {
+            return NULL;
+        }
+        name_off = read_le32(bytes, off);
+        *out_shndx = read_le16(bytes, off + 6u);
+    } else {
+        if (!range_ok(size, off, 16u)) {
+            return NULL;
+        }
+        name_off = read_le32(bytes, off);
+        *out_shndx = read_le16(bytes, off + 14u);
+    }
+    if ((uint64_t)name_off >= strtab->size) {
+        return NULL;
+    }
+    return bounded_string(bytes, size, (size_t)strtab->offset + (size_t)name_off);
+}
+
+static xair_status parse_elf_import_relocations(
+    const uint8_t *bytes,
+    size_t size,
+    xair_binary_view *view,
+    const xair_elf_section_record *sections,
+    size_t section_count,
+    size_t reloc_index,
+    size_t ptr_width) {
+    const xair_elf_section_record *reltab = &sections[reloc_index];
+    size_t entsize = (size_t)reltab->entry_size;
+    size_t count;
+    size_t i;
+
+    if (reltab->link >= section_count || reltab->offset > (uint64_t)SIZE_MAX ||
+        reltab->size > (uint64_t)SIZE_MAX ||
+        !range_ok(size, (size_t)reltab->offset, (size_t)reltab->size)) {
+        return XAIR_OK;
+    }
+    if (entsize == 0) {
+        if (ptr_width == 8u) {
+            entsize = reltab->type == 4u ? 24u : 16u;
+        } else {
+            entsize = reltab->type == 4u ? 12u : 8u;
+        }
+    }
+    if (entsize == 0 || reltab->size / entsize > 200000u) {
+        return XAIR_OK;
+    }
+    count = (size_t)(reltab->size / entsize);
+    for (i = 0; i < count; ++i) {
+        size_t off = (size_t)reltab->offset + i * entsize;
+        uint64_t reloc_va;
+        uint64_t info;
+        uint64_t symbol_index;
+        uint16_t shndx = 0;
+        const char *name;
+        xair_status status;
+
+        if (ptr_width == 8u) {
+            size_t need = reltab->type == 4u ? 24u : 16u;
+
+            if (!range_ok(size, off, need)) {
+                break;
+            }
+            reloc_va = read_le64(bytes, off);
+            info = read_le64(bytes, off + 8u);
+            symbol_index = info >> 32u;
+        } else {
+            size_t need = reltab->type == 4u ? 12u : 8u;
+
+            if (!range_ok(size, off, need)) {
+                break;
+            }
+            reloc_va = read_le32(bytes, off);
+            info = read_le32(bytes, off + 4u);
+            symbol_index = info >> 8u;
+        }
+        if (reloc_va == 0 || symbol_index == 0) {
+            continue;
+        }
+        name = elf_symbol_name_for_index(
+            bytes,
+            size,
+            sections,
+            section_count,
+            reltab->link,
+            symbol_index,
+            ptr_width,
+            &shndx);
+        if (name == NULL || name[0] == '\0' || shndx != 0) {
+            continue;
+        }
+        status = append_symbol(
+            view,
+            reloc_va,
+            ptr_width,
+            XAIR_BINARY_SYMBOL_IMPORT | XAIR_BINARY_SYMBOL_EXTERNAL,
+            name);
+        if (status != XAIR_OK) {
+            return status;
+        }
+    }
+    return XAIR_OK;
+}
+
 static xair_status parse_elf_metadata(
     const uint8_t *bytes,
     size_t size,
@@ -835,6 +981,8 @@ static xair_status parse_elf_metadata(
 
         if (sections[i].type == 2u || sections[i].type == 11u) {
             status = parse_elf_symbols(bytes, size, view, sections, section_count, i, ptr_width);
+        } else if (sections[i].type == 4u || sections[i].type == 9u) {
+            status = parse_elf_import_relocations(bytes, size, view, sections, section_count, i, ptr_width);
         } else if (sections[i].type == 14u) {
             status = parse_elf_init_array(bytes, size, view, &sections[i], ptr_width, ".init_array");
         } else if (sections[i].type == 15u) {
