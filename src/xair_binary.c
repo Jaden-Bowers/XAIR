@@ -8,7 +8,19 @@
 #define XAIR_PE_MACHINE_AMD64 0x8664u
 #define XAIR_ELF_MACHINE_386 3u
 #define XAIR_ELF_MACHINE_X86_64 62u
+#define XAIR_ELF_PT_LOAD 1u
+#define XAIR_ELF_PT_DYNAMIC 2u
 #define XAIR_ELF_PT_GNU_EH_FRAME 0x6474e550u
+
+#define XAIR_ELF_DT_NULL 0u
+#define XAIR_ELF_DT_INIT 12u
+#define XAIR_ELF_DT_FINI 13u
+#define XAIR_ELF_DT_INIT_ARRAY 25u
+#define XAIR_ELF_DT_FINI_ARRAY 26u
+#define XAIR_ELF_DT_INIT_ARRAYSZ 27u
+#define XAIR_ELF_DT_FINI_ARRAYSZ 28u
+#define XAIR_ELF_DT_PREINIT_ARRAY 32u
+#define XAIR_ELF_DT_PREINIT_ARRAYSZ 33u
 
 #define XAIR_DW_EH_PE_OMIT 0xffu
 #define XAIR_DW_EH_PE_ABSPTR 0x00u
@@ -1015,6 +1027,162 @@ static xair_status parse_pe_view(const uint8_t *bytes, size_t size, xair_binary_
     return status;
 }
 
+static xair_status read_view_pointer(
+    const xair_binary_view *view,
+    uint64_t va,
+    size_t ptr_width,
+    uint64_t *out_value) {
+    uint8_t data[8];
+    xair_status status;
+
+    if (ptr_width != 4u && ptr_width != 8u) {
+        return XAIR_ERR_BAD_ARG;
+    }
+    status = xair_binary_view_read(view, va, data, ptr_width);
+    if (status != XAIR_OK) {
+        return status;
+    }
+    *out_value = ptr_width == 8u ? read_le64(data, 0) : (uint64_t)read_le32(data, 0);
+    return XAIR_OK;
+}
+
+static xair_status append_elf_dynamic_function(
+    xair_binary_view *view,
+    uint64_t target,
+    const char *name) {
+    if (target == 0 || !view_va_is_executable(view, target)) {
+        return XAIR_OK;
+    }
+    return append_symbol(
+        view,
+        target,
+        0,
+        XAIR_BINARY_SYMBOL_FUNCTION | XAIR_BINARY_SYMBOL_INIT | XAIR_BINARY_SYMBOL_DYNAMIC,
+        name);
+}
+
+static xair_status append_elf_dynamic_array(
+    xair_binary_view *view,
+    uint64_t array_va,
+    uint64_t array_size,
+    size_t ptr_width,
+    const char *name) {
+    uint64_t count;
+    uint64_t i;
+
+    if (array_va == 0 || array_size == 0 || ptr_width == 0 || array_size / ptr_width > UINT64_C(100000)) {
+        return XAIR_OK;
+    }
+    count = array_size / ptr_width;
+    for (i = 0; i < count; ++i) {
+        uint64_t entry_va;
+        uint64_t target;
+        xair_status status;
+
+        if (i > (UINT64_MAX - array_va) / ptr_width) {
+            return XAIR_ERR_RANGE;
+        }
+        entry_va = array_va + i * ptr_width;
+        status = read_view_pointer(view, entry_va, ptr_width, &target);
+        if (status != XAIR_OK) {
+            continue;
+        }
+        status = append_elf_dynamic_function(view, target, name);
+        if (status != XAIR_OK) {
+            return status;
+        }
+    }
+    return XAIR_OK;
+}
+
+static xair_status parse_elf_dynamic(
+    const uint8_t *bytes,
+    size_t size,
+    xair_binary_view *view,
+    uint64_t dynamic_offset,
+    uint64_t dynamic_size,
+    size_t ptr_width) {
+    uint64_t init = 0;
+    uint64_t fini = 0;
+    uint64_t init_array = 0;
+    uint64_t init_array_size = 0;
+    uint64_t fini_array = 0;
+    uint64_t fini_array_size = 0;
+    uint64_t preinit_array = 0;
+    uint64_t preinit_array_size = 0;
+    size_t entsize = ptr_width == 8u ? 16u : 8u;
+    size_t count;
+    size_t i;
+    xair_status status;
+
+    if ((ptr_width != 4u && ptr_width != 8u) ||
+        dynamic_offset > (uint64_t)SIZE_MAX ||
+        dynamic_size > (uint64_t)SIZE_MAX ||
+        !range_ok(size, (size_t)dynamic_offset, (size_t)dynamic_size) ||
+        dynamic_size / entsize > UINT64_C(100000)) {
+        return XAIR_OK;
+    }
+    count = (size_t)(dynamic_size / entsize);
+    for (i = 0; i < count; ++i) {
+        size_t off = (size_t)dynamic_offset + i * entsize;
+        uint64_t tag;
+        uint64_t value;
+
+        if (ptr_width == 8u) {
+            tag = read_le64(bytes, off);
+            value = read_le64(bytes, off + 8u);
+        } else {
+            tag = read_le32(bytes, off);
+            value = read_le32(bytes, off + 4u);
+        }
+        if (tag == XAIR_ELF_DT_NULL) {
+            break;
+        }
+        switch (tag) {
+        case XAIR_ELF_DT_INIT:
+            init = value;
+            break;
+        case XAIR_ELF_DT_FINI:
+            fini = value;
+            break;
+        case XAIR_ELF_DT_INIT_ARRAY:
+            init_array = value;
+            break;
+        case XAIR_ELF_DT_FINI_ARRAY:
+            fini_array = value;
+            break;
+        case XAIR_ELF_DT_INIT_ARRAYSZ:
+            init_array_size = value;
+            break;
+        case XAIR_ELF_DT_FINI_ARRAYSZ:
+            fini_array_size = value;
+            break;
+        case XAIR_ELF_DT_PREINIT_ARRAY:
+            preinit_array = value;
+            break;
+        case XAIR_ELF_DT_PREINIT_ARRAYSZ:
+            preinit_array_size = value;
+            break;
+        default:
+            break;
+        }
+    }
+    status = append_elf_dynamic_function(view, init, "DT_INIT");
+    if (status == XAIR_OK) {
+        status = append_elf_dynamic_function(view, fini, "DT_FINI");
+    }
+    if (status == XAIR_OK) {
+        status = append_elf_dynamic_array(view, preinit_array, preinit_array_size, ptr_width, "DT_PREINIT_ARRAY");
+    }
+    if (status == XAIR_OK) {
+        status = append_elf_dynamic_array(view, init_array, init_array_size, ptr_width, "DT_INIT_ARRAY");
+    }
+    if (status == XAIR_OK) {
+        status = append_elf_dynamic_array(view, fini_array, fini_array_size, ptr_width, "DT_FINI_ARRAY");
+    }
+    return status;
+}
+
 static xair_status parse_elf_symbols(
     const uint8_t *bytes,
     size_t size,
@@ -1358,7 +1526,7 @@ static xair_status parse_elf64_view(const uint8_t *bytes, size_t size, xair_bina
         uint64_t filesz = read_le64(bytes, off + 32u);
         uint64_t memsz = read_le64(bytes, off + 40u);
 
-        if (type == 1u) {
+        if (type == XAIR_ELF_PT_LOAD) {
             status = append_segment(
                 out_view,
                 bytes,
@@ -1387,6 +1555,14 @@ static xair_status parse_elf64_view(const uint8_t *bytes, size_t size, xair_bina
             uint64_t filesz = read_le64(bytes, off + 32u);
 
             status = parse_elf_eh_frame_hdr(bytes, size, out_view, 8u, vaddr, file_offset, filesz);
+            if (status != XAIR_OK) {
+                return status;
+            }
+        } else if (type == XAIR_ELF_PT_DYNAMIC) {
+            uint64_t file_offset = read_le64(bytes, off + 8u);
+            uint64_t filesz = read_le64(bytes, off + 32u);
+
+            status = parse_elf_dynamic(bytes, size, out_view, file_offset, filesz, 8u);
             if (status != XAIR_OK) {
                 return status;
             }
@@ -1462,7 +1638,7 @@ static xair_status parse_elf32_view(const uint8_t *bytes, size_t size, xair_bina
         uint32_t memsz = read_le32(bytes, off + 20u);
         uint32_t flags = read_le32(bytes, off + 24u);
 
-        if (type == 1u) {
+        if (type == XAIR_ELF_PT_LOAD) {
             status = append_segment(
                 out_view,
                 bytes,
@@ -1491,6 +1667,14 @@ static xair_status parse_elf32_view(const uint8_t *bytes, size_t size, xair_bina
             uint32_t filesz = read_le32(bytes, off + 16u);
 
             status = parse_elf_eh_frame_hdr(bytes, size, out_view, 4u, vaddr, file_offset, filesz);
+            if (status != XAIR_OK) {
+                return status;
+            }
+        } else if (type == XAIR_ELF_PT_DYNAMIC) {
+            uint32_t file_offset = read_le32(bytes, off + 4u);
+            uint32_t filesz = read_le32(bytes, off + 16u);
+
+            status = parse_elf_dynamic(bytes, size, out_view, file_offset, filesz, 4u);
             if (status != XAIR_OK) {
                 return status;
             }

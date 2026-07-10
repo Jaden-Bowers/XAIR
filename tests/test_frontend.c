@@ -1,3 +1,4 @@
+#include "xair/xair_binary.h"
 #include "xair/xair_frontend.h"
 
 #include <assert.h>
@@ -9,6 +10,42 @@ static void require_ok(xair_status status) {
         fprintf(stderr, "unexpected status: %s\n", xair_status_name(status));
         assert(status == XAIR_OK);
     }
+}
+
+static void put_le16(uint8_t *bytes, size_t offset, uint16_t value) {
+    bytes[offset] = (uint8_t)(value & 0xffu);
+    bytes[offset + 1u] = (uint8_t)(value >> 8u);
+}
+
+static void put_le32(uint8_t *bytes, size_t offset, uint32_t value) {
+    bytes[offset] = (uint8_t)(value & 0xffu);
+    bytes[offset + 1u] = (uint8_t)((value >> 8u) & 0xffu);
+    bytes[offset + 2u] = (uint8_t)((value >> 16u) & 0xffu);
+    bytes[offset + 3u] = (uint8_t)(value >> 24u);
+}
+
+static void put_le64(uint8_t *bytes, size_t offset, uint64_t value) {
+    put_le32(bytes, offset, (uint32_t)(value & UINT32_C(0xffffffff)));
+    put_le32(bytes, offset + 4u, (uint32_t)(value >> 32u));
+}
+
+static void write_fixture_file(const char *path, const uint8_t *bytes, size_t size) {
+    FILE *file = fopen(path, "wb");
+
+    assert(file != NULL);
+    assert(fwrite(bytes, 1, size, file) == size);
+    assert(fclose(file) == 0);
+}
+
+static const xair_binary_symbol *find_binary_symbol(const xair_binary_view *view, uint64_t va) {
+    size_t i;
+
+    for (i = 0; i < view->symbol_count; ++i) {
+        if (view->symbols[i].va == va) {
+            return &view->symbols[i];
+        }
+    }
+    return NULL;
 }
 
 static size_t return_index_for_value(const xair_lift_result *result, xair_value_id value) {
@@ -453,6 +490,105 @@ static void test_lift_block_body_into_existing_block(void) {
     xair_module_destroy(module);
 }
 
+static void test_binary_loader_reads_elf_dynamic_init_metadata(void) {
+    uint8_t bytes[0x420];
+    const char *path = "xair_dynamic_metadata_test.bin";
+    xair_binary_view view;
+    const xair_binary_symbol *dt_init;
+    const xair_binary_symbol *init_array;
+    const xair_binary_symbol *dt_fini;
+    uint32_t expected_flags = XAIR_BINARY_SYMBOL_FUNCTION |
+        XAIR_BINARY_SYMBOL_INIT |
+        XAIR_BINARY_SYMBOL_DYNAMIC;
+    size_t ph0 = 0x40;
+    size_t ph1 = ph0 + 56u;
+    size_t ph2 = ph1 + 56u;
+    size_t dyn = 0x300;
+
+    memset(bytes, 0, sizeof(bytes));
+    bytes[0] = 0x7f;
+    bytes[1] = 'E';
+    bytes[2] = 'L';
+    bytes[3] = 'F';
+    bytes[4] = 2;
+    bytes[5] = 1;
+    bytes[6] = 1;
+    put_le16(bytes, 16, 2);
+    put_le16(bytes, 18, 62);
+    put_le32(bytes, 20, 1);
+    put_le64(bytes, 24, 0x401000);
+    put_le64(bytes, 32, 0x40);
+    put_le16(bytes, 52, 64);
+    put_le16(bytes, 54, 56);
+    put_le16(bytes, 56, 3);
+
+    put_le32(bytes, ph0, 1);
+    put_le32(bytes, ph0 + 4u, 5);
+    put_le64(bytes, ph0 + 8u, 0x100);
+    put_le64(bytes, ph0 + 16u, 0x401000);
+    put_le64(bytes, ph0 + 32u, 0x20);
+    put_le64(bytes, ph0 + 40u, 0x20);
+    put_le64(bytes, ph0 + 48u, 0x1000);
+
+    put_le32(bytes, ph1, 1);
+    put_le32(bytes, ph1 + 4u, 6);
+    put_le64(bytes, ph1 + 8u, 0x300);
+    put_le64(bytes, ph1 + 16u, 0x403000);
+    put_le64(bytes, ph1 + 32u, 0x100);
+    put_le64(bytes, ph1 + 40u, 0x100);
+    put_le64(bytes, ph1 + 48u, 0x1000);
+
+    put_le32(bytes, ph2, 2);
+    put_le32(bytes, ph2 + 4u, 6);
+    put_le64(bytes, ph2 + 8u, 0x300);
+    put_le64(bytes, ph2 + 16u, 0x403000);
+    put_le64(bytes, ph2 + 32u, 0x80);
+    put_le64(bytes, ph2 + 40u, 0x80);
+    put_le64(bytes, ph2 + 48u, 8);
+
+    bytes[0x100] = 0xc3;
+    bytes[0x108] = 0xc3;
+    bytes[0x110] = 0xc3;
+    bytes[0x118] = 0xc3;
+
+    put_le64(bytes, dyn + 0u, 12);
+    put_le64(bytes, dyn + 8u, 0x401008);
+    put_le64(bytes, dyn + 16u, 13);
+    put_le64(bytes, dyn + 24u, 0x401018);
+    put_le64(bytes, dyn + 32u, 25);
+    put_le64(bytes, dyn + 40u, 0x403080);
+    put_le64(bytes, dyn + 48u, 27);
+    put_le64(bytes, dyn + 56u, 8);
+    put_le64(bytes, dyn + 64u, 26);
+    put_le64(bytes, dyn + 72u, 0x403088);
+    put_le64(bytes, dyn + 80u, 28);
+    put_le64(bytes, dyn + 88u, 8);
+    put_le64(bytes, dyn + 96u, 0);
+    put_le64(bytes, dyn + 104u, 0);
+    put_le64(bytes, 0x380, 0x401010);
+    put_le64(bytes, 0x388, 0x401018);
+
+    memset(&view, 0, sizeof(view));
+    remove(path);
+    write_fixture_file(path, bytes, sizeof(bytes));
+    require_ok(xair_binary_view_load_path(path, &view));
+    remove(path);
+
+    assert(view.format == XAIR_BINARY_FORMAT_ELF);
+    assert(view.arch == XAIR_ARCH_X86_64);
+    dt_init = find_binary_symbol(&view, 0x401008);
+    init_array = find_binary_symbol(&view, 0x401010);
+    dt_fini = find_binary_symbol(&view, 0x401018);
+    assert(dt_init != NULL);
+    assert(init_array != NULL);
+    assert(dt_fini != NULL);
+    assert((dt_init->flags & expected_flags) == expected_flags);
+    assert((init_array->flags & expected_flags) == expected_flags);
+    assert((dt_fini->flags & expected_flags) == expected_flags);
+
+    xair_binary_view_destroy(&view);
+}
+
 int main(void) {
     test_lift_mov_add_ret_executes();
     test_lift_zydis_decoder_explicit_if_available();
@@ -465,5 +601,6 @@ int main(void) {
     test_lift_non_rex64_form_is_unsupported();
     test_lift_x86_32_mov_add_ret_executes();
     test_lift_block_body_into_existing_block();
+    test_binary_loader_reads_elf_dynamic_init_metadata();
     return 0;
 }
