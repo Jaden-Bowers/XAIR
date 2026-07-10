@@ -47,6 +47,14 @@ static xair_value_id input_reg_value(const xair_lift_result *result, xair_x86_re
     return XAIR_INVALID_ID;
 }
 
+static const char *expected_default_decoder_name(void) {
+#if XAIR_HAVE_ZYDIS
+    return "zydis";
+#else
+    return "x86_stub";
+#endif
+}
+
 static void test_lift_mov_add_ret_executes(void) {
     static const uint8_t bytes[] = {
         0x48, 0xb8, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -73,8 +81,8 @@ static void test_lift_mov_add_ret_executes(void) {
     options.decoder = xair_x86_default_decoder();
     require_ok(xair_lift_basic_block(module, &image, &options, &lift));
     assert(lift.end_kind == XAIR_LIFT_END_RETURN);
-    assert(strcmp(xair_x86_decoder_name(options.decoder), "x86_stub") == 0);
-    assert(strcmp(lift.decoder_name, "x86_stub") == 0);
+    assert(strcmp(xair_x86_decoder_name(options.decoder), expected_default_decoder_name()) == 0);
+    assert(strcmp(lift.decoder_name, expected_default_decoder_name()) == 0);
     assert(lift.instructions == 4);
     assert(lift.bytes_read == sizeof(bytes));
     rax = output_reg_value(&lift, XAIR_X86_RAX);
@@ -88,6 +96,36 @@ static void test_lift_mov_add_ret_executes(void) {
 
     xair_exec_state_destroy(state);
     xair_module_destroy(module);
+}
+
+static void test_lift_zydis_decoder_explicit_if_available(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t bytes[] = {
+        0x48, 0xb8, 0x2a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xc3
+    };
+    xair_image image;
+    xair_lift_options options;
+    xair_lift_result lift;
+    xair_module *module = NULL;
+
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x8000));
+    memset(&options, 0, sizeof(options));
+    options.arch = XAIR_ARCH_X86_64;
+    options.address = 0x8000;
+    options.max_instructions = 4;
+    options.decoder = xair_x86_zydis_decoder();
+
+    assert(options.decoder != NULL);
+    require_ok(xair_module_create(&module));
+    require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    assert(lift.end_kind == XAIR_LIFT_END_RETURN);
+    assert(strcmp(lift.decoder_name, "zydis") == 0);
+    assert(lift.instructions == 2);
+    xair_module_destroy(module);
+#else
+    assert(xair_x86_zydis_decoder() == NULL);
+#endif
 }
 
 static void test_lift_jz_metadata_and_condition(void) {
@@ -417,6 +455,7 @@ static void test_lift_block_body_into_existing_block(void) {
 
 int main(void) {
     test_lift_mov_add_ret_executes();
+    test_lift_zydis_decoder_explicit_if_available();
     test_lift_jz_metadata_and_condition();
     test_lift_rip_relative_load_executes();
     test_lift_direct_jump_metadata();

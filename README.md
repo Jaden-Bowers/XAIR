@@ -18,6 +18,7 @@ Implemented pieces:
 - Concrete C executor baseline.
 - VEX-shaped adapter layer.
 - Raw x86-32 and x86-64 basic-block lifter for a focused instruction subset.
+- Optional upstream Zydis decoder boundary for x86 and x64 instruction facts.
 - `xair_lift_raw` tool for lifting raw byte blobs into XAIR text.
 - `xair_lift_bin` tool for lifting the entry block from PE and ELF binaries.
 - `xair_binary_view` metadata for PE exports, PE imports, PE x64 unwind
@@ -54,9 +55,12 @@ model simple and avoids unsafe global CSE.
 Lazy flags cover add, sub, logic, and shift-left summaries, with extractors for
 ZF, CF, OF, SF, PF, and AF.
 
-The x86 lifter consumes a decoder backend interface. The current backend is the
-private `x86_stub` decoder for x86-32 and x86-64, and future Zydis, XED, or
-generated-table decoders can be added without rewriting the lifter.
+The x86 lifter consumes a decoder backend interface. By default, builds use the
+local upstream Zydis checkout at `../kb/zydis` when `XAIR_USE_ZYDIS` is enabled.
+The private `x86_stub` decoder remains as a fallback and comparison backend.
+The Zydis adapter is still conservative: it only maps the operand and mnemonic
+forms the current lifter models, and unsupported decoded instructions remain
+explicit unsupported lift exits.
 
 The binary loader recognizes PE32, PE32+, ELF32, and ELF64 for x86 targets. The
 legacy `xair_binary_load_path` path copies the executable section or load
@@ -80,6 +84,14 @@ register inputs, and optional memory bytes.
 cmake -S . -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
+```
+
+To force the private decoder stub instead of Zydis:
+
+```sh
+cmake -S . -B build-stub -DXAIR_USE_ZYDIS=OFF
+cmake --build build-stub
+ctest --test-dir build-stub --output-on-failure
 ```
 
 For strict local cleanup with MSVC, GCC, or Clang:
@@ -117,6 +129,8 @@ measured separately from CFG recovery by the sibling benchmark repository.
 
 ## Attribution
 
-The private x86 decoder stub is shaped after Zydis' decoded-instruction and
-typed-operand API style, but does not vendor Zydis source code or generated
-tables. Zydis is MIT licensed by Florian Bernd, Joel Hoener, and contributors.
+The production x86 decoder boundary can build against upstream Zydis from the
+local knowledge base checkout. Zydis is MIT licensed by Florian Bernd, Joel
+Hoener, and contributors. The private x86 decoder stub is shaped after Zydis'
+decoded-instruction and typed-operand API style, but does not vendor Zydis
+source code or generated tables.

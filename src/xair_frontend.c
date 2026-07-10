@@ -104,7 +104,9 @@ const char *xair_x86_reg_name(xair_x86_reg reg) {
 }
 
 const xair_x86_decoder_backend *xair_x86_default_decoder(void) {
-    return xair_x86_stub_decoder();
+    const xair_x86_decoder_backend *zydis = xair_x86_zydis_decoder();
+
+    return zydis == NULL ? xair_x86_stub_decoder() : zydis;
 }
 
 const char *xair_x86_decoder_name(const xair_x86_decoder_backend *decoder) {

@@ -3,6 +3,10 @@
 
 #include "xair/xair.h"
 
+#ifndef XAIR_HAVE_ZYDIS
+#define XAIR_HAVE_ZYDIS 0
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -98,6 +102,7 @@ const char *xair_arch_name(xair_arch arch);
 const char *xair_lift_end_kind_name(xair_lift_end_kind kind);
 const char *xair_x86_reg_name(xair_x86_reg reg);
 const xair_x86_decoder_backend *xair_x86_default_decoder(void);
+const xair_x86_decoder_backend *xair_x86_zydis_decoder(void);
 const char *xair_x86_decoder_name(const xair_x86_decoder_backend *decoder);
 
 xair_status xair_lift_basic_block(

@@ -7,6 +7,11 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 option(XAIR_STRICT_WARNINGS "Treat extended compiler warnings as errors" OFF)
+option(XAIR_USE_ZYDIS "Build the x86 decoder boundary with upstream Zydis" ON)
+set(XAIR_ZYDIS_ROOT
+    "${CMAKE_CURRENT_SOURCE_DIR}/../kb/zydis"
+    CACHE PATH
+    "Path to an upstream Zydis checkout")
 
 function(xair_apply_warnings target)
     if(MSVC)
@@ -36,6 +41,7 @@ add_library(xair STATIC
     src/xair.c
     src/xair_frontend.c
     src/xair_x86_decode.c
+    src/xair_x86_decode_zydis.c
     src/xair_vex.c
 )
 
@@ -43,6 +49,36 @@ target_include_directories(xair
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+
+set(XAIR_HAVE_ZYDIS_TARGET OFF)
+if(XAIR_USE_ZYDIS)
+    if(TARGET Zydis::Zydis)
+        set(XAIR_HAVE_ZYDIS_TARGET ON)
+    else()
+        if(NOT EXISTS "${XAIR_ZYDIS_ROOT}/CMakeLists.txt")
+            message(FATAL_ERROR "XAIR_USE_ZYDIS is ON but XAIR_ZYDIS_ROOT does not point to Zydis")
+        endif()
+        if(NOT EXISTS "${XAIR_ZYDIS_ROOT}/dependencies/zycore/CMakeLists.txt")
+            message(FATAL_ERROR "Zydis requires dependencies/zycore. Run git submodule update --init --recursive in the Zydis checkout")
+        endif()
+        set(ZYAN_ZYCORE_PATH "${XAIR_ZYDIS_ROOT}/dependencies/zycore" CACHE PATH "" FORCE)
+        set(ZYDIS_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
+        set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+        set(ZYDIS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(ZYDIS_BUILD_MAN OFF CACHE BOOL "" FORCE)
+        set(ZYDIS_BUILD_DOXYGEN OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${XAIR_ZYDIS_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/zydis" EXCLUDE_FROM_ALL)
+        set(XAIR_HAVE_ZYDIS_TARGET ON)
+    endif()
+endif()
+
+if(XAIR_HAVE_ZYDIS_TARGET)
+    target_compile_definitions(xair PUBLIC XAIR_HAVE_ZYDIS=1)
+    target_link_libraries(xair PRIVATE Zydis::Zydis)
+else()
+    target_compile_definitions(xair PUBLIC XAIR_HAVE_ZYDIS=0)
+endif()
 
 xair_apply_warnings(xair)
 
