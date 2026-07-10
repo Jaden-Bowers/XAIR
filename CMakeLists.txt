@@ -82,13 +82,6 @@ add_executable(xair_case_run
 target_link_libraries(xair_case_run PRIVATE xair)
 xair_apply_warnings(xair_case_run)
 
-add_executable(xair_bench_lift
-    tools/xair_bench_lift.c
-)
-
-target_link_libraries(xair_bench_lift PRIVATE xair)
-xair_apply_warnings(xair_bench_lift)
-
 add_executable(xair_lift_bin
     tools/xair_lift_bin.c
 )

@@ -17,13 +17,11 @@ Implemented pieces:
 - Canonicalization pass.
 - Concrete C executor baseline.
 - VEX-shaped adapter layer.
-- Raw x86-32 and x86-64 basic-block lifter for a benchmark-oriented
-  instruction subset.
+- Raw x86-32 and x86-64 basic-block lifter for a focused instruction subset.
 - `xair_lift_raw` tool for lifting raw byte blobs into XAIR text.
 - `xair_lift_bin` tool for lifting the entry block from PE and ELF binaries.
 - `xair_binary_view` metadata for PE exports, PE imports, PE x64 unwind
   starts, PE TLS callbacks, ELF function symbols, and ELF init arrays.
-- `xair_bench_lift` tool for in-process lift timing over benchmark cases.
 
 ## Design Boundary
 
@@ -69,7 +67,7 @@ intentionally not a full operating-system loader: relocation application,
 import binding, and full process memory layout belong in the later CFG and
 execution layers.
 
-For benchmark harnesses, XAIR exposes `xair_module_fingerprint`, JSON output
+For external harnesses, XAIR exposes `xair_module_fingerprint`, JSON output
 from `xair_lift_raw --json`, and a small corpus runner named `xair_case_run`.
 The JSON output reports construction value-numbering separately from final
 value-numbering so freeze-time table cleanup is visible. The runner accepts
@@ -91,7 +89,7 @@ cmake -S . -B build-strict -DXAIR_STRICT_WARNINGS=ON
 cmake --build build-strict
 ```
 
-For optimized WSL benchmarks:
+For optimized WSL builds:
 
 ```sh
 cmake -S . -B build-wsl-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DXAIR_STRICT_WARNINGS=ON
@@ -105,7 +103,6 @@ ctest --test-dir build-wsl-release --output-on-failure
 build/Debug/xair_lift_raw.exe [--json] [--arch x86_64|x86_32] <raw-binary> <base> <entry> [max-instructions]
 build/Debug/xair_lift_bin.exe [--json] <pe-or-elf> [entry-va] [max-instructions]
 build/Debug/xair_case_run.exe <case-file>
-build/Debug/xair_bench_lift.exe --repeat 1000 --warmup 100 <case-file>...
 ```
 
 `xair_lift_raw` expects a raw byte blob and explicit base and entry addresses.
@@ -116,12 +113,7 @@ consumes this frontend.
 
 The frontend reports block input registers, output registers, memory tokens,
 branch metadata, and generated XAIR so lift speed and IR inflation can be
-benchmarked separately from CFG recovery.
-
-`xair_bench_lift` is the preferred timing path. It keeps the process alive,
-loads benchmark cases once, warms the case bytes, repeats lifting in a tight
-loop, and reports JSONL rows with lift, canonicalize, freeze, fingerprint,
-value-numbering, and final module metrics.
+measured separately from CFG recovery by the sibling benchmark repository.
 
 ## Attribution
 
