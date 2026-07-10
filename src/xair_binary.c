@@ -8,6 +8,21 @@
 #define XAIR_PE_MACHINE_AMD64 0x8664u
 #define XAIR_ELF_MACHINE_386 3u
 #define XAIR_ELF_MACHINE_X86_64 62u
+#define XAIR_ELF_PT_GNU_EH_FRAME 0x6474e550u
+
+#define XAIR_DW_EH_PE_OMIT 0xffu
+#define XAIR_DW_EH_PE_ABSPTR 0x00u
+#define XAIR_DW_EH_PE_ULEB128 0x01u
+#define XAIR_DW_EH_PE_UDATA2 0x02u
+#define XAIR_DW_EH_PE_UDATA4 0x03u
+#define XAIR_DW_EH_PE_UDATA8 0x04u
+#define XAIR_DW_EH_PE_SLEB128 0x09u
+#define XAIR_DW_EH_PE_SDATA2 0x0au
+#define XAIR_DW_EH_PE_SDATA4 0x0bu
+#define XAIR_DW_EH_PE_SDATA8 0x0cu
+#define XAIR_DW_EH_PE_PCREL 0x10u
+#define XAIR_DW_EH_PE_DATAREL 0x30u
+#define XAIR_DW_EH_PE_INDIRECT 0x80u
 
 #define XAIR_PE_SCN_MEM_EXECUTE 0x20000000u
 #define XAIR_PE_SCN_MEM_READ 0x40000000u
@@ -412,6 +427,224 @@ static xair_status parse_pe_pdata(
             func_size,
             XAIR_BINARY_SYMBOL_FUNCTION | XAIR_BINARY_SYMBOL_UNWIND,
             ".pdata");
+        if (status != XAIR_OK) {
+            return status;
+        }
+    }
+    return XAIR_OK;
+}
+
+static int read_uleb128(
+    const uint8_t *bytes,
+    size_t size,
+    size_t *cursor,
+    uint64_t *out_value) {
+    uint64_t value = 0;
+    unsigned shift = 0;
+
+    while (*cursor < size && shift < 64u) {
+        uint8_t byte = bytes[(*cursor)++];
+
+        value |= ((uint64_t)(byte & 0x7fu)) << shift;
+        if ((byte & 0x80u) == 0) {
+            *out_value = value;
+            return 1;
+        }
+        shift += 7u;
+    }
+    return 0;
+}
+
+static int read_sleb128(
+    const uint8_t *bytes,
+    size_t size,
+    size_t *cursor,
+    int64_t *out_value) {
+    uint64_t value = 0;
+    uint8_t byte = 0;
+    unsigned shift = 0;
+
+    while (*cursor < size && shift < 64u) {
+        byte = bytes[(*cursor)++];
+        value |= ((uint64_t)(byte & 0x7fu)) << shift;
+        shift += 7u;
+        if ((byte & 0x80u) == 0) {
+            if (shift < 64u && (byte & 0x40u) != 0) {
+                value |= UINT64_MAX << shift;
+            }
+            *out_value = (int64_t)value;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int read_eh_encoded_value(
+    const uint8_t *bytes,
+    size_t size,
+    size_t ptr_width,
+    uint64_t hdr_va,
+    size_t *cursor,
+    uint8_t encoding,
+    uint64_t *out_value) {
+    uint8_t format = (uint8_t)(encoding & 0x0fu);
+    uint8_t application = (uint8_t)(encoding & 0x70u);
+    uint64_t field_va = hdr_va + (uint64_t)*cursor;
+    uint64_t value = 0;
+    int64_t signed_value = 0;
+    int is_signed = 0;
+
+    if (encoding == XAIR_DW_EH_PE_OMIT || (encoding & XAIR_DW_EH_PE_INDIRECT) != 0) {
+        return 0;
+    }
+    switch (format) {
+    case XAIR_DW_EH_PE_ABSPTR:
+        if (ptr_width == 8u) {
+            if (!range_ok(size, *cursor, 8u)) {
+                return 0;
+            }
+            value = read_le64(bytes, *cursor);
+            *cursor += 8u;
+        } else {
+            if (!range_ok(size, *cursor, 4u)) {
+                return 0;
+            }
+            value = read_le32(bytes, *cursor);
+            *cursor += 4u;
+        }
+        break;
+    case XAIR_DW_EH_PE_ULEB128:
+        if (!read_uleb128(bytes, size, cursor, &value)) {
+            return 0;
+        }
+        break;
+    case XAIR_DW_EH_PE_UDATA2:
+        if (!range_ok(size, *cursor, 2u)) {
+            return 0;
+        }
+        value = read_le16(bytes, *cursor);
+        *cursor += 2u;
+        break;
+    case XAIR_DW_EH_PE_UDATA4:
+        if (!range_ok(size, *cursor, 4u)) {
+            return 0;
+        }
+        value = read_le32(bytes, *cursor);
+        *cursor += 4u;
+        break;
+    case XAIR_DW_EH_PE_UDATA8:
+        if (!range_ok(size, *cursor, 8u)) {
+            return 0;
+        }
+        value = read_le64(bytes, *cursor);
+        *cursor += 8u;
+        break;
+    case XAIR_DW_EH_PE_SLEB128:
+        if (!read_sleb128(bytes, size, cursor, &signed_value)) {
+            return 0;
+        }
+        is_signed = 1;
+        break;
+    case XAIR_DW_EH_PE_SDATA2:
+        if (!range_ok(size, *cursor, 2u)) {
+            return 0;
+        }
+        signed_value = (int16_t)read_le16(bytes, *cursor);
+        *cursor += 2u;
+        is_signed = 1;
+        break;
+    case XAIR_DW_EH_PE_SDATA4:
+        if (!range_ok(size, *cursor, 4u)) {
+            return 0;
+        }
+        signed_value = (int32_t)read_le32(bytes, *cursor);
+        *cursor += 4u;
+        is_signed = 1;
+        break;
+    case XAIR_DW_EH_PE_SDATA8:
+        if (!range_ok(size, *cursor, 8u)) {
+            return 0;
+        }
+        signed_value = (int64_t)read_le64(bytes, *cursor);
+        *cursor += 8u;
+        is_signed = 1;
+        break;
+    default:
+        return 0;
+    }
+
+    if (is_signed) {
+        value = (uint64_t)signed_value;
+    }
+    if (application == XAIR_DW_EH_PE_PCREL) {
+        value += field_va;
+    } else if (application == XAIR_DW_EH_PE_DATAREL) {
+        value += hdr_va;
+    } else if (application != 0) {
+        return 0;
+    }
+    *out_value = value;
+    return 1;
+}
+
+static xair_status parse_elf_eh_frame_hdr(
+    const uint8_t *file_bytes,
+    size_t file_size,
+    xair_binary_view *view,
+    size_t ptr_width,
+    uint64_t hdr_va,
+    uint64_t hdr_offset,
+    uint64_t hdr_size) {
+    const uint8_t *bytes;
+    size_t size;
+    size_t cursor = 4u;
+    uint8_t eh_frame_ptr_enc;
+    uint8_t fde_count_enc;
+    uint8_t table_enc;
+    uint64_t ignored;
+    uint64_t count;
+    size_t i;
+
+    if (hdr_offset > (uint64_t)SIZE_MAX || hdr_size > (uint64_t)SIZE_MAX ||
+        !range_ok(file_size, (size_t)hdr_offset, (size_t)hdr_size) ||
+        hdr_size < 4u) {
+        return XAIR_OK;
+    }
+    bytes = file_bytes + (size_t)hdr_offset;
+    size = (size_t)hdr_size;
+    if (bytes[0] != 1u) {
+        return XAIR_OK;
+    }
+    eh_frame_ptr_enc = bytes[1];
+    fde_count_enc = bytes[2];
+    table_enc = bytes[3];
+    if (eh_frame_ptr_enc != XAIR_DW_EH_PE_OMIT &&
+        !read_eh_encoded_value(bytes, size, ptr_width, hdr_va, &cursor, eh_frame_ptr_enc, &ignored)) {
+        return XAIR_OK;
+    }
+    if (fde_count_enc == XAIR_DW_EH_PE_OMIT ||
+        !read_eh_encoded_value(bytes, size, ptr_width, hdr_va, &cursor, fde_count_enc, &count) ||
+        count > UINT64_C(200000) ||
+        table_enc == XAIR_DW_EH_PE_OMIT) {
+        return XAIR_OK;
+    }
+    for (i = 0; i < (size_t)count; ++i) {
+        uint64_t initial_location;
+        xair_status status;
+
+        if (!read_eh_encoded_value(bytes, size, ptr_width, hdr_va, &cursor, table_enc, &initial_location) ||
+            !read_eh_encoded_value(bytes, size, ptr_width, hdr_va, &cursor, table_enc, &ignored)) {
+            break;
+        }
+        if (!view_va_is_executable(view, initial_location)) {
+            continue;
+        }
+        status = append_symbol(
+            view,
+            initial_location,
+            0,
+            XAIR_BINARY_SYMBOL_FUNCTION | XAIR_BINARY_SYMBOL_UNWIND,
+            ".eh_frame_hdr");
         if (status != XAIR_OK) {
             return status;
         }
@@ -1061,6 +1294,21 @@ static xair_status parse_elf64_view(const uint8_t *bytes, size_t size, xair_bina
     if (out_view->segment_count == 0) {
         return XAIR_ERR_RANGE;
     }
+    for (i = 0; i < phnum; ++i) {
+        size_t off = (size_t)phoff + i * (size_t)phentsize;
+        uint32_t type = read_le32(bytes, off);
+
+        if (type == XAIR_ELF_PT_GNU_EH_FRAME) {
+            uint64_t file_offset = read_le64(bytes, off + 8u);
+            uint64_t vaddr = read_le64(bytes, off + 16u);
+            uint64_t filesz = read_le64(bytes, off + 32u);
+
+            status = parse_elf_eh_frame_hdr(bytes, size, out_view, 8u, vaddr, file_offset, filesz);
+            if (status != XAIR_OK) {
+                return status;
+            }
+        }
+    }
     if (shoff <= (uint64_t)SIZE_MAX && shentsize >= 64u && shnum != 0 &&
         (size_t)shnum <= SIZE_MAX / (size_t)shentsize &&
         range_ok(size, (size_t)shoff, (size_t)shentsize * (size_t)shnum)) {
@@ -1149,6 +1397,21 @@ static xair_status parse_elf32_view(const uint8_t *bytes, size_t size, xair_bina
     }
     if (out_view->segment_count == 0) {
         return XAIR_ERR_RANGE;
+    }
+    for (i = 0; i < phnum; ++i) {
+        size_t off = (size_t)phoff + i * (size_t)phentsize;
+        uint32_t type = read_le32(bytes, off);
+
+        if (type == XAIR_ELF_PT_GNU_EH_FRAME) {
+            uint32_t file_offset = read_le32(bytes, off + 4u);
+            uint32_t vaddr = read_le32(bytes, off + 8u);
+            uint32_t filesz = read_le32(bytes, off + 16u);
+
+            status = parse_elf_eh_frame_hdr(bytes, size, out_view, 4u, vaddr, file_offset, filesz);
+            if (status != XAIR_OK) {
+                return status;
+            }
+        }
     }
     if (shentsize >= 40u && shnum != 0 &&
         (size_t)shnum <= SIZE_MAX / (size_t)shentsize &&
