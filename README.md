@@ -22,7 +22,8 @@ Implemented pieces:
 - `xair_lift_raw` tool for lifting raw byte blobs into XAIR text.
 - `xair_lift_bin` tool for lifting the entry block from PE and ELF binaries.
 - `xair_binary_view` metadata for PE exports, PE imports, PE x64 unwind
-  starts, PE TLS callbacks, ELF function symbols, and ELF init arrays.
+  starts, PE TLS callbacks, ELF function symbols, ELF init arrays, and
+  conservative no-return symbol hints.
 
 ## Design Boundary
 

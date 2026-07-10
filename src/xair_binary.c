@@ -183,6 +183,86 @@ static void copy_symbol_name(char out_name[64], const char *name) {
     out_name[i] = '\0';
 }
 
+static char ascii_lower(char ch) {
+    return ch >= 'A' && ch <= 'Z' ? (char)(ch - 'A' + 'a') : ch;
+}
+
+static int symbol_char_is_equal(char lhs, char rhs) {
+    return ascii_lower(lhs) == ascii_lower(rhs);
+}
+
+static int symbol_name_has_prefix(const char *name, const char *prefix) {
+    while (*prefix != '\0') {
+        if (*name == '\0' || !symbol_char_is_equal(*name, *prefix)) {
+            return 0;
+        }
+        ++name;
+        ++prefix;
+    }
+    return 1;
+}
+
+static const char *symbol_name_core(const char *name) {
+    if (name == NULL) {
+        return "";
+    }
+    while (*name == '_' || *name == '?') {
+        ++name;
+    }
+    if (symbol_name_has_prefix(name, "imp_")) {
+        name += 4;
+        while (*name == '_' || *name == '?') {
+            ++name;
+        }
+    }
+    return name;
+}
+
+static int symbol_core_equals(const char *name, const char *expected) {
+    const char *core = symbol_name_core(name);
+
+    while (*expected != '\0') {
+        if (*core == '\0' || *core == '@' || *core == '$' || *core == '.' ||
+            !symbol_char_is_equal(*core, *expected)) {
+            return 0;
+        }
+        ++core;
+        ++expected;
+    }
+    return *core == '\0' || *core == '@' || *core == '$' || *core == '.';
+}
+
+static int symbol_name_is_no_return(const char *name) {
+    static const char *const names[] = {
+        "abort",
+        "exit",
+        "_exit",
+        "quick_exit",
+        "__assert_fail",
+        "__stack_chk_fail",
+        "__cxa_throw",
+        "longjmp",
+        "siglongjmp",
+        "ExitProcess",
+        "TerminateProcess",
+        "FatalExit",
+        "RaiseException",
+        "KeBugCheck",
+        "KeBugCheckEx",
+        "RtlRaiseException",
+        "RtlFailFast",
+        "panic"
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        if (symbol_core_equals(name, names[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static const char *bounded_string(const uint8_t *bytes, size_t size, size_t offset) {
     size_t i;
 
@@ -234,6 +314,9 @@ static xair_status append_symbol(
     xair_binary_symbol *symbol;
     size_t i;
 
+    if (symbol_name_is_no_return(name)) {
+        flags |= XAIR_BINARY_SYMBOL_NO_RETURN;
+    }
     if (va == 0 && (flags & XAIR_BINARY_SYMBOL_EXTERNAL) == 0) {
         return XAIR_OK;
     }

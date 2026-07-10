@@ -24,6 +24,7 @@ typedef enum {
 #define XAIR_BINARY_SYMBOL_INIT 16u
 #define XAIR_BINARY_SYMBOL_EXTERNAL 32u
 #define XAIR_BINARY_SYMBOL_DYNAMIC 64u
+#define XAIR_BINARY_SYMBOL_NO_RETURN 128u
 
 typedef struct {
     uint64_t va;
