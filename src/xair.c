@@ -1286,6 +1286,10 @@ xair_type xair_value_type(const xair_module *module, xair_value_id value) {
     return valid_value(module, value) ? module->values[value].type : invalid;
 }
 
+const char *xair_value_name(const xair_module *module, xair_value_id value) {
+    return valid_value(module, value) ? module->values[value].name : NULL;
+}
+
 static xair_status verify_binary_op(const xair_module *module, const xair_op_rec *op, xair_block_id block, xair_error *error) {
     xair_type out = module->values[op->dst].type;
     xair_type lhs = module->values[op->src[0]].type;

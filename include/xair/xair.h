@@ -339,6 +339,7 @@ xair_status xair_set_trap(xair_module *module, xair_block_id block, uint32_t cod
 xair_status xair_set_fault(xair_module *module, xair_block_id block, uint32_t code);
 
 xair_type xair_value_type(const xair_module *module, xair_value_id value);
+const char *xair_value_name(const xair_module *module, xair_value_id value);
 
 xair_status xair_get_module_metrics(const xair_module *module, xair_module_metrics *out_metrics);
 xair_status xair_get_value_numbering_stats(
