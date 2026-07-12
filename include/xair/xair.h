@@ -134,6 +134,36 @@ typedef struct xair_module xair_module;
 typedef struct xair_builder xair_builder;
 typedef struct xair_exec_state xair_exec_state;
 
+typedef enum {
+    XAIR_TERM_VIEW_NONE = 0,
+    XAIR_TERM_VIEW_JUMP,
+    XAIR_TERM_VIEW_CBRANCH,
+    XAIR_TERM_VIEW_RETURN,
+    XAIR_TERM_VIEW_TRAP,
+    XAIR_TERM_VIEW_FAULT
+} xair_term_kind_view;
+
+typedef struct {
+    xair_opcode opcode;
+    xair_value_id dst;
+    xair_value_id src[3];
+    uint8_t src_count;
+    xair_endian endian;
+    uint64_t immediate;
+} xair_op_view;
+
+typedef struct {
+    xair_term_kind_view kind;
+    xair_value_id condition;
+    xair_block_id true_target;
+    xair_block_id false_target;
+    const xair_value_id *true_args;
+    size_t true_arg_count;
+    const xair_value_id *false_args;
+    size_t false_arg_count;
+    uint32_t code;
+} xair_term_view;
+
 #define XAIR_EXEC_MAX_RETURNS 8
 
 typedef enum {
@@ -186,6 +216,16 @@ xair_status xair_builder_freeze(xair_builder *builder, xair_module **out_module)
 size_t xair_module_block_count(const xair_module *module);
 size_t xair_module_value_count(const xair_module *module);
 size_t xair_module_op_count(const xair_module *module);
+xair_status xair_module_get_op(const xair_module *module, xair_op_id op, xair_op_view *out_op);
+xair_status xair_block_ops(
+    const xair_module *module,
+    xair_block_id block,
+    const xair_op_id **out_ops,
+    size_t *out_count);
+xair_status xair_block_terminator(
+    const xair_module *module,
+    xair_block_id block,
+    xair_term_view *out_term);
 
 xair_status xair_block_create(
     xair_module *module,

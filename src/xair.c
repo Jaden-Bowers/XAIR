@@ -891,6 +891,59 @@ size_t xair_module_op_count(const xair_module *module) {
     return module == NULL ? 0 : module->op_count;
 }
 
+xair_status xair_module_get_op(const xair_module *module, xair_op_id op, xair_op_view *out_op) {
+    const xair_op_rec *record;
+
+    if (module == NULL || out_op == NULL || op >= module->op_count) {
+        return XAIR_ERR_BAD_ARG;
+    }
+    record = &module->ops[op];
+    memset(out_op, 0, sizeof(*out_op));
+    out_op->opcode = record->opcode;
+    out_op->dst = record->dst;
+    memcpy(out_op->src, record->src, sizeof(out_op->src));
+    out_op->src_count = record->src_count;
+    out_op->endian = (xair_endian)record->endian;
+    out_op->immediate = record->imm;
+    return XAIR_OK;
+}
+
+xair_status xair_block_ops(
+    const xair_module *module,
+    xair_block_id block,
+    const xair_op_id **out_ops,
+    size_t *out_count) {
+    if (!valid_block(module, block) || out_ops == NULL || out_count == NULL) {
+        return XAIR_ERR_BAD_ARG;
+    }
+    *out_ops = module->blocks[block].ops;
+    *out_count = module->blocks[block].op_count;
+    return XAIR_OK;
+}
+
+xair_status xair_block_terminator(
+    const xair_module *module,
+    xair_block_id block,
+    xair_term_view *out_term) {
+    const xair_term_rec *record;
+
+    if (!valid_block(module, block) || out_term == NULL) {
+        return XAIR_ERR_BAD_ARG;
+    }
+    record = &module->blocks[block].term;
+    memset(out_term, 0, sizeof(*out_term));
+    out_term->kind = (xair_term_kind_view)record->kind;
+    out_term->condition = record->condition;
+    out_term->true_target = record->true_target;
+    out_term->false_target = record->false_target;
+    out_term->true_args = term_args_const(module, record, 0);
+    out_term->true_arg_count = record->true_arg_count;
+    out_term->false_args = term_args_const(module, record, 1);
+    out_term->false_arg_count = record->false_arg_count;
+    out_term->code = record->code;
+    return XAIR_OK;
+}
+
 xair_status xair_block_create(xair_module *module, const char *name, xair_block_id *out_block) {
     xair_status status;
     xair_block_id id;
