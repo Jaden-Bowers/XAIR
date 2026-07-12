@@ -10,7 +10,7 @@ summaries, and no opaque helper calls in optimized hot paths.
 Current status: binary-to-IR frontend prototype with raw byte, PE, and ELF
 entry lifting paths plus loader metadata for CFG root discovery.
 
-IR version: XAIR v0.1.0.
+IR version: XAIR v0.2.0.
 
 Implemented pieces:
 - Core XAIR module, verifier, formatter, and metrics.
@@ -47,6 +47,31 @@ for address values. Address updates must use `addr_add`, `addr_sub`,
 
 The v0 IR text format is covered by golden tests. Changes to opcode semantics,
 type rules, or printed IR should be treated as versioned changes.
+
+## Semantic Contract
+
+XAIR integer operations use fixed-width bit-vector semantics. Results are
+truncated to their declared width. Shifts are total: logical shifts at or above
+the value width produce zero, while arithmetic right shift produces all sign
+bits for a negative value and zero for a non-negative value. Rotate counts are
+reduced modulo the value width.
+
+`udiv`, `sdiv`, `urem`, and `srem` use the total SMT bit-vector definitions,
+including their defined zero-divisor results. A machine instruction that faults
+on division by zero or signed quotient overflow must lower its fault condition
+explicitly before using these pure operations. This keeps symbolic and concrete
+evaluation identical and avoids host-language undefined behavior.
+
+`extract` selects a statically indexed, little-endian bit slice. `select` is a
+pure value operation with an `i1` condition and two exactly matching non-memory
+value operands. Memory choice is represented through control flow and block
+parameters instead of selecting memory tokens.
+
+Address arithmetic remains separate from integer arithmetic. Loads and stores
+require matching memory-space address widths, and every store creates a new
+memory version. Trap and fault terminators are explicit path-ending events with
+caller-defined codes. Unsupported lifted instructions end lifting explicitly;
+they are never treated as no-ops.
 
 Construction performs structural value numbering for constants, unary nodes,
 binary nodes, loads, and stores. Constants are pooled globally across blocks.

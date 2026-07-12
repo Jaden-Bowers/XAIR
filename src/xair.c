@@ -6,7 +6,7 @@
 #include <string.h>
 
 #define XAIR_NAME_LEN 32
-#define XAIR_IR_VERSION_TEXT "0.1.0"
+#define XAIR_IR_VERSION_TEXT "0.2.0"
 
 typedef enum {
     XAIR_TERM_NONE = 0,
@@ -455,7 +455,7 @@ static int is_value_type(xair_type type) {
 }
 
 static int valid_int_bits(uint16_t bits) {
-    return bits == 1 || bits == 8 || bits == 16 || bits == 32 || bits == 64 || bits == 128;
+    return bits >= 1 && bits <= 128;
 }
 
 static int valid_addr_bits(uint16_t bits) {
@@ -688,12 +688,18 @@ const char *xair_opcode_name(xair_opcode opcode) {
     case XAIR_OP_ADD: return "add";
     case XAIR_OP_SUB: return "sub";
     case XAIR_OP_MUL: return "mul";
+    case XAIR_OP_UDIV: return "udiv";
+    case XAIR_OP_SDIV: return "sdiv";
+    case XAIR_OP_UREM: return "urem";
+    case XAIR_OP_SREM: return "srem";
     case XAIR_OP_AND: return "and";
     case XAIR_OP_OR: return "or";
     case XAIR_OP_XOR: return "xor";
     case XAIR_OP_SHL: return "shl";
     case XAIR_OP_LSHR: return "lshr";
     case XAIR_OP_ASHR: return "ashr";
+    case XAIR_OP_ROL: return "rol";
+    case XAIR_OP_ROR: return "ror";
     case XAIR_OP_EQ: return "eq";
     case XAIR_OP_NE: return "ne";
     case XAIR_OP_ULT: return "ult";
@@ -703,7 +709,9 @@ const char *xair_opcode_name(xair_opcode opcode) {
     case XAIR_OP_ZEXT: return "zext";
     case XAIR_OP_SEXT: return "sext";
     case XAIR_OP_TRUNC: return "trunc";
+    case XAIR_OP_EXTRACT: return "extract";
     case XAIR_OP_CONCAT: return "concat";
+    case XAIR_OP_SELECT: return "select";
     case XAIR_OP_ADDR_ADD: return "addr_add";
     case XAIR_OP_ADDR_SUB: return "addr_sub";
     case XAIR_OP_INT_TO_ADDR: return "int_to_addr";
@@ -1013,6 +1021,45 @@ xair_status xair_build_binary(
     return add_op(module, block, opcode, result_type, srcs, 2, 0, XAIR_ENDIAN_LE, name, out_value);
 }
 
+xair_status xair_build_extract(
+    xair_module *module,
+    xair_block_id block,
+    xair_type result_type,
+    xair_value_id src,
+    uint16_t lsb,
+    const char *name,
+    xair_value_id *out_value) {
+    xair_value_id srcs[1];
+
+    if (!valid_value(module, src)) {
+        return XAIR_ERR_BAD_ARG;
+    }
+    srcs[0] = src;
+    return add_op(module, block, XAIR_OP_EXTRACT, result_type, srcs, 1,
+        (uint64_t)lsb, XAIR_ENDIAN_LE, name, out_value);
+}
+
+xair_status xair_build_select(
+    xair_module *module,
+    xair_block_id block,
+    xair_value_id condition,
+    xair_value_id true_value,
+    xair_value_id false_value,
+    const char *name,
+    xair_value_id *out_value) {
+    xair_value_id srcs[3];
+
+    if (!valid_value(module, condition) || !valid_value(module, true_value) ||
+        !valid_value(module, false_value)) {
+        return XAIR_ERR_BAD_ARG;
+    }
+    srcs[0] = condition;
+    srcs[1] = true_value;
+    srcs[2] = false_value;
+    return add_op(module, block, XAIR_OP_SELECT, module->values[true_value].type,
+        srcs, 3, 0, XAIR_ENDIAN_LE, name, out_value);
+}
+
 xair_status xair_build_load(
     xair_module *module,
     xair_block_id block,
@@ -1199,6 +1246,10 @@ static xair_status verify_binary_op(const xair_module *module, const xair_op_rec
         }
         return XAIR_OK;
     case XAIR_OP_MUL:
+    case XAIR_OP_UDIV:
+    case XAIR_OP_SDIV:
+    case XAIR_OP_UREM:
+    case XAIR_OP_SREM:
     case XAIR_OP_AND:
     case XAIR_OP_OR:
     case XAIR_OP_XOR:
@@ -1209,6 +1260,8 @@ static xair_status verify_binary_op(const xair_module *module, const xair_op_rec
     case XAIR_OP_SHL:
     case XAIR_OP_LSHR:
     case XAIR_OP_ASHR:
+    case XAIR_OP_ROL:
+    case XAIR_OP_ROR:
         if (!is_int(lhs) || !is_int(rhs) || !xair_type_equal(out, lhs)) {
             return set_error(error, block, op->dst, "%s requires integer operands and lhs result type", xair_opcode_name(op->opcode));
         }
@@ -1264,6 +1317,12 @@ static xair_status verify_unary_op(const xair_module *module, const xair_op_rec 
     case XAIR_OP_TRUNC:
         if (!is_int(src) || !is_int(out) || out.bits >= src.bits) {
             return set_error(error, block, op->dst, "trunc requires narrowing integer result");
+        }
+        return XAIR_OK;
+    case XAIR_OP_EXTRACT:
+        if (!is_int(src) || !is_int(out) || op->imm >= src.bits ||
+            out.bits > (uint16_t)(src.bits - (uint16_t)op->imm)) {
+            return set_error(error, block, op->dst, "extract requires an in-range integer bit slice");
         }
         return XAIR_OK;
     case XAIR_OP_INT_TO_ADDR:
@@ -1323,6 +1382,24 @@ static xair_status verify_memory_op(const xair_module *module, const xair_op_rec
     return set_error(error, block, op->dst, "opcode is not a memory operation");
 }
 
+static xair_status verify_select_op(
+    const xair_module *module,
+    const xair_op_rec *op,
+    xair_block_id block,
+    xair_error *error) {
+    xair_type out = module->values[op->dst].type;
+    xair_type condition = module->values[op->src[0]].type;
+    xair_type true_type = module->values[op->src[1]].type;
+    xair_type false_type = module->values[op->src[2]].type;
+
+    if (!is_i1(condition) || !xair_type_equal(true_type, false_type) ||
+        !xair_type_equal(out, true_type) || is_mem(out)) {
+        return set_error(error, block, op->dst,
+            "select requires i1 condition and matching non-memory value operands");
+    }
+    return XAIR_OK;
+}
+
 static xair_status verify_op(const xair_module *module, const xair_op_rec *op, xair_block_id block, xair_error *error) {
     xair_type out;
 
@@ -1342,6 +1419,7 @@ static xair_status verify_op(const xair_module *module, const xair_op_rec *op, x
     case XAIR_OP_ZEXT:
     case XAIR_OP_SEXT:
     case XAIR_OP_TRUNC:
+    case XAIR_OP_EXTRACT:
     case XAIR_OP_INT_TO_ADDR:
     case XAIR_OP_ADDR_TO_INT:
     case XAIR_OP_FLAGS_LOGIC:
@@ -1355,6 +1433,11 @@ static xair_status verify_op(const xair_module *module, const xair_op_rec *op, x
             return set_error(error, block, op->dst, "unary operation has wrong source count");
         }
         return verify_unary_op(module, op, block, error);
+    case XAIR_OP_SELECT:
+        if (op->src_count != 3) {
+            return set_error(error, block, op->dst, "select has wrong source count");
+        }
+        return verify_select_op(module, op, block, error);
     case XAIR_OP_LOAD:
         if (op->src_count != 2) {
             return set_error(error, block, op->dst, "load has wrong source count");
@@ -1710,6 +1793,64 @@ static int signed_less_u64(uint64_t lhs, uint64_t rhs, uint16_t bits) {
     return lhs < rhs;
 }
 
+static uint64_t bv_negate(uint64_t value, uint16_t bits) {
+    return ((~value) + UINT64_C(1)) & mask_for_bits(bits);
+}
+
+static uint64_t bv_signed_divrem(
+    uint64_t lhs,
+    uint64_t rhs,
+    uint16_t bits,
+    int want_remainder) {
+    uint64_t mask = mask_for_bits(bits);
+    uint64_t sign = sign_bit_for_bits(bits);
+    int lhs_negative;
+    int rhs_negative;
+    uint64_t lhs_magnitude;
+    uint64_t rhs_magnitude;
+    uint64_t result;
+
+    lhs &= mask;
+    rhs &= mask;
+    lhs_negative = (lhs & sign) != 0;
+    rhs_negative = (rhs & sign) != 0;
+    if (rhs == 0) {
+        if (want_remainder) {
+            return lhs;
+        }
+        return lhs_negative ? UINT64_C(1) : mask;
+    }
+    lhs_magnitude = lhs_negative ? bv_negate(lhs, bits) : lhs;
+    rhs_magnitude = rhs_negative ? bv_negate(rhs, bits) : rhs;
+    result = want_remainder ? lhs_magnitude % rhs_magnitude : lhs_magnitude / rhs_magnitude;
+    if (want_remainder ? lhs_negative : (lhs_negative != rhs_negative)) {
+        result = bv_negate(result, bits);
+    }
+    return result & mask;
+}
+
+static uint64_t bv_rotate_left(uint64_t value, uint64_t amount, uint16_t bits) {
+    uint64_t mask = mask_for_bits(bits);
+    uint64_t shift = amount % bits;
+
+    value &= mask;
+    if (shift == 0) {
+        return value;
+    }
+    return ((value << shift) | (value >> (bits - shift))) & mask;
+}
+
+static uint64_t bv_rotate_right(uint64_t value, uint64_t amount, uint16_t bits) {
+    uint64_t mask = mask_for_bits(bits);
+    uint64_t shift = amount % bits;
+
+    value &= mask;
+    if (shift == 0) {
+        return value;
+    }
+    return ((value >> shift) | (value << (bits - shift))) & mask;
+}
+
 static int even_parity8(uint64_t value) {
     uint8_t byte = (uint8_t)(value & 0xffu);
     byte ^= (uint8_t)(byte >> 4u);
@@ -1852,6 +1993,10 @@ static int fold_constant_op(xair_module *module, xair_op_rec *op) {
     case XAIR_OP_ADD:
     case XAIR_OP_SUB:
     case XAIR_OP_MUL:
+    case XAIR_OP_UDIV:
+    case XAIR_OP_SDIV:
+    case XAIR_OP_UREM:
+    case XAIR_OP_SREM:
     case XAIR_OP_AND:
     case XAIR_OP_OR:
     case XAIR_OP_XOR:
@@ -1864,6 +2009,10 @@ static int fold_constant_op(xair_module *module, xair_op_rec *op) {
         case XAIR_OP_ADD: folded = lhs + rhs; break;
         case XAIR_OP_SUB: folded = lhs - rhs; break;
         case XAIR_OP_MUL: folded = lhs * rhs; break;
+        case XAIR_OP_UDIV: folded = rhs == 0 ? mask_for_bits(out.bits) : lhs / rhs; break;
+        case XAIR_OP_SDIV: folded = bv_signed_divrem(lhs, rhs, out.bits, 0); break;
+        case XAIR_OP_UREM: folded = rhs == 0 ? lhs : lhs % rhs; break;
+        case XAIR_OP_SREM: folded = bv_signed_divrem(lhs, rhs, out.bits, 1); break;
         case XAIR_OP_AND: folded = lhs & rhs; break;
         case XAIR_OP_OR: folded = lhs | rhs; break;
         default: folded = lhs ^ rhs; break;
@@ -1874,20 +2023,25 @@ static int fold_constant_op(xair_module *module, xair_op_rec *op) {
     case XAIR_OP_SHL:
     case XAIR_OP_LSHR:
     case XAIR_OP_ASHR:
+    case XAIR_OP_ROL:
+    case XAIR_OP_ROR:
         if (!is_int(out) || out.bits > 64 ||
             !const_u64_value(module, op->src[0], &lhs) ||
             !const_u64_value(module, op->src[1], &rhs)) {
             return 0;
         }
         shift = rhs;
-        if (shift >= out.bits) {
-            return 0;
-        }
         lhs &= mask_for_bits(out.bits);
         if (op->opcode == XAIR_OP_SHL) {
-            folded = lhs << shift;
+            folded = shift >= out.bits ? 0 : lhs << shift;
         } else if (op->opcode == XAIR_OP_LSHR) {
-            folded = lhs >> shift;
+            folded = shift >= out.bits ? 0 : lhs >> shift;
+        } else if (op->opcode == XAIR_OP_ROL) {
+            folded = bv_rotate_left(lhs, shift, out.bits);
+        } else if (op->opcode == XAIR_OP_ROR) {
+            folded = bv_rotate_right(lhs, shift, out.bits);
+        } else if (shift >= out.bits) {
+            folded = (lhs & sign_bit_for_bits(out.bits)) != 0 ? mask_for_bits(out.bits) : 0;
         } else if (shift == 0) {
             folded = lhs;
         } else if ((lhs & sign_bit_for_bits(out.bits)) != 0) {
@@ -1935,6 +2089,23 @@ static int fold_constant_op(xair_module *module, xair_op_rec *op) {
             folded = lhs | ~mask_for_bits(lhs_type.bits);
         } else {
             folded = lhs;
+        }
+        fold_to_const(op, folded, out);
+        return 1;
+
+    case XAIR_OP_EXTRACT:
+        if (!is_int(out) || out.bits > 64 || !const_u64_value(module, op->src[0], &lhs)) {
+            return 0;
+        }
+        fold_to_const(op, lhs >> op->imm, out);
+        return 1;
+
+    case XAIR_OP_SELECT:
+        if (!const_u64_value(module, op->src[0], &lhs)) {
+            return 0;
+        }
+        if (!const_u64_value(module, op->src[lhs != 0 ? 1 : 2], &folded)) {
+            return 0;
         }
         fold_to_const(op, folded, out);
         return 1;
@@ -2407,6 +2578,13 @@ static void print_op(const xair_module *module, xair_printer *printer, const xai
     if (op->src_count >= 2) {
         print_append(printer, ", ");
         print_value_ref(module, printer, op->src[1]);
+    }
+    if (op->src_count >= 3) {
+        print_append(printer, ", ");
+        print_value_ref(module, printer, op->src[2]);
+    }
+    if (op->opcode == XAIR_OP_EXTRACT) {
+        print_append(printer, ", lsb %u", (unsigned)op->imm);
     }
     print_append(printer, "\n");
 }
@@ -2939,6 +3117,18 @@ static xair_status exec_binary_op(
     case XAIR_OP_MUL:
         result = lhs.lo * rhs.lo;
         break;
+    case XAIR_OP_UDIV:
+        result = rhs.lo == 0 ? mask : lhs.lo / rhs.lo;
+        break;
+    case XAIR_OP_SDIV:
+        result = bv_signed_divrem(lhs.lo, rhs.lo, lhs.type.bits, 0);
+        break;
+    case XAIR_OP_UREM:
+        result = rhs.lo == 0 ? lhs.lo : lhs.lo % rhs.lo;
+        break;
+    case XAIR_OP_SREM:
+        result = bv_signed_divrem(lhs.lo, rhs.lo, lhs.type.bits, 1);
+        break;
     case XAIR_OP_AND:
         result = lhs.lo & rhs.lo;
         break;
@@ -2950,30 +3140,29 @@ static xair_status exec_binary_op(
         break;
     case XAIR_OP_SHL:
         shift = rhs.lo;
-        if (shift >= lhs.type.bits) {
-            return XAIR_ERR_UNSUPPORTED;
-        }
-        result = lhs.lo << shift;
+        result = shift >= lhs.type.bits ? 0 : lhs.lo << shift;
         break;
     case XAIR_OP_LSHR:
         shift = rhs.lo;
-        if (shift >= lhs.type.bits) {
-            return XAIR_ERR_UNSUPPORTED;
-        }
-        result = lhs.lo >> shift;
+        result = shift >= lhs.type.bits ? 0 : lhs.lo >> shift;
         break;
     case XAIR_OP_ASHR:
         shift = rhs.lo;
         if (shift >= lhs.type.bits) {
-            return XAIR_ERR_UNSUPPORTED;
-        }
-        if (shift == 0) {
+            result = (lhs.lo & sign_bit_for_bits(lhs.type.bits)) != 0 ? mask : 0;
+        } else if (shift == 0) {
             result = lhs.lo;
         } else if ((lhs.lo & sign_bit_for_bits(lhs.type.bits)) != 0) {
             result = (lhs.lo >> shift) | (mask << (lhs.type.bits - shift));
         } else {
             result = lhs.lo >> shift;
         }
+        break;
+    case XAIR_OP_ROL:
+        result = bv_rotate_left(lhs.lo, rhs.lo, lhs.type.bits);
+        break;
+    case XAIR_OP_ROR:
+        result = bv_rotate_right(lhs.lo, rhs.lo, lhs.type.bits);
         break;
     case XAIR_OP_EQ:
         result = bool_u64(lhs.lo == rhs.lo);
@@ -3045,6 +3234,12 @@ static xair_status exec_unary_op(
             return XAIR_ERR_UNSUPPORTED;
         }
         result = src.lo;
+        break;
+    case XAIR_OP_EXTRACT:
+        if (!is_int(out) || !is_int(src.type) || out.bits > 64) {
+            return XAIR_ERR_UNSUPPORTED;
+        }
+        result = src.lo >> op->imm;
         break;
     case XAIR_OP_FLAGS_LOGIC:
         if (!is_flags(out) || !is_int(src.type) || src.type.bits > 64) {
@@ -3151,6 +3346,21 @@ static xair_status exec_op(xair_exec_state *state, const xair_op_rec *op) {
     }
     if (op->opcode == XAIR_OP_LOAD || op->opcode == XAIR_OP_STORE) {
         return exec_memory_op(state, op, out);
+    }
+    if (op->opcode == XAIR_OP_SELECT) {
+        xair_exec_value condition;
+        xair_exec_value selected;
+        xair_status select_status;
+
+        select_status = exec_read_value(state, op->src[0], &condition);
+        if (select_status != XAIR_OK) {
+            return select_status;
+        }
+        select_status = exec_read_value(state, op->src[(condition.lo & 1u) != 0 ? 1 : 2], &selected);
+        if (select_status != XAIR_OK) {
+            return select_status;
+        }
+        return exec_define_value(state, op->dst, selected);
     }
     if (op->src_count == 1) {
         xair_exec_value src;

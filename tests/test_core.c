@@ -19,10 +19,10 @@ static void require_text_equal(const char *actual, const char *expected) {
     }
 }
 
-static void test_ir_version_is_v0(void) {
+static void test_ir_version_is_v02(void) {
     assert(XAIR_IR_VERSION_MAJOR == 0u);
-    assert(strcmp(xair_ir_version_string(), "0.1.0") == 0);
-    assert(xair_ir_version_u32() == 0x00000100u);
+    assert(strcmp(xair_ir_version_string(), "0.2.0") == 0);
+    assert(xair_ir_version_u32() == 0x00000200u);
 }
 
 static void test_module_fingerprint_is_stable_and_structural(void) {
@@ -850,8 +850,141 @@ static void test_vex_adapter_exit_continuation_carries_state(void) {
     xair_module_destroy(module);
 }
 
+static void test_v02_total_division_semantics(void) {
+    xair_module *module = NULL;
+    xair_exec_state *state = NULL;
+    xair_exec_result result;
+    xair_error error;
+    xair_block_id entry;
+    xair_value_id lhs;
+    xair_value_id negative;
+    xair_value_id divisor;
+    xair_value_id zero;
+    xair_value_id values[8];
+
+    require_ok(xair_module_create(&module));
+    require_ok(xair_block_create(module, "entry", &entry));
+    require_ok(xair_block_add_param(module, entry, xair_type_i(8), "lhs", &lhs));
+    require_ok(xair_block_add_param(module, entry, xair_type_i(8), "negative", &negative));
+    require_ok(xair_block_add_param(module, entry, xair_type_i(8), "divisor", &divisor));
+    require_ok(xair_block_add_param(module, entry, xair_type_i(8), "zero", &zero));
+    require_ok(xair_build_binary(module, entry, XAIR_OP_UDIV, xair_type_i(8), lhs, divisor, "udiv", &values[0]));
+    require_ok(xair_build_binary(module, entry, XAIR_OP_UREM, xair_type_i(8), lhs, divisor, "urem", &values[1]));
+    require_ok(xair_build_binary(module, entry, XAIR_OP_SDIV, xair_type_i(8), negative, divisor, "sdiv", &values[2]));
+    require_ok(xair_build_binary(module, entry, XAIR_OP_SREM, xair_type_i(8), negative, divisor, "srem", &values[3]));
+    require_ok(xair_build_binary(module, entry, XAIR_OP_UDIV, xair_type_i(8), lhs, zero, "udiv_zero", &values[4]));
+    require_ok(xair_build_binary(module, entry, XAIR_OP_UREM, xair_type_i(8), lhs, zero, "urem_zero", &values[5]));
+    require_ok(xair_build_binary(module, entry, XAIR_OP_SDIV, xair_type_i(8), negative, zero, "sdiv_zero", &values[6]));
+    require_ok(xair_build_binary(module, entry, XAIR_OP_SREM, xair_type_i(8), negative, zero, "srem_zero", &values[7]));
+    require_ok(xair_set_return(module, entry, values, 8));
+    require_ok(xair_verify_module(module, &error));
+
+    require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_set_param(state, lhs, xair_exec_i(8, 200)));
+    require_ok(xair_exec_set_param(state, negative, xair_exec_i(8, 156)));
+    require_ok(xair_exec_set_param(state, divisor, xair_exec_i(8, 10)));
+    require_ok(xair_exec_set_param(state, zero, xair_exec_i(8, 0)));
+    require_ok(xair_exec_run(module, entry, state, 8, &result));
+    assert(result.kind == XAIR_EXEC_HALTED_RETURN);
+    assert(result.returns[0].lo == 20);
+    assert(result.returns[1].lo == 0);
+    assert(result.returns[2].lo == 246);
+    assert(result.returns[3].lo == 0);
+    assert(result.returns[4].lo == 255);
+    assert(result.returns[5].lo == 200);
+    assert(result.returns[6].lo == 1);
+    assert(result.returns[7].lo == 156);
+    xair_exec_state_destroy(state);
+    xair_module_destroy(module);
+}
+
+static void test_v02_bitvector_and_select_semantics(void) {
+    xair_module *module = NULL;
+    xair_exec_state *state = NULL;
+    xair_exec_result result;
+    xair_error error;
+    xair_block_id entry;
+    xair_value_id value;
+    xair_value_id amount;
+    xair_value_id condition;
+    xair_value_id false_condition;
+    xair_value_id true_value;
+    xair_value_id false_value;
+    xair_value_id values[8];
+
+    require_ok(xair_module_create(&module));
+    require_ok(xair_block_create(module, "entry", &entry));
+    require_ok(xair_block_add_param(module, entry, xair_type_i(8), "value", &value));
+    require_ok(xair_block_add_param(module, entry, xair_type_i(8), "amount", &amount));
+    require_ok(xair_block_add_param(module, entry, xair_type_i(1), "condition", &condition));
+    require_ok(xair_block_add_param(module, entry, xair_type_i(1), "false_condition", &false_condition));
+    require_ok(xair_block_add_param(module, entry, xair_type_i(8), "true_value", &true_value));
+    require_ok(xair_block_add_param(module, entry, xair_type_i(8), "false_value", &false_value));
+    require_ok(xair_build_binary(module, entry, XAIR_OP_SHL, xair_type_i(8), value, amount, "shl", &values[0]));
+    require_ok(xair_build_binary(module, entry, XAIR_OP_LSHR, xair_type_i(8), value, amount, "lshr", &values[1]));
+    require_ok(xair_build_binary(module, entry, XAIR_OP_ASHR, xair_type_i(8), value, amount, "ashr", &values[2]));
+    require_ok(xair_build_binary(module, entry, XAIR_OP_ROL, xair_type_i(8), value, amount, "rol", &values[3]));
+    require_ok(xair_build_binary(module, entry, XAIR_OP_ROR, xair_type_i(8), value, amount, "ror", &values[4]));
+    require_ok(xair_build_extract(module, entry, xair_type_i(3), value, 2, "slice", &values[5]));
+    require_ok(xair_build_select(module, entry, condition, true_value, false_value, "selected_true", &values[6]));
+    require_ok(xair_build_select(module, entry, false_condition, true_value, false_value, "selected_false", &values[7]));
+    require_ok(xair_set_return(module, entry, values, 8));
+    require_ok(xair_verify_module(module, &error));
+
+    require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_set_param(state, value, xair_exec_i(8, 0xd6)));
+    require_ok(xair_exec_set_param(state, amount, xair_exec_i(8, 9)));
+    require_ok(xair_exec_set_param(state, condition, xair_exec_i(1, 1)));
+    require_ok(xair_exec_set_param(state, false_condition, xair_exec_i(1, 0)));
+    require_ok(xair_exec_set_param(state, true_value, xair_exec_i(8, 0xaa)));
+    require_ok(xair_exec_set_param(state, false_value, xair_exec_i(8, 0x55)));
+    require_ok(xair_exec_run(module, entry, state, 8, &result));
+    assert(result.kind == XAIR_EXEC_HALTED_RETURN);
+    assert(result.returns[0].lo == 0);
+    assert(result.returns[1].lo == 0);
+    assert(result.returns[2].lo == 255);
+    assert(result.returns[3].lo == 0xad);
+    assert(result.returns[4].lo == 0x6b);
+    assert(result.returns[5].lo == 5);
+    assert(result.returns[6].lo == 0xaa);
+    assert(result.returns[7].lo == 0x55);
+    xair_exec_state_destroy(state);
+    xair_module_destroy(module);
+}
+
+static void test_v02_verifier_rejects_invalid_select_and_extract(void) {
+    xair_module *module = NULL;
+    xair_error error;
+    xair_block_id entry;
+    xair_value_id condition;
+    xair_value_id wide;
+    xair_value_id narrow;
+    xair_value_id bad;
+
+    require_ok(xair_module_create(&module));
+    require_ok(xair_block_create(module, "entry", &entry));
+    require_ok(xair_block_add_param(module, entry, xair_type_i(8), "condition", &condition));
+    require_ok(xair_block_add_param(module, entry, xair_type_i(16), "wide", &wide));
+    require_ok(xair_block_add_param(module, entry, xair_type_i(8), "narrow", &narrow));
+    require_ok(xair_build_select(module, entry, condition, wide, narrow, "bad", &bad));
+    require_ok(xair_set_return(module, entry, &bad, 1));
+    assert(xair_verify_module(module, &error) == XAIR_ERR_VERIFY);
+    assert(strstr(error.message, "select requires") != NULL);
+    xair_module_destroy(module);
+
+    module = NULL;
+    require_ok(xair_module_create(&module));
+    require_ok(xair_block_create(module, "entry", &entry));
+    require_ok(xair_block_add_param(module, entry, xair_type_i(8), "narrow", &narrow));
+    require_ok(xair_build_extract(module, entry, xair_type_i(4), narrow, 6, "bad", &bad));
+    require_ok(xair_set_return(module, entry, &bad, 1));
+    assert(xair_verify_module(module, &error) == XAIR_ERR_VERIFY);
+    assert(strstr(error.message, "extract requires") != NULL);
+    xair_module_destroy(module);
+}
+
 int main(void) {
-    test_ir_version_is_v0();
+    test_ir_version_is_v02();
     test_module_fingerprint_is_stable_and_structural();
     test_v0_golden_addr_and_flags_text();
     test_builder_freeze_makes_module_immutable();
@@ -876,5 +1009,8 @@ int main(void) {
     test_exec_step_limit();
     test_vex_adapter_register_memory_sequence();
     test_vex_adapter_exit_continuation_carries_state();
+    test_v02_total_division_semantics();
+    test_v02_bitvector_and_select_semantics();
+    test_v02_verifier_rejects_invalid_select_and_extract();
     return 0;
 }

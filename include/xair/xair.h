@@ -10,7 +10,7 @@ extern "C" {
 
 #define XAIR_INVALID_ID UINT32_MAX
 #define XAIR_IR_VERSION_MAJOR 0u
-#define XAIR_IR_VERSION_MINOR 1u
+#define XAIR_IR_VERSION_MINOR 2u
 #define XAIR_IR_VERSION_PATCH 0u
 
 typedef uint32_t xair_value_id;
@@ -53,12 +53,18 @@ typedef enum {
     XAIR_OP_ADD,
     XAIR_OP_SUB,
     XAIR_OP_MUL,
+    XAIR_OP_UDIV,
+    XAIR_OP_SDIV,
+    XAIR_OP_UREM,
+    XAIR_OP_SREM,
     XAIR_OP_AND,
     XAIR_OP_OR,
     XAIR_OP_XOR,
     XAIR_OP_SHL,
     XAIR_OP_LSHR,
     XAIR_OP_ASHR,
+    XAIR_OP_ROL,
+    XAIR_OP_ROR,
     XAIR_OP_EQ,
     XAIR_OP_NE,
     XAIR_OP_ULT,
@@ -68,7 +74,9 @@ typedef enum {
     XAIR_OP_ZEXT,
     XAIR_OP_SEXT,
     XAIR_OP_TRUNC,
+    XAIR_OP_EXTRACT,
     XAIR_OP_CONCAT,
+    XAIR_OP_SELECT,
     XAIR_OP_ADDR_ADD,
     XAIR_OP_ADDR_SUB,
     XAIR_OP_INT_TO_ADDR,
@@ -222,6 +230,24 @@ xair_status xair_build_binary(
     xair_type result_type,
     xair_value_id lhs,
     xair_value_id rhs,
+    const char *name,
+    xair_value_id *out_value);
+
+xair_status xair_build_extract(
+    xair_module *module,
+    xair_block_id block,
+    xair_type result_type,
+    xair_value_id src,
+    uint16_t lsb,
+    const char *name,
+    xair_value_id *out_value);
+
+xair_status xair_build_select(
+    xair_module *module,
+    xair_block_id block,
+    xair_value_id condition,
+    xair_value_id true_value,
+    xair_value_id false_value,
     const char *name,
     xair_value_id *out_value);
 

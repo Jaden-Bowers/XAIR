@@ -304,6 +304,52 @@ static void test_lift_logic_immediate_branch_executes(void) {
     xair_module_destroy(module);
 }
 
+static void test_lift_supported_alu_and_jnz_execute(void) {
+    static const uint8_t bytes[] = {
+        0x48, 0xb8, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x48, 0xbb, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x48, 0x09, 0xd8,
+        0x48, 0x31, 0xd8,
+        0x48, 0x29, 0xd8,
+        0x90,
+        0x48, 0x85, 0xc0,
+        0x75, 0x02,
+        0xc3
+    };
+    xair_image image;
+    xair_lift_options options;
+    xair_lift_result lift;
+    xair_module *module = NULL;
+    xair_exec_state *state = NULL;
+    xair_exec_result exec;
+    xair_value_id rax;
+    size_t rax_index;
+    size_t condition_index;
+
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0xa000));
+    memset(&options, 0, sizeof(options));
+    options.arch = XAIR_ARCH_X86_64;
+    options.address = 0xa000;
+    options.max_instructions = 16;
+
+    require_ok(xair_module_create(&module));
+    require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    assert(lift.end_kind == XAIR_LIFT_END_DIRECT_CBRANCH);
+    assert(lift.instructions == 8);
+    rax = output_reg_value(&lift, XAIR_X86_RAX);
+    rax_index = return_index_for_value(&lift, rax);
+    condition_index = return_index_for_value(&lift, lift.branch_condition);
+
+    require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_run(module, lift.block, state, 16, &exec));
+    assert(exec.kind == XAIR_EXEC_HALTED_RETURN);
+    assert(exec.returns[rax_index].lo == 0xe1);
+    assert(exec.returns[condition_index].lo == 1);
+
+    xair_exec_state_destroy(state);
+    xair_module_destroy(module);
+}
+
 static void test_lift_stack_frame_memory_executes(void) {
     static const uint8_t bytes[] = {
         0x55,
@@ -596,6 +642,7 @@ int main(void) {
     test_lift_rip_relative_load_executes();
     test_lift_direct_jump_metadata();
     test_lift_logic_immediate_branch_executes();
+    test_lift_supported_alu_and_jnz_execute();
     test_lift_stack_frame_memory_executes();
     test_lift_unsupported_is_explicit();
     test_lift_non_rex64_form_is_unsupported();
