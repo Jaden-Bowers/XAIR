@@ -11,9 +11,10 @@ static void zydis_init_inst(xair_x86_decoded_inst *inst) {
     size_t i;
 
     memset(inst, 0, sizeof(*inst));
-    for (i = 0; i < XAIR_X86_DECODE_MAX_OPERANDS; ++i) {
-        inst->operands[i].value.mem.base = XAIR_X86_REG_COUNT;
-        inst->operands[i].value.mem.index = XAIR_X86_REG_COUNT;
+    for (i = 0; i < XAIR_X86_MAX_OPERANDS; ++i) {
+        inst->operands[i].value.mem.base.parent = XAIR_X86_REG_COUNT;
+        inst->operands[i].value.mem.index.parent = XAIR_X86_REG_COUNT;
+        inst->operands[i].value.reg.parent = XAIR_X86_REG_COUNT;
     }
 }
 
@@ -21,14 +22,39 @@ static int is_ip_register(ZydisRegister reg) {
     return reg == ZYDIS_REGISTER_IP || reg == ZYDIS_REGISTER_EIP || reg == ZYDIS_REGISTER_RIP;
 }
 
-static xair_x86_reg zydis_gpr_to_xair(ZydisRegister reg) {
-    if (reg >= ZYDIS_REGISTER_EAX && reg <= ZYDIS_REGISTER_R15D) {
-        return (xair_x86_reg)(reg - ZYDIS_REGISTER_EAX);
+static xair_x86_register zydis_register_to_xair(ZydisRegister reg) {
+    xair_x86_register out;
+    memset(&out, 0, sizeof(out));
+    out.parent = XAIR_X86_REG_COUNT;
+    if (reg >= ZYDIS_REGISTER_AL && reg <= ZYDIS_REGISTER_BL) {
+        out.reg_class = XAIR_X86_REG_CLASS_GPR; out.parent = (xair_x86_reg)(reg - ZYDIS_REGISTER_AL); out.width = 8;
+    } else if (reg >= ZYDIS_REGISTER_AH && reg <= ZYDIS_REGISTER_BH) {
+        static const xair_x86_reg high8[] = { XAIR_X86_RAX, XAIR_X86_RCX, XAIR_X86_RDX, XAIR_X86_RBX };
+        out.reg_class = XAIR_X86_REG_CLASS_GPR; out.parent = high8[reg - ZYDIS_REGISTER_AH]; out.width = 8; out.bit_offset = 8;
+    } else if (reg >= ZYDIS_REGISTER_SPL && reg <= ZYDIS_REGISTER_R15B) {
+        out.reg_class = XAIR_X86_REG_CLASS_GPR; out.parent = (xair_x86_reg)(reg - ZYDIS_REGISTER_SPL + 4u); out.width = 8;
+    } else if (reg >= ZYDIS_REGISTER_AX && reg <= ZYDIS_REGISTER_R15W) {
+        out.reg_class = XAIR_X86_REG_CLASS_GPR; out.parent = (xair_x86_reg)(reg - ZYDIS_REGISTER_AX); out.width = 16;
+    } else if (reg >= ZYDIS_REGISTER_EAX && reg <= ZYDIS_REGISTER_R15D) {
+        out.reg_class = XAIR_X86_REG_CLASS_GPR; out.parent = (xair_x86_reg)(reg - ZYDIS_REGISTER_EAX); out.width = 32;
+    } else if (reg >= ZYDIS_REGISTER_RAX && reg <= ZYDIS_REGISTER_R15) {
+        out.reg_class = XAIR_X86_REG_CLASS_GPR; out.parent = (xair_x86_reg)(reg - ZYDIS_REGISTER_RAX); out.width = 64;
+    } else if (is_ip_register(reg)) {
+        out.reg_class = XAIR_X86_REG_CLASS_IP; out.width = reg == ZYDIS_REGISTER_RIP ? 64u : reg == ZYDIS_REGISTER_EIP ? 32u : 16u;
+    } else if (reg == ZYDIS_REGISTER_FLAGS || reg == ZYDIS_REGISTER_EFLAGS || reg == ZYDIS_REGISTER_RFLAGS) {
+        out.reg_class = XAIR_X86_REG_CLASS_FLAGS; out.width = reg == ZYDIS_REGISTER_RFLAGS ? 64u : reg == ZYDIS_REGISTER_EFLAGS ? 32u : 16u;
+    } else if (reg >= ZYDIS_REGISTER_ES && reg <= ZYDIS_REGISTER_GS) {
+        out.reg_class = XAIR_X86_REG_CLASS_SEGMENT; out.index = (uint16_t)(reg - ZYDIS_REGISTER_ES); out.width = 16;
+    } else if (reg >= ZYDIS_REGISTER_XMM0 && reg <= ZYDIS_REGISTER_XMM31) {
+        out.reg_class = XAIR_X86_REG_CLASS_VECTOR; out.index = (uint16_t)(reg - ZYDIS_REGISTER_XMM0); out.width = 128;
+    } else if (reg >= ZYDIS_REGISTER_YMM0 && reg <= ZYDIS_REGISTER_YMM31) {
+        out.reg_class = XAIR_X86_REG_CLASS_VECTOR; out.index = (uint16_t)(reg - ZYDIS_REGISTER_YMM0); out.width = 256;
+    } else if (reg >= ZYDIS_REGISTER_ZMM0 && reg <= ZYDIS_REGISTER_ZMM31) {
+        out.reg_class = XAIR_X86_REG_CLASS_VECTOR; out.index = (uint16_t)(reg - ZYDIS_REGISTER_ZMM0); out.width = 512;
+    } else if (reg != ZYDIS_REGISTER_NONE) {
+        out.reg_class = XAIR_X86_REG_CLASS_OTHER;
     }
-    if (reg >= ZYDIS_REGISTER_RAX && reg <= ZYDIS_REGISTER_R15) {
-        return (xair_x86_reg)(reg - ZYDIS_REGISTER_RAX);
-    }
-    return XAIR_X86_REG_COUNT;
+    return out;
 }
 
 static uint8_t raw_opcode_prefix(const ZydisDecodedInstruction *instruction) {
@@ -55,14 +81,18 @@ static uint8_t raw_opcode2(const ZydisDecodedInstruction *instruction) {
     }
 }
 
-static xair_status zydis_unsupported(
-    xair_x86_decoded_inst *inst,
-    const ZydisDecodedInstruction *instruction) {
-    inst->mnemonic = XAIR_X86_MNEMONIC_INVALID;
-    inst->length = instruction->length;
-    inst->raw_opcode = raw_opcode_prefix(instruction);
-    inst->raw_opcode2 = raw_opcode2(instruction);
-    return XAIR_ERR_UNSUPPORTED;
+static uint8_t stable_opcode_map(const ZydisDecodedInstruction *instruction) {
+    if (instruction->encoding == ZYDIS_INSTRUCTION_ENCODING_VEX) return XAIR_X86_OPCODE_MAP_VEX;
+    if (instruction->encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX ||
+        instruction->encoding == ZYDIS_INSTRUCTION_ENCODING_MVEX) return XAIR_X86_OPCODE_MAP_EVEX;
+    if (instruction->encoding == ZYDIS_INSTRUCTION_ENCODING_XOP) return XAIR_X86_OPCODE_MAP_XOP;
+    switch (instruction->opcode_map) {
+    case ZYDIS_OPCODE_MAP_0F: return XAIR_X86_OPCODE_MAP_0F;
+    case ZYDIS_OPCODE_MAP_0F38: return XAIR_X86_OPCODE_MAP_0F38;
+    case ZYDIS_OPCODE_MAP_0F3A: return XAIR_X86_OPCODE_MAP_0F3A;
+    case ZYDIS_OPCODE_MAP_0F0F: return XAIR_X86_OPCODE_MAP_3DNOW;
+    default: return XAIR_X86_OPCODE_MAP_DEFAULT;
+    }
 }
 
 static xair_x86_mnemonic zydis_mnemonic_to_xair(ZydisMnemonic mnemonic) {
@@ -71,6 +101,10 @@ static xair_x86_mnemonic zydis_mnemonic_to_xair(ZydisMnemonic mnemonic) {
         return XAIR_X86_MNEMONIC_NOP;
     case ZYDIS_MNEMONIC_MOV:
         return XAIR_X86_MNEMONIC_MOV;
+    case ZYDIS_MNEMONIC_MOVZX: return XAIR_X86_MNEMONIC_MOVZX;
+    case ZYDIS_MNEMONIC_MOVSX: return XAIR_X86_MNEMONIC_MOVSX;
+    case ZYDIS_MNEMONIC_MOVSXD: return XAIR_X86_MNEMONIC_MOVSXD;
+    case ZYDIS_MNEMONIC_XCHG: return XAIR_X86_MNEMONIC_XCHG;
     case ZYDIS_MNEMONIC_ADD:
         return XAIR_X86_MNEMONIC_ADD;
     case ZYDIS_MNEMONIC_SUB:
@@ -91,75 +125,179 @@ static xair_x86_mnemonic zydis_mnemonic_to_xair(ZydisMnemonic mnemonic) {
         return XAIR_X86_MNEMONIC_PUSH;
     case ZYDIS_MNEMONIC_POP:
         return XAIR_X86_MNEMONIC_POP;
+    case ZYDIS_MNEMONIC_PUSHF: case ZYDIS_MNEMONIC_PUSHFD: case ZYDIS_MNEMONIC_PUSHFQ: return XAIR_X86_MNEMONIC_PUSHF;
+    case ZYDIS_MNEMONIC_POPF: case ZYDIS_MNEMONIC_POPFD: case ZYDIS_MNEMONIC_POPFQ: return XAIR_X86_MNEMONIC_POPF;
+    case ZYDIS_MNEMONIC_LEAVE: return XAIR_X86_MNEMONIC_LEAVE;
+    case ZYDIS_MNEMONIC_ADC: return XAIR_X86_MNEMONIC_ADC;
+    case ZYDIS_MNEMONIC_SBB: return XAIR_X86_MNEMONIC_SBB;
+    case ZYDIS_MNEMONIC_INC: return XAIR_X86_MNEMONIC_INC;
+    case ZYDIS_MNEMONIC_DEC: return XAIR_X86_MNEMONIC_DEC;
+    case ZYDIS_MNEMONIC_NEG: return XAIR_X86_MNEMONIC_NEG;
+    case ZYDIS_MNEMONIC_NOT: return XAIR_X86_MNEMONIC_NOT;
+    case ZYDIS_MNEMONIC_SHL: return XAIR_X86_MNEMONIC_SHL;
+    case ZYDIS_MNEMONIC_SHR: return XAIR_X86_MNEMONIC_SHR;
+    case ZYDIS_MNEMONIC_SAR: return XAIR_X86_MNEMONIC_SAR;
+    case ZYDIS_MNEMONIC_ROL: return XAIR_X86_MNEMONIC_ROL;
+    case ZYDIS_MNEMONIC_ROR: return XAIR_X86_MNEMONIC_ROR;
+    case ZYDIS_MNEMONIC_MUL: return XAIR_X86_MNEMONIC_MUL;
+    case ZYDIS_MNEMONIC_IMUL: return XAIR_X86_MNEMONIC_IMUL;
+    case ZYDIS_MNEMONIC_DIV: return XAIR_X86_MNEMONIC_DIV;
+    case ZYDIS_MNEMONIC_IDIV: return XAIR_X86_MNEMONIC_IDIV;
+    case ZYDIS_MNEMONIC_BT: return XAIR_X86_MNEMONIC_BT;
+    case ZYDIS_MNEMONIC_BTS: return XAIR_X86_MNEMONIC_BTS;
+    case ZYDIS_MNEMONIC_BTR: return XAIR_X86_MNEMONIC_BTR;
+    case ZYDIS_MNEMONIC_BTC: return XAIR_X86_MNEMONIC_BTC;
+    case ZYDIS_MNEMONIC_BSF: return XAIR_X86_MNEMONIC_BSF;
+    case ZYDIS_MNEMONIC_BSR: return XAIR_X86_MNEMONIC_BSR;
+    case ZYDIS_MNEMONIC_TZCNT: return XAIR_X86_MNEMONIC_TZCNT;
+    case ZYDIS_MNEMONIC_LZCNT: return XAIR_X86_MNEMONIC_LZCNT;
+    case ZYDIS_MNEMONIC_POPCNT: return XAIR_X86_MNEMONIC_POPCNT;
+    case ZYDIS_MNEMONIC_BSWAP: return XAIR_X86_MNEMONIC_BSWAP;
+    case ZYDIS_MNEMONIC_CMPXCHG: return XAIR_X86_MNEMONIC_CMPXCHG;
     case ZYDIS_MNEMONIC_CALL:
         return XAIR_X86_MNEMONIC_CALL;
     case ZYDIS_MNEMONIC_JMP:
         return XAIR_X86_MNEMONIC_JMP;
-    case ZYDIS_MNEMONIC_JZ:
-        return XAIR_X86_MNEMONIC_JZ;
-    case ZYDIS_MNEMONIC_JNZ:
-        return XAIR_X86_MNEMONIC_JNZ;
+    case ZYDIS_MNEMONIC_LOOP: return XAIR_X86_MNEMONIC_LOOP;
+    case ZYDIS_MNEMONIC_LOOPE: return XAIR_X86_MNEMONIC_LOOPE;
+    case ZYDIS_MNEMONIC_LOOPNE: return XAIR_X86_MNEMONIC_LOOPNE;
+    case ZYDIS_MNEMONIC_JCXZ: return XAIR_X86_MNEMONIC_JCXZ;
+    case ZYDIS_MNEMONIC_JECXZ: return XAIR_X86_MNEMONIC_JECXZ;
+    case ZYDIS_MNEMONIC_JRCXZ: return XAIR_X86_MNEMONIC_JRCXZ;
     case ZYDIS_MNEMONIC_RET:
         return XAIR_X86_MNEMONIC_RET;
+    case ZYDIS_MNEMONIC_UD2: return XAIR_X86_MNEMONIC_UD2;
+    case ZYDIS_MNEMONIC_INT: return XAIR_X86_MNEMONIC_INT;
+    case ZYDIS_MNEMONIC_INT3: return XAIR_X86_MNEMONIC_INT3;
+    case ZYDIS_MNEMONIC_SYSCALL: return XAIR_X86_MNEMONIC_SYSCALL;
+    case ZYDIS_MNEMONIC_CPUID: return XAIR_X86_MNEMONIC_CPUID;
+    case ZYDIS_MNEMONIC_RDTSC: return XAIR_X86_MNEMONIC_RDTSC;
+    case ZYDIS_MNEMONIC_RDTSCP: return XAIR_X86_MNEMONIC_RDTSCP;
+    case ZYDIS_MNEMONIC_XGETBV: return XAIR_X86_MNEMONIC_XGETBV;
+    case ZYDIS_MNEMONIC_ENDBR64: return XAIR_X86_MNEMONIC_ENDBR64;
     default:
-        return XAIR_X86_MNEMONIC_INVALID;
+        return XAIR_X86_MNEMONIC_OTHER;
+    }
+}
+
+static xair_x86_condition zydis_condition(ZydisMnemonic mnemonic) {
+    switch (mnemonic) {
+    case ZYDIS_MNEMONIC_JO: case ZYDIS_MNEMONIC_SETO: case ZYDIS_MNEMONIC_CMOVO: return XAIR_X86_COND_O;
+    case ZYDIS_MNEMONIC_JNO: case ZYDIS_MNEMONIC_SETNO: case ZYDIS_MNEMONIC_CMOVNO: return XAIR_X86_COND_NO;
+    case ZYDIS_MNEMONIC_JB: case ZYDIS_MNEMONIC_SETB: case ZYDIS_MNEMONIC_CMOVB: return XAIR_X86_COND_B;
+    case ZYDIS_MNEMONIC_JNB: case ZYDIS_MNEMONIC_SETNB: case ZYDIS_MNEMONIC_CMOVNB: return XAIR_X86_COND_AE;
+    case ZYDIS_MNEMONIC_JZ: case ZYDIS_MNEMONIC_SETZ: case ZYDIS_MNEMONIC_CMOVZ: return XAIR_X86_COND_E;
+    case ZYDIS_MNEMONIC_JNZ: case ZYDIS_MNEMONIC_SETNZ: case ZYDIS_MNEMONIC_CMOVNZ: return XAIR_X86_COND_NE;
+    case ZYDIS_MNEMONIC_JBE: case ZYDIS_MNEMONIC_SETBE: case ZYDIS_MNEMONIC_CMOVBE: return XAIR_X86_COND_BE;
+    case ZYDIS_MNEMONIC_JNBE: case ZYDIS_MNEMONIC_SETNBE: case ZYDIS_MNEMONIC_CMOVNBE: return XAIR_X86_COND_A;
+    case ZYDIS_MNEMONIC_JS: case ZYDIS_MNEMONIC_SETS: case ZYDIS_MNEMONIC_CMOVS: return XAIR_X86_COND_S;
+    case ZYDIS_MNEMONIC_JNS: case ZYDIS_MNEMONIC_SETNS: case ZYDIS_MNEMONIC_CMOVNS: return XAIR_X86_COND_NS;
+    case ZYDIS_MNEMONIC_JP: case ZYDIS_MNEMONIC_SETP: case ZYDIS_MNEMONIC_CMOVP: return XAIR_X86_COND_P;
+    case ZYDIS_MNEMONIC_JNP: case ZYDIS_MNEMONIC_SETNP: case ZYDIS_MNEMONIC_CMOVNP: return XAIR_X86_COND_NP;
+    case ZYDIS_MNEMONIC_JL: case ZYDIS_MNEMONIC_SETL: case ZYDIS_MNEMONIC_CMOVL: return XAIR_X86_COND_L;
+    case ZYDIS_MNEMONIC_JNL: case ZYDIS_MNEMONIC_SETNL: case ZYDIS_MNEMONIC_CMOVNL: return XAIR_X86_COND_GE;
+    case ZYDIS_MNEMONIC_JLE: case ZYDIS_MNEMONIC_SETLE: case ZYDIS_MNEMONIC_CMOVLE: return XAIR_X86_COND_LE;
+    case ZYDIS_MNEMONIC_JNLE: case ZYDIS_MNEMONIC_SETNLE: case ZYDIS_MNEMONIC_CMOVNLE: return XAIR_X86_COND_G;
+    default: return XAIR_X86_COND_NONE;
+    }
+}
+
+static xair_x86_flow_kind zydis_flow(const ZydisDecodedInstruction *instruction,
+    const ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT]) {
+    const int direct = instruction->operand_count_visible != 0 &&
+        operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
+    switch (instruction->meta.category) {
+    case ZYDIS_CATEGORY_COND_BR: return XAIR_X86_FLOW_CONDITIONAL_JUMP;
+    case ZYDIS_CATEGORY_UNCOND_BR: return direct ? XAIR_X86_FLOW_DIRECT_JUMP : XAIR_X86_FLOW_INDIRECT_JUMP;
+    case ZYDIS_CATEGORY_CALL: return direct ? XAIR_X86_FLOW_DIRECT_CALL : XAIR_X86_FLOW_INDIRECT_CALL;
+    case ZYDIS_CATEGORY_RET: return XAIR_X86_FLOW_RETURN;
+    case ZYDIS_CATEGORY_INTERRUPT: return XAIR_X86_FLOW_TRAP;
+    default: break;
+    }
+    switch (instruction->mnemonic) {
+    case ZYDIS_MNEMONIC_UD0: case ZYDIS_MNEMONIC_UD1: case ZYDIS_MNEMONIC_UD2:
+    case ZYDIS_MNEMONIC_HLT: return XAIR_X86_FLOW_TRAP;
+    default: return XAIR_X86_FLOW_NORMAL;
+    }
+}
+
+static uint64_t zydis_attributes(const ZydisDecodedInstruction *instruction) {
+    uint64_t result = 0;
+    if ((instruction->attributes & ZYDIS_ATTRIB_HAS_LOCK) != 0) result |= XAIR_X86_ATTR_LOCK;
+    if ((instruction->attributes & (ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPE)) != 0) result |= XAIR_X86_ATTR_REP;
+    if ((instruction->attributes & ZYDIS_ATTRIB_HAS_REPNE) != 0) result |= XAIR_X86_ATTR_REPNE;
+    if ((instruction->attributes & ZYDIS_ATTRIB_HAS_OPERANDSIZE) != 0) result |= XAIR_X86_ATTR_OPERAND_SIZE;
+    if ((instruction->attributes & ZYDIS_ATTRIB_HAS_ADDRESSSIZE) != 0) result |= XAIR_X86_ATTR_ADDRESS_SIZE;
+    if ((instruction->attributes & ZYDIS_ATTRIB_HAS_SEGMENT) != 0) result |= XAIR_X86_ATTR_SEGMENT;
+    if ((instruction->attributes & (ZYDIS_ATTRIB_HAS_REX | ZYDIS_ATTRIB_HAS_REX2)) != 0) result |= XAIR_X86_ATTR_REX;
+    if ((instruction->attributes & (ZYDIS_ATTRIB_HAS_VEX | ZYDIS_ATTRIB_HAS_EVEX | ZYDIS_ATTRIB_HAS_MVEX)) != 0) result |= XAIR_X86_ATTR_VECTOR_PREFIX;
+    return result;
+}
+
+static int16_t zydis_stack_adjustment(const ZydisDecodedInstruction *instruction,
+    const ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT]) {
+    int16_t slot = (int16_t)(instruction->stack_width / 8u);
+    switch (instruction->mnemonic) {
+    case ZYDIS_MNEMONIC_PUSH: case ZYDIS_MNEMONIC_PUSHF: case ZYDIS_MNEMONIC_PUSHFD: case ZYDIS_MNEMONIC_PUSHFQ:
+    case ZYDIS_MNEMONIC_CALL: return (int16_t)-slot;
+    case ZYDIS_MNEMONIC_POP: case ZYDIS_MNEMONIC_POPF: case ZYDIS_MNEMONIC_POPFD: case ZYDIS_MNEMONIC_POPFQ:
+        return slot;
+    case ZYDIS_MNEMONIC_RET:
+        if (instruction->operand_count_visible != 0 && operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            return (int16_t)(slot + (int16_t)operands[0].imm.value.u);
+        }
+        return slot;
+    default: return 0;
     }
 }
 
 static xair_status zydis_set_register_operand(
     xair_x86_operand *out_operand,
-    const ZydisDecodedOperand *operand,
-    uint16_t mode_bits) {
-    xair_x86_reg reg = zydis_gpr_to_xair(operand->reg.value);
-
-    if (reg == XAIR_X86_REG_COUNT || operand->size != mode_bits) {
-        return XAIR_ERR_UNSUPPORTED;
-    }
+    const ZydisDecodedOperand *operand) {
+    xair_x86_register reg = zydis_register_to_xair(operand->reg.value);
     memset(out_operand, 0, sizeof(*out_operand));
     out_operand->kind = XAIR_X86_OPERAND_REGISTER;
     out_operand->size_bits = operand->size;
+    out_operand->element_bits = (uint16_t)operand->element_size;
+    out_operand->element_count = operand->element_count;
     out_operand->value.reg = reg;
     return XAIR_OK;
 }
 
 static xair_status zydis_set_memory_operand(
     xair_x86_operand *out_operand,
-    const ZydisDecodedOperand *operand,
-    uint16_t mode_bits) {
+    const ZydisDecodedOperand *operand) {
     xair_x86_memory_operand mem;
-    xair_x86_reg base;
-    xair_x86_reg index;
 
-    if (operand->size != mode_bits) {
-        return XAIR_ERR_UNSUPPORTED;
-    }
     memset(&mem, 0, sizeof(mem));
-    mem.base = XAIR_X86_REG_COUNT;
-    mem.index = XAIR_X86_REG_COUNT;
+    mem.base.parent = XAIR_X86_REG_COUNT;
+    mem.index.parent = XAIR_X86_REG_COUNT;
     mem.scale = operand->mem.scale == 0 ? 1u : operand->mem.scale;
     mem.displacement = (int64_t)operand->mem.disp.value;
+    mem.segment = zydis_register_to_xair(operand->mem.segment);
+    mem.has_segment = mem.segment.reg_class == XAIR_X86_REG_CLASS_SEGMENT;
     if (is_ip_register(operand->mem.base)) {
         mem.kind = XAIR_X86_MEM_RIP_REL;
     } else {
-        base = zydis_gpr_to_xair(operand->mem.base);
-        if (base != XAIR_X86_REG_COUNT) {
+        mem.base = zydis_register_to_xair(operand->mem.base);
+        if (mem.base.reg_class == XAIR_X86_REG_CLASS_GPR) {
             mem.kind = XAIR_X86_MEM_BASE_INDEX;
             mem.has_base = 1;
-            mem.base = base;
         }
     }
-    index = zydis_gpr_to_xair(operand->mem.index);
-    if (index != XAIR_X86_REG_COUNT) {
+    mem.index = zydis_register_to_xair(operand->mem.index);
+    if (mem.index.reg_class == XAIR_X86_REG_CLASS_GPR) {
         mem.kind = XAIR_X86_MEM_BASE_INDEX;
         mem.has_index = 1;
-        mem.index = index;
     }
     if (mem.kind == XAIR_X86_MEM_INVALID) {
-        mem.kind = XAIR_X86_MEM_BASE_INDEX;
+        mem.kind = XAIR_X86_MEM_ABSOLUTE;
     }
     memset(out_operand, 0, sizeof(*out_operand));
     out_operand->kind = XAIR_X86_OPERAND_MEMORY;
     out_operand->size_bits = operand->size;
+    out_operand->element_bits = (uint16_t)operand->element_size;
+    out_operand->element_count = operand->element_count;
     out_operand->value.mem = mem;
     return XAIR_OK;
 }
@@ -169,25 +307,46 @@ static xair_status zydis_set_immediate_operand(
     const ZydisDecodedOperand *operand) {
     memset(out_operand, 0, sizeof(*out_operand));
     out_operand->kind = XAIR_X86_OPERAND_IMMEDIATE;
-    out_operand->size_bits = operand->imm.size;
-    out_operand->value.imm = operand->imm.is_signed ? (int64_t)operand->imm.value.s : (int64_t)operand->imm.value.u;
+    out_operand->size_bits = operand->size;
+    out_operand->immediate_is_signed = (uint8_t)operand->imm.is_signed;
+    out_operand->immediate_is_relative = (uint8_t)operand->imm.is_relative;
+    out_operand->value.imm = operand->imm.is_signed ? (uint64_t)operand->imm.value.s : operand->imm.value.u;
     return XAIR_OK;
 }
 
 static xair_status zydis_set_operand(
     xair_x86_operand *out_operand,
-    const ZydisDecodedOperand *operand,
-    uint16_t mode_bits) {
+    const ZydisDecodedOperand *operand) {
+    xair_status status;
     switch (operand->type) {
     case ZYDIS_OPERAND_TYPE_REGISTER:
-        return zydis_set_register_operand(out_operand, operand, mode_bits);
+        status = zydis_set_register_operand(out_operand, operand);
+        break;
     case ZYDIS_OPERAND_TYPE_MEMORY:
-        return zydis_set_memory_operand(out_operand, operand, mode_bits);
+        status = zydis_set_memory_operand(out_operand, operand);
+        break;
     case ZYDIS_OPERAND_TYPE_IMMEDIATE:
-        return zydis_set_immediate_operand(out_operand, operand);
+        status = zydis_set_immediate_operand(out_operand, operand);
+        break;
+    case ZYDIS_OPERAND_TYPE_POINTER:
+        memset(out_operand, 0, sizeof(*out_operand));
+        out_operand->kind = XAIR_X86_OPERAND_POINTER;
+        out_operand->size_bits = operand->size;
+        out_operand->value.ptr.segment = operand->ptr.segment;
+        out_operand->value.ptr.offset = operand->ptr.offset;
+        status = XAIR_OK;
+        break;
     default:
-        return XAIR_ERR_UNSUPPORTED;
+        memset(out_operand, 0, sizeof(*out_operand));
+        return XAIR_OK;
     }
+    out_operand->visibility = operand->visibility == ZYDIS_OPERAND_VISIBILITY_IMPLICIT ? XAIR_X86_VISIBILITY_IMPLICIT :
+        operand->visibility == ZYDIS_OPERAND_VISIBILITY_HIDDEN ? XAIR_X86_VISIBILITY_HIDDEN : XAIR_X86_VISIBILITY_EXPLICIT;
+    if ((operand->actions & ZYDIS_OPERAND_ACTION_READ) != 0) out_operand->actions |= XAIR_X86_ACTION_READ;
+    if ((operand->actions & ZYDIS_OPERAND_ACTION_WRITE) != 0) out_operand->actions |= XAIR_X86_ACTION_WRITE;
+    if ((operand->actions & ZYDIS_OPERAND_ACTION_CONDREAD) != 0) out_operand->actions |= XAIR_X86_ACTION_COND_READ;
+    if ((operand->actions & ZYDIS_OPERAND_ACTION_CONDWRITE) != 0) out_operand->actions |= XAIR_X86_ACTION_COND_WRITE;
+    return status;
 }
 
 static xair_status zydis_decode_mode(
@@ -202,32 +361,52 @@ static xair_status zydis_decode_mode(
     xair_x86_decoded_inst inst;
     ZyanU8 i;
 
+    (void)mode_bits;
+
     if (decoder == NULL || bytes == NULL || out_inst == NULL || size == 0) {
         return XAIR_ERR_BAD_ARG;
     }
     zstatus = ZydisDecoderDecodeFull(decoder, bytes, (ZyanUSize)size, &instruction, operands);
     if (!ZYAN_SUCCESS(zstatus)) {
         zydis_init_inst(out_inst);
-        return XAIR_ERR_UNSUPPORTED;
+        out_inst->error = zstatus == ZYDIS_STATUS_NO_MORE_DATA ? XAIR_X86_DECODE_TRUNCATED : XAIR_X86_DECODE_MALFORMED;
+        return zstatus == ZYDIS_STATUS_NO_MORE_DATA ? XAIR_ERR_RANGE : XAIR_ERR_UNSUPPORTED;
     }
     zydis_init_inst(&inst);
     inst.mnemonic = zydis_mnemonic_to_xair(instruction.mnemonic);
+    inst.decoder_mnemonic = (uint32_t)instruction.mnemonic;
     inst.length = instruction.length;
+    memcpy(inst.bytes, bytes, instruction.length);
     inst.raw_opcode = raw_opcode_prefix(&instruction);
     inst.raw_opcode2 = raw_opcode2(&instruction);
-    if (inst.mnemonic == XAIR_X86_MNEMONIC_INVALID ||
-        instruction.operand_count_visible > XAIR_X86_DECODE_MAX_OPERANDS) {
-        *out_inst = inst;
-        return zydis_unsupported(out_inst, &instruction);
+    inst.opcode_map = stable_opcode_map(&instruction);
+    inst.operand_count = instruction.operand_count > XAIR_X86_MAX_OPERANDS ? XAIR_X86_MAX_OPERANDS : instruction.operand_count;
+    inst.visible_operand_count = instruction.operand_count_visible;
+    inst.operand_width = instruction.operand_width;
+    inst.address_width = instruction.address_width;
+    inst.stack_width = instruction.stack_width;
+    inst.condition = zydis_condition(instruction.mnemonic);
+    inst.flow = zydis_flow(&instruction, operands);
+    if (inst.flow == XAIR_X86_FLOW_CONDITIONAL_JUMP && inst.condition != XAIR_X86_COND_NONE)
+        inst.mnemonic = XAIR_X86_MNEMONIC_JCC;
+    else if (inst.condition != XAIR_X86_COND_NONE && instruction.meta.category == ZYDIS_CATEGORY_SETCC)
+        inst.mnemonic = XAIR_X86_MNEMONIC_SETCC;
+    else if (inst.condition != XAIR_X86_COND_NONE && instruction.meta.category == ZYDIS_CATEGORY_CMOV)
+        inst.mnemonic = XAIR_X86_MNEMONIC_CMOVCC;
+    if (instruction.meta.category == ZYDIS_CATEGORY_STRINGOP) inst.mnemonic = XAIR_X86_MNEMONIC_STRING;
+    if (instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_VEX || instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX ||
+        instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_MVEX || instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_XOP) {
+        if (inst.mnemonic == XAIR_X86_MNEMONIC_OTHER) inst.mnemonic = XAIR_X86_MNEMONIC_VECTOR;
     }
-    inst.operand_count = instruction.operand_count_visible;
-    for (i = 0; i < instruction.operand_count_visible; ++i) {
-        xair_status status = zydis_set_operand(&inst.operands[i], &operands[i], mode_bits);
-
-        if (status != XAIR_OK) {
-            *out_inst = inst;
-            return zydis_unsupported(out_inst, &instruction);
-        }
+    inst.attributes = zydis_attributes(&instruction);
+    inst.stack_adjustment = zydis_stack_adjustment(&instruction, operands);
+    if (instruction.cpu_flags != NULL) {
+        inst.flags_read = instruction.cpu_flags->tested;
+        inst.flags_written = instruction.cpu_flags->modified | instruction.cpu_flags->set_0 | instruction.cpu_flags->set_1;
+        inst.flags_undefined = instruction.cpu_flags->undefined;
+    }
+    for (i = 0; i < inst.operand_count; ++i) {
+        (void)zydis_set_operand(&inst.operands[i], &operands[i]);
     }
     *out_inst = inst;
     return XAIR_OK;

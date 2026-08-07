@@ -18,6 +18,7 @@ docs/*
 !docs/semantics.md
 !docs/x86-instruction-support.csv
 !docs/x86-instruction-support.md
+!docs/x86-frontend-v1.md
 !docs/building.md
 !docs/thread-safety.md
 !docs/diagnostics-and-limits.md

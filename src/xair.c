@@ -2110,7 +2110,11 @@ static xair_status verify_target_args(
             return set_error(error, src_block, arg, "terminator argument is not available in source block");
         }
         if (!xair_type_equal(module->values[arg].type, module->values[param].type)) {
-            return set_error(error, src_block, arg, "terminator argument type does not match target parameter");
+            return set_error(error, src_block, arg,
+                "terminator argument %u type %u/%u/%u does not match parameter %u type %u/%u/%u",
+                (unsigned)arg, (unsigned)module->values[arg].type.kind, (unsigned)module->values[arg].type.bits,
+                (unsigned)module->values[arg].type.aux, (unsigned)param, (unsigned)module->values[param].type.kind,
+                (unsigned)module->values[param].type.bits, (unsigned)module->values[param].type.aux);
         }
     }
     return XAIR_OK;
@@ -3698,7 +3702,9 @@ fail: free(w.data); return status;
 
 static int read_bytes(xair_blob_reader *r, void *out, size_t size) {
     if (size > r->size - r->offset) return 0;
-    if (size != 0) memcpy(out, r->data + r->offset, size); r->offset += size; return 1;
+    if (size != 0) memcpy(out, r->data + r->offset, size);
+    r->offset += size;
+    return 1;
 }
 static int read_u8(xair_blob_reader *r, uint8_t *v) { return read_bytes(r, v, 1u); }
 static int read_u16(xair_blob_reader *r, uint16_t *v) {
@@ -3710,7 +3716,8 @@ static int read_u32(xair_blob_reader *r, uint32_t *v) {
 }
 static int read_u64(xair_blob_reader *r, uint64_t *v) {
     uint8_t b[8]; size_t i; if (!read_bytes(r, b, 8u)) return 0; *v = 0;
-    for (i = 0; i < 8u; ++i) *v |= (uint64_t)b[i] << (i * 8u); return 1;
+    for (i = 0; i < 8u; ++i) *v |= (uint64_t)b[i] << (i * 8u);
+    return 1;
 }
 static int read_string(xair_blob_reader *r, char **out) {
     uint32_t n; char *s; if (!read_u32(r, &n) || n > r->size - r->offset) return 0;
@@ -3730,7 +3737,8 @@ xair_status xair_module_deserialize(const uint8_t *data, size_t size,
     xair_module **out_module, xair_error *error) {
     xair_blob_reader r = {data, size, 0}; xair_module *m = NULL; uint32_t u, count, version;
     uint8_t byte; uint64_t u64; size_t i, j; xair_status status;
-    if (data == NULL || out_module == NULL) return XAIR_ERR_BAD_ARG; *out_module = NULL;
+    if (data == NULL || out_module == NULL) return XAIR_ERR_BAD_ARG;
+    *out_module = NULL;
     BR(read_u32(&r, &u)); if (u != XAIR_SERIALIZATION_MAGIC) goto malformed;
     BR(read_u32(&r, &u)); if (u != XAIR_SERIALIZATION_SCHEMA) return XAIR_ERR_SCHEMA_MISMATCH;
     BR(read_u32(&r, &version)); if (version != xair_ir_version_u32()) return XAIR_ERR_SCHEMA_MISMATCH;
@@ -3778,7 +3786,8 @@ xair_status xair_module_deserialize(const uint8_t *data, size_t size,
     BR(read_u32(&r,&count)); BR(sane_count(&r,count,62u));
     if(count){m->ops=(xair_op_rec*)calloc(count,sizeof(*m->ops));if(m->ops==NULL)goto oom;}m->op_count=m->op_cap=count;
     for(i=0;i<count;++i){xair_op_rec*o=&m->ops[i];BR(read_u32(&r,&u));o->opcode=(xair_opcode)u;BR(read_u32(&r,&o->dst));
-        for(j=0;j<3u;++j)BR(read_u32(&r,&o->src[j]));BR(read_u8(&r,&o->src_count));BR(read_u8(&r,&o->endian));
+        for(j=0;j<3u;++j) BR(read_u32(&r,&o->src[j]));
+        BR(read_u8(&r,&o->src_count));BR(read_u8(&r,&o->endian));
         BR(read_u64(&r,&o->imm));BR(read_u64(&r,&o->imm_hi));BR(read_u32(&r,&o->input_offset));BR(read_u16(&r,&o->input_count));
         BR(read_u32(&r,&o->result_offset));BR(read_u16(&r,&o->result_count));BR(read_u32(&r,&o->attribute_offset));
         BR(read_u32(&r,&o->source_offset));BR(read_u16(&r,&o->source_count));}
@@ -3792,7 +3801,8 @@ xair_status xair_module_deserialize(const uint8_t *data, size_t size,
         BR(read_u64(&r,&u64));if(u64>SIZE_MAX)goto malformed;t->false_arg_offset=(size_t)u64;BR(read_u64(&r,&u64));if(u64>SIZE_MAX)goto malformed;t->false_arg_count=(size_t)u64;
         BR(read_u32(&r,&t->code));BR(read_u32(&r,&t->source_offset));BR(read_u16(&r,&t->source_count));}
     BR(read_u8(&r,&byte)); if(r.offset!=r.size)goto malformed; m->frozen=byte?1:0;m->current_source=XAIR_INVALID_SOURCE_ID;
-    if(xair_verify_module(m,error)!=XAIR_OK)goto malformed;*out_module=m;return XAIR_OK;
+    if(xair_verify_module(m,error)!=XAIR_OK)goto malformed;
+    *out_module=m;return XAIR_OK;
 oom: xair_module_destroy(m); return XAIR_ERR_OOM;
 malformed: xair_module_destroy(m); if(error!=NULL)set_error(error,XAIR_INVALID_ID,XAIR_INVALID_ID,"malformed XA IR v0.3 module"); return XAIR_ERR_MALFORMED_BINARY;
 }

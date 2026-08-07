@@ -356,6 +356,27 @@ static void test_lift_direct_jump_metadata(void) {
     xair_module_destroy(module);
 }
 
+static void test_lift_indirect_jump_retains_target(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t bytes[] = {0xff, 0xe0};
+    xair_image image; xair_lift_options options; xair_lift_result lift; xair_exec_result exec;
+    xair_module *module = NULL; xair_exec_state *state = NULL; xair_value_id rax_in; size_t target_index;
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x4100));
+    memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+    require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    assert(lift.end_kind == XAIR_LIFT_END_INDIRECT_JUMP);
+    assert(lift.indirect_target != XAIR_INVALID_ID);
+    rax_in = input_reg_value(&lift, XAIR_X86_RAX);
+    target_index = return_index_for_value(&lift, lift.indirect_target);
+    require_ok(xair_verify_module(module, NULL)); require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_set_param(state, rax_in, xair_exec_i(64, UINT64_C(0x1234567812345678))));
+    require_ok(xair_exec_run(module, lift.block, state, 32, &exec));
+    assert(exec.kind == XAIR_EXEC_HALTED_RETURN);
+    assert(exec.returns[target_index].lo == UINT64_C(0x1234567812345678));
+    xair_exec_state_destroy(state); xair_module_destroy(module);
+#endif
+}
+
 static void test_lift_logic_immediate_branch_executes(void) {
     static const uint8_t bytes[] = {
         0x48, 0xb8, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -508,7 +529,7 @@ static void test_lift_stack_frame_memory_executes(void) {
     xair_module_destroy(module);
 }
 
-static void test_lift_unsupported_is_explicit(void) {
+static void test_lift_cpuid_is_modeled_intrinsic(void) {
     static const uint8_t bytes[] = {0x0f, 0xa2};
     xair_image image;
     xair_lift_options options;
@@ -519,6 +540,7 @@ static void test_lift_unsupported_is_explicit(void) {
     const xair_source_id *sources;
     size_t source_count;
     xair_source_record source;
+    xair_op_id intrinsic_op = XAIR_INVALID_ID;
 
     require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x3000));
     memset(&options, 0, sizeof(options));
@@ -529,10 +551,16 @@ static void test_lift_unsupported_is_explicit(void) {
     require_ok(xair_lift_basic_block(module, &image, &options, &lift));
     assert(lift.end_kind == XAIR_LIFT_END_FALLTHROUGH);
     assert(lift.instructions == 1);
-    assert(xair_module_op_count(module) == 1);
-    require_ok(xair_module_get_op_v3(module, 0, &op));
-    assert(op.opcode == XAIR_OP_OPAQUE_EFFECT);
-    require_ok(xair_op_sources(module, 0, &sources, &source_count));
+    {
+        size_t i;
+        int found = 0;
+        for (i = 0; i < xair_module_op_count(module); ++i) {
+            require_ok(xair_module_get_op_v3(module, (xair_op_id)i, &op));
+            if (op.opcode == XAIR_OP_INTRINSIC) { found = 1; intrinsic_op = (xair_op_id)i; break; }
+        }
+        assert(found);
+    }
+    require_ok(xair_op_sources(module, intrinsic_op, &sources, &source_count));
     assert(source_count == 1);
     require_ok(xair_module_get_source(module, sources[0], &source));
     assert(source.location.instruction_va == 0x3000);
@@ -541,13 +569,17 @@ static void test_lift_unsupported_is_explicit(void) {
     xair_module_destroy(module);
 }
 
-static void test_lift_non_rex64_form_is_unsupported(void) {
+static void test_lift_eax_write_zero_extends_rax(void) {
     static const uint8_t bytes[] = {0xb8, 0x01, 0x00, 0x00, 0x00};
     xair_image image;
     xair_lift_options options;
     xair_lift_result lift;
     xair_error error;
     xair_module *module = NULL;
+    xair_exec_state *state = NULL;
+    xair_exec_result exec;
+    xair_value_id rax;
+    size_t rax_index;
 
     require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x5000));
     memset(&options, 0, sizeof(options));
@@ -557,9 +589,15 @@ static void test_lift_non_rex64_form_is_unsupported(void) {
     require_ok(xair_module_create(&module));
     require_ok(xair_lift_basic_block(module, &image, &options, &lift));
     assert(lift.end_kind == XAIR_LIFT_END_FALLTHROUGH);
-    assert(xair_module_op_count(module) == 1);
+    rax = output_reg_value(&lift, XAIR_X86_RAX);
+    assert(xair_value_type(module, rax).bits == 64);
+    rax_index = return_index_for_value(&lift, rax);
+    require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_run(module, lift.block, state, 8, &exec));
+    assert(exec.returns[rax_index].lo == 1);
     require_ok(xair_verify_module(module, &error));
 
+    xair_exec_state_destroy(state);
     xair_module_destroy(module);
 }
 
@@ -770,6 +808,261 @@ static void test_lift_win64_call_is_first_class_and_provenanced(void) {
     xair_module_destroy(module);
 }
 
+static void test_canonical_decoder_records_aliases_effects_and_errors(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t locked_cmpxchg[] = {0xf0, 0x48, 0x0f, 0xb1, 0x0b};
+    static const uint8_t truncated[] = {0x0f};
+    xair_x86_decoded_inst decoded;
+    size_t i;
+    int saw_memory = 0, saw_implicit_rax = 0;
+    require_ok(xair_x86_decode_instruction(XAIR_ARCH_X86_64, locked_cmpxchg,
+        sizeof(locked_cmpxchg), 0x1000, &decoded));
+    assert(decoded.mnemonic == XAIR_X86_MNEMONIC_CMPXCHG);
+    assert(decoded.length == sizeof(locked_cmpxchg));
+    assert(memcmp(decoded.bytes, locked_cmpxchg, sizeof(locked_cmpxchg)) == 0);
+    assert((decoded.attributes & XAIR_X86_ATTR_LOCK) != 0);
+    assert(decoded.flags_written != 0);
+    assert(decoded.operand_count > decoded.visible_operand_count);
+    for (i = 0; i < decoded.operand_count; ++i) {
+        const xair_x86_operand *operand = &decoded.operands[i];
+        if (operand->kind == XAIR_X86_OPERAND_MEMORY) {
+            saw_memory = 1;
+            assert((operand->actions & (XAIR_X86_ACTION_READ | XAIR_X86_ACTION_WRITE)) != 0);
+        }
+        if (operand->kind == XAIR_X86_OPERAND_REGISTER &&
+            operand->visibility != XAIR_X86_VISIBILITY_EXPLICIT &&
+            operand->value.reg.parent == XAIR_X86_RAX) saw_implicit_rax = 1;
+    }
+    assert(saw_memory && saw_implicit_rax);
+    assert(xair_x86_decode_instruction(XAIR_ARCH_X86_64, truncated, sizeof(truncated),
+        0x2000, &decoded) == XAIR_ERR_RANGE);
+    assert(decoded.error == XAIR_X86_DECODE_TRUNCATED);
+#endif
+}
+
+static void test_canonical_decoder_all_conditions(void) {
+#if XAIR_HAVE_ZYDIS
+    static const xair_x86_condition expected[16] = {
+        XAIR_X86_COND_O, XAIR_X86_COND_NO, XAIR_X86_COND_B, XAIR_X86_COND_AE,
+        XAIR_X86_COND_E, XAIR_X86_COND_NE, XAIR_X86_COND_BE, XAIR_X86_COND_A,
+        XAIR_X86_COND_S, XAIR_X86_COND_NS, XAIR_X86_COND_P, XAIR_X86_COND_NP,
+        XAIR_X86_COND_L, XAIR_X86_COND_GE, XAIR_X86_COND_LE, XAIR_X86_COND_G
+    };
+    unsigned i;
+    for (i = 0; i < 16; ++i) {
+        uint8_t bytes[2] = {(uint8_t)(0x70u + i), 0};
+        xair_x86_decoded_inst decoded;
+        require_ok(xair_x86_decode_instruction(XAIR_ARCH_X86_64, bytes, sizeof(bytes), 0x3000, &decoded));
+        assert(decoded.mnemonic == XAIR_X86_MNEMONIC_JCC);
+        assert(decoded.condition == expected[i]);
+        assert(decoded.flow == XAIR_X86_FLOW_CONDITIONAL_JUMP);
+        assert(decoded.branch_target_valid && decoded.branch_target == 0x3002);
+    }
+#endif
+}
+
+static void test_partial_register_aliases_execute_exactly(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t bytes[] = {
+        0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        0x66, 0xb8, 0xaa, 0x99,
+        0xb0, 0xbb,
+        0xb4, 0xcc,
+        0xc3
+    };
+    xair_module *module = NULL; xair_exec_state *state = NULL;
+    xair_image image; xair_lift_options options; xair_lift_result lift; xair_exec_result exec;
+    xair_value_id rax; size_t index;
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x4000));
+    memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+    require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    rax = output_reg_value(&lift, XAIR_X86_RAX); index = return_index_for_value(&lift, rax);
+    require_ok(xair_exec_state_create(module, &state)); require_ok(xair_exec_run(module, lift.block, state, 32, &exec));
+    assert(exec.returns[index].lo == UINT64_C(0x112233445566ccbb));
+    xair_exec_state_destroy(state); xair_module_destroy(module);
+#endif
+}
+
+static void test_all_gpr_alias_descriptors(void) {
+#if XAIR_HAVE_ZYDIS
+    unsigned parent;
+    for (parent = 0; parent < XAIR_X86_REG_COUNT; ++parent) {
+        uint8_t forms[4][12] = {{0}};
+        size_t sizes[4];
+        unsigned form;
+        size_t offset = 0;
+        forms[0][offset++] = (uint8_t)(0x48u | (parent >= 8u ? 1u : 0u));
+        forms[0][offset++] = (uint8_t)(0xb8u + (parent & 7u)); sizes[0] = offset + 8u;
+        offset = 0;
+        if (parent >= 8u) forms[1][offset++] = 0x41;
+        forms[1][offset++] = (uint8_t)(0xb8u + (parent & 7u)); sizes[1] = offset + 4u;
+        offset = 0; forms[2][offset++] = 0x66;
+        if (parent >= 8u) forms[2][offset++] = 0x41;
+        forms[2][offset++] = (uint8_t)(0xb8u + (parent & 7u)); sizes[2] = offset + 2u;
+        offset = 0;
+        if (parent >= 4u) forms[3][offset++] = (uint8_t)(0x40u | (parent >= 8u ? 1u : 0u));
+        forms[3][offset++] = (uint8_t)(0xb0u + (parent & 7u)); sizes[3] = offset + 1u;
+        for (form = 0; form < 4u; ++form) {
+            static const uint16_t widths[4] = {64u, 32u, 16u, 8u};
+            xair_x86_decoded_inst decoded;
+            require_ok(xair_x86_decode_instruction(XAIR_ARCH_X86_64, forms[form], sizes[form], 0, &decoded));
+            assert(decoded.operands[0].kind == XAIR_X86_OPERAND_REGISTER);
+            assert(decoded.operands[0].value.reg.parent == (xair_x86_reg)parent);
+            assert(decoded.operands[0].value.reg.width == widths[form]);
+            assert(decoded.operands[0].value.reg.bit_offset == 0);
+        }
+    }
+    for (parent = 0; parent < 4u; ++parent) {
+        uint8_t bytes[2] = {(uint8_t)(0xb4u + parent), 0};
+        xair_x86_decoded_inst decoded;
+        require_ok(xair_x86_decode_instruction(XAIR_ARCH_X86_64, bytes, sizeof(bytes), 0, &decoded));
+        assert(decoded.operands[0].value.reg.parent == (xair_x86_reg)parent);
+        assert(decoded.operands[0].value.reg.width == 8u);
+        assert(decoded.operands[0].value.reg.bit_offset == 8u);
+    }
+#endif
+}
+
+static void test_shift_mask_flags_setcc_and_bit_count_execute(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t bytes[] = {
+        0xb8, 0x01, 0x00, 0x00, 0x00,
+        0xb9, 0x41, 0x00, 0x00, 0x00,
+        0xbb, 0x00, 0x00, 0x00, 0x00,
+        0x48, 0xd3, 0xe0,
+        0x0f, 0x90, 0xc3,
+        0x0f, 0xc8,
+        0xf3, 0x0f, 0xb8, 0xc8,
+        0xc3
+    };
+    xair_module *module = NULL; xair_exec_state *state = NULL;
+    xair_image image; xair_lift_options options; xair_lift_result lift; xair_exec_result exec;
+    xair_value_id rax, rbx, rcx; size_t rax_i, rbx_i, rcx_i;
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x5000));
+    memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+    require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    rax = output_reg_value(&lift, XAIR_X86_RAX); rbx = output_reg_value(&lift, XAIR_X86_RBX);
+    rcx = output_reg_value(&lift, XAIR_X86_RCX);
+    rax_i = return_index_for_value(&lift, rax); rbx_i = return_index_for_value(&lift, rbx); rcx_i = return_index_for_value(&lift, rcx);
+    require_ok(xair_exec_state_create(module, &state)); require_ok(xair_exec_run(module, lift.block, state, 512, &exec));
+    assert(exec.kind == XAIR_EXEC_HALTED_RETURN);
+    assert(exec.returns[rax_i].lo == UINT64_C(0x02000000));
+    assert((exec.returns[rbx_i].lo & 0xffu) == 0);
+    assert(exec.returns[rcx_i].lo == 1);
+    xair_exec_state_destroy(state); xair_module_destroy(module);
+#endif
+}
+
+static void test_pushf_popf_restore_condition_flags(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t bytes[] = {
+        0xb8, 0x01, 0x00, 0x00, 0x00,
+        0x83, 0xe8, 0x02,
+        0x9c,
+        0x31, 0xc0,
+        0x9d,
+        0x0f, 0x92, 0xc3,
+        0xc3
+    };
+    xair_module *module = NULL; xair_exec_state *state = NULL;
+    xair_image image; xair_lift_options options; xair_lift_result lift; xair_exec_result exec;
+    xair_value_id rbx, rbx_in, rsp_in, memory_in; size_t rbx_index;
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x5800));
+    memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+    require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    rbx = output_reg_value(&lift, XAIR_X86_RBX); rbx_index = return_index_for_value(&lift, rbx);
+    rbx_in = input_reg_value(&lift, XAIR_X86_RBX); rsp_in = input_reg_value(&lift, XAIR_X86_RSP);
+    memory_in = lift.memory_in;
+    require_ok(xair_verify_module(module, NULL));
+    require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_set_param(state, rbx_in, xair_exec_i(64, 0)));
+    require_ok(xair_exec_set_param(state, rsp_in, xair_exec_i(64, 0x9000)));
+    require_ok(xair_exec_set_param(state, memory_in, xair_exec_mem(0, 64)));
+    require_ok(xair_exec_run(module, lift.block, state, 512, &exec));
+    assert(exec.kind == XAIR_EXEC_HALTED_RETURN);
+    assert((exec.returns[rbx_index].lo & 0xffu) == 1u);
+    xair_exec_state_destroy(state); xair_module_destroy(module);
+#endif
+}
+
+static void test_loopne_has_counter_and_flag_semantics(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t bytes[] = {
+        0xb9, 0x02, 0x00, 0x00, 0x00,
+        0x31, 0xc0,
+        0xe0, 0x00
+    };
+    xair_module *module = NULL; xair_exec_state *state = NULL;
+    xair_image image; xair_lift_options options; xair_lift_result lift; xair_exec_result exec;
+    xair_value_id rcx, rax_in; size_t rcx_index, condition_index;
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x5900));
+    memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+    require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    assert(lift.end_kind == XAIR_LIFT_END_DIRECT_CBRANCH);
+    rcx = output_reg_value(&lift, XAIR_X86_RCX); rcx_index = return_index_for_value(&lift, rcx);
+    rax_in = input_reg_value(&lift, XAIR_X86_RAX);
+    condition_index = return_index_for_value(&lift, lift.branch_condition);
+    require_ok(xair_verify_module(module, NULL)); require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_set_param(state, rax_in, xair_exec_i(64, 0)));
+    require_ok(xair_exec_run(module, lift.block, state, 512, &exec));
+    assert(exec.kind == XAIR_EXEC_HALTED_RETURN);
+    assert(exec.returns[rcx_index].lo == 1u);
+    assert(exec.returns[condition_index].lo == 0u);
+    xair_exec_state_destroy(state); xair_module_destroy(module);
+#endif
+}
+
+static void test_decoder_fuzz_15_byte_sequences_do_not_crash(void) {
+#if XAIR_HAVE_ZYDIS
+    uint32_t state = UINT32_C(0x9e3779b9);
+    size_t iteration, i;
+    for (iteration = 0; iteration < 10000; ++iteration) {
+        uint8_t bytes[XAIR_X86_MAX_INSTRUCTION_LENGTH];
+        xair_x86_decoded_inst decoded;
+        xair_status status;
+        for (i = 0; i < sizeof(bytes); ++i) {
+            state ^= state << 13; state ^= state >> 17; state ^= state << 5; bytes[i] = (uint8_t)state;
+        }
+        status = xair_x86_decode_instruction(XAIR_ARCH_X86_64, bytes, sizeof(bytes), iteration, &decoded);
+        assert(status == XAIR_OK || status == XAIR_ERR_RANGE || status == XAIR_ERR_UNSUPPORTED);
+        if (status == XAIR_OK) assert(decoded.length >= 1 && decoded.length <= XAIR_X86_MAX_INSTRUCTION_LENGTH);
+    }
+#endif
+}
+
+static void test_generated_scalar_differential_50000_cases(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t opcodes[] = {0x05, 0x2d, 0x25, 0x0d, 0x35};
+    uint32_t random_state = UINT32_C(0x243f6a88);
+    size_t family, iteration;
+    for (family = 0; family < sizeof(opcodes); ++family) {
+        for (iteration = 0; iteration < 10000; ++iteration) {
+            uint8_t bytes[11] = {0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc3};
+            uint32_t lhs, rhs, expected;
+            xair_module *module = NULL; xair_exec_state *exec_state = NULL;
+            xair_image image; xair_lift_options options; xair_lift_result lift; xair_exec_result exec;
+            xair_value_id eax; size_t eax_index;
+            random_state ^= random_state << 13; random_state ^= random_state >> 17; random_state ^= random_state << 5;
+            lhs = random_state;
+            random_state ^= random_state << 13; random_state ^= random_state >> 17; random_state ^= random_state << 5;
+            rhs = random_state;
+            bytes[1] = (uint8_t)lhs; bytes[2] = (uint8_t)(lhs >> 8); bytes[3] = (uint8_t)(lhs >> 16); bytes[4] = (uint8_t)(lhs >> 24);
+            bytes[5] = opcodes[family];
+            bytes[6] = (uint8_t)rhs; bytes[7] = (uint8_t)(rhs >> 8); bytes[8] = (uint8_t)(rhs >> 16); bytes[9] = (uint8_t)(rhs >> 24);
+            expected = family == 0 ? lhs + rhs : family == 1 ? lhs - rhs : family == 2 ? lhs & rhs :
+                family == 3 ? lhs | rhs : lhs ^ rhs;
+            require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x6000));
+            memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+            require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+            eax = output_reg_value(&lift, XAIR_X86_RAX); eax_index = return_index_for_value(&lift, eax);
+            require_ok(xair_exec_state_create(module, &exec_state)); require_ok(xair_exec_run(module, lift.block, exec_state, 16, &exec));
+            assert((uint32_t)exec.returns[eax_index].lo == expected);
+            xair_exec_state_destroy(exec_state); xair_module_destroy(module);
+        }
+    }
+#endif
+}
+
 int main(void) {
     test_concurrent_decoder_initialization_and_diagnostics();
     test_lift_mov_add_ret_executes();
@@ -777,14 +1070,24 @@ int main(void) {
     test_lift_jz_metadata_and_condition();
     test_lift_rip_relative_load_executes();
     test_lift_direct_jump_metadata();
+    test_lift_indirect_jump_retains_target();
     test_lift_logic_immediate_branch_executes();
     test_lift_supported_alu_and_jnz_execute();
     test_lift_stack_frame_memory_executes();
-    test_lift_unsupported_is_explicit();
-    test_lift_non_rex64_form_is_unsupported();
+    test_lift_cpuid_is_modeled_intrinsic();
+    test_lift_eax_write_zero_extends_rax();
     test_lift_x86_32_mov_add_ret_executes();
     test_lift_block_body_into_existing_block();
     test_lift_win64_call_is_first_class_and_provenanced();
+    test_canonical_decoder_records_aliases_effects_and_errors();
+    test_canonical_decoder_all_conditions();
+    test_partial_register_aliases_execute_exactly();
+    test_all_gpr_alias_descriptors();
+    test_shift_mask_flags_setcc_and_bit_count_execute();
+    test_pushf_popf_restore_condition_flags();
+    test_loopne_has_counter_and_flag_semantics();
+    test_decoder_fuzz_15_byte_sequences_do_not_crash();
+    test_generated_scalar_differential_50000_cases();
     test_binary_loader_reads_elf_dynamic_init_metadata();
     return 0;
 }

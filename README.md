@@ -23,8 +23,8 @@ Implemented pieces:
 - Canonicalization pass.
 - Concrete C executor baseline.
 - VEX-shaped adapter layer.
-- Raw x86-32 and x86-64 basic-block lifter for a focused instruction subset.
-- Optional upstream Zydis decoder boundary for x86 and x64 instruction facts.
+- Raw x86-32 and x86-64 basic-block lifter with audited exact, partial, and opaque semantics.
+- Public canonical Zydis decoder boundary shared with XA CFG, including implicit operands, aliases, flags, prefixes, and flow facts.
 - `xair_lift_raw` tool for lifting raw byte blobs into XAIR text.
 - `xair_lift_bin` tool for lifting the entry block from PE and ELF binaries.
 - `xair_binary_view` metadata for PE exports, PE imports, PE x64 unwind
@@ -59,6 +59,8 @@ type rules, or printed IR should be treated as versioned changes.
 The normative, versioned AIRECE contract is [`docs/semantics.md`](docs/semantics.md).
 The Zydis-wide release classification is [`docs/x86-instruction-support.csv`](docs/x86-instruction-support.csv),
 with schema and workflow documented in [`docs/x86-instruction-support.md`](docs/x86-instruction-support.md).
+The Phase 3 frontend boundary, verification suite, and remaining release gates are
+documented in [`docs/x86-frontend-v1.md`](docs/x86-frontend-v1.md).
 The summary below describes the v0.3 implementation; where it differs, the
 normative contract and its explicit non-conformity list control readiness claims.
 
@@ -91,15 +93,17 @@ and Opaque operations are never merged by shape. Constants are pooled globally a
 Non-constant expressions remain block-local, which keeps the current dominance
 model simple and avoids unsafe global CSE.
 
-Lazy flags cover add, sub, logic, and shift-left summaries, with extractors for
-ZF, CF, OF, SF, PF, and AF.
+Lazy flags cover arithmetic, logic, shifts, and rotates, with extractors for ZF,
+CF, OF, SF, PF, and AF. The frontend uses those components for every x86
+condition consumed by Jcc, SETcc, and CMOVcc.
 
 The x86 lifter consumes a decoder backend interface. By default, builds use the
 local upstream Zydis checkout at `../kb/zydis` when `XAIR_USE_ZYDIS` is enabled.
 The private `x86_stub` decoder remains as a fallback and comparison backend.
-The Zydis adapter is still conservative: it only maps the operand and mnemonic
-forms the current lifter models, and unsupported decoded instructions remain
-explicit unsupported lift exits.
+`xair_x86_decode_instruction` is the public full-decoder contract; the CFG mini
+decoder is only a tested metadata sidecar. A decoded mnemonic without exact
+semantics becomes an attributed Opaque or Intrinsic operation with known inputs,
+outputs, register/flag masks, memory effects, atomicity, and provenance.
 
 The binary loader recognizes PE32, PE32+, ELF32, and ELF64 for x86 targets. The
 legacy `xair_binary_load_path` path copies the executable section or load

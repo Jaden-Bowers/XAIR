@@ -22,7 +22,12 @@ This file is the shared implementation plan for `xair`, `xair_cfg`, and `xair_sy
 - [x] IR-006: make 1–128-bit construction explicit and add exact wide constants and concrete wide bit-vector operations.
 - [x] IR-007: harden canonicalization/DCE for provenance, uncertainty, multi-results and effects, with a verified deterministic pass manager.
 - [x] IR-008: add deterministic bounded binary serialization, verified deserialization, JSON, target/ABI fingerprints, and graph/value/source introspection.
-- [ ] Phase 3 and later work remains governed by the source requirements below.
+- [x] FE-001: publish one canonical Zydis decoded-instruction boundary and make CFG consume it, with mini-classifier parity and decoder fuzz tests.
+- [x] FE-002: model x86 GPR aliases, high-byte registers, zero-extending 32-bit writes, partial writes, FS/GS bases and vector register identities.
+- [x] FE-003: model CF/PF/AF/ZF/SF/OF, all sixteen condition codes, undefined flags, shared Jcc/SETcc/CMOVcc conditions and symbolic flag extraction.
+- [ ] FE-004: exact/partial coverage expanded from 16 to 107 mnemonics; multiply/divide, indirect-call modeling, cross-unit memory bit operations and legacy SSE exact semantics remain release gates.
+- [ ] FE-005: deterministic 50,000-case scalar differential coverage and 10,000-sequence decoder fuzzing are checked in; isolated native-child execution and dual-platform CI remain release gates.
+- [ ] Phase 4 and later work remains governed by the source requirements below.
 
 ## Source requirements (verbatim)
 
@@ -645,6 +650,11 @@ model-library version
 - Cache entries are invalidated by any semantics-affecting version change.
 
 # Phase 3: Rebuild the x86 frontend around complete semantics
+
+Implementation status and the exact/partial boundary are recorded in
+[x86-frontend-v1.md](x86-frontend-v1.md) and generated from
+[x86-instruction-support.csv](x86-instruction-support.csv). A checked ticket means its exit conditions are met;
+partial instruction semantics are deliberately not promoted to exact merely because they are represented safely.
 
 ## FE-001 — Consolidate decoding around one Zydis boundary
 

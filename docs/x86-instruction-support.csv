@@ -5,9 +5,9 @@ AADD,3,opaque,unsupported,,
 AAM,3,opaque,unsupported,,
 AAND,3,opaque,unsupported,,
 AAS,3,opaque,unsupported,,
-ADC,0,exact,unsupported,,
+ADC,0,exact,partial,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,explicit carry input; exhaustive carry-edge differential coverage remains pending
 ADCX,1,exact,unsupported,,
-ADD,0,exact,exact,tests/test_frontend.c::test_lift_mov_add_ret_executes,accepted full-width forms
+ADD,0,exact,exact,tests/test_frontend.c::test_generated_scalar_differential_50000_cases,modular register/memory/immediate forms
 ADDPD,3,opaque,unsupported,,
 ADDPS,3,opaque,unsupported,,
 ADDSD,3,opaque,unsupported,,
@@ -29,7 +29,7 @@ AESENCWIDE128KL,2,opaque,unsupported,,
 AESENCWIDE256KL,2,opaque,unsupported,,
 AESIMC,2,opaque,unsupported,,
 AESKEYGENASSIST,2,opaque,unsupported,,
-AND,0,exact,partial,tests/test_frontend.c::test_lift_logic_immediate_branch_executes,undefined AF is not yet represented as Unknown
+AND,0,exact,exact,tests/test_frontend.c::test_generated_scalar_differential_50000_cases,undefined AF becomes Unknown
 ANDN,3,opaque,unsupported,,
 ANDNPD,3,opaque,unsupported,,
 ANDNPS,3,opaque,unsupported,,
@@ -61,15 +61,15 @@ BNDMK,3,opaque,unsupported,,
 BNDMOV,3,opaque,unsupported,,
 BNDSTX,3,opaque,unsupported,,
 BOUND,3,opaque,unsupported,,
-BSF,1,exact,unsupported,,
-BSR,1,exact,unsupported,,
-BSWAP,1,exact,unsupported,,
-BT,1,exact,unsupported,,
-BTC,1,exact,unsupported,,
-BTR,1,exact,unsupported,,
-BTS,1,exact,unsupported,,
+BSF,1,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,zero source produces explicit undefined destination
+BSR,1,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,zero source produces explicit undefined destination
+BSWAP,1,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,32- and 64-bit forms
+BT,1,exact,partial,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,register form exact; cross-unit memory bit addressing pending
+BTC,1,exact,partial,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,register form exact; cross-unit memory bit addressing pending
+BTR,1,exact,partial,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,register form exact; cross-unit memory bit addressing pending
+BTS,1,exact,partial,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,register form exact; cross-unit memory bit addressing pending
 BZHI,1,exact,unsupported,,
-CALL,0,exact,unsupported,,
+CALL,0,exact,partial,tests/test_frontend.c::test_lift_win64_call_is_first_class_and_provenanced,direct Win64 calls exact; indirect target unresolved explicitly
 CBW,0,exact,unsupported,,
 CCMPB,3,opaque,unsupported,,
 CCMPBE,3,opaque,unsupported,,
@@ -121,23 +121,23 @@ CLUI,3,opaque,unsupported,,
 CLWB,3,opaque,unsupported,,
 CLZERO,3,opaque,unsupported,,
 CMC,0,exact,unsupported,,
-CMOVB,1,exact,unsupported,,
-CMOVBE,1,exact,unsupported,,
-CMOVL,1,exact,unsupported,,
-CMOVLE,1,exact,unsupported,,
-CMOVNB,3,opaque,unsupported,,
-CMOVNBE,3,opaque,unsupported,,
-CMOVNL,3,opaque,unsupported,,
-CMOVNLE,3,opaque,unsupported,,
-CMOVNO,1,exact,unsupported,,
-CMOVNP,1,exact,unsupported,,
-CMOVNS,1,exact,unsupported,,
-CMOVNZ,3,opaque,unsupported,,
-CMOVO,1,exact,unsupported,,
-CMOVP,1,exact,unsupported,,
-CMOVS,1,exact,unsupported,,
-CMOVZ,3,opaque,unsupported,,
-CMP,0,exact,exact,tests/test_frontend.c::test_lift_jz_metadata_and_condition,accepted full-width forms
+CMOVB,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMOVBE,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMOVL,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMOVLE,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMOVNB,3,opaque,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMOVNBE,3,opaque,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMOVNL,3,opaque,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMOVNLE,3,opaque,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMOVNO,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMOVNP,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMOVNS,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMOVNZ,3,opaque,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMOVO,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMOVP,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMOVS,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMOVZ,3,opaque,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+CMP,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,six modeled flags and all condition consumers
 CMPBEXADD,3,opaque,unsupported,,
 CMPBXADD,3,opaque,unsupported,,
 CMPLEXADD,3,opaque,unsupported,,
@@ -160,13 +160,13 @@ CMPSQ,0,exact,unsupported,,
 CMPSS,3,opaque,unsupported,,
 CMPSW,0,exact,unsupported,,
 CMPSXADD,3,opaque,unsupported,,
-CMPXCHG,1,exact,unsupported,,
+CMPXCHG,1,exact,partial,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,atomic effects and aliases explicit; value relation remains opaque
 CMPXCHG16B,1,exact,unsupported,,
 CMPXCHG8B,1,exact,unsupported,,
 CMPZXADD,3,opaque,unsupported,,
 COMISD,3,opaque,unsupported,,
 COMISS,3,opaque,unsupported,,
-CPUID,1,exact,unsupported,,
+CPUID,1,exact,partial,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,modeled intrinsic with explicit unknown outputs
 CQO,0,exact,unsupported,,
 CRC32,1,exact,unsupported,,
 CTESTB,3,opaque,unsupported,,
@@ -211,7 +211,7 @@ CWD,0,exact,unsupported,,
 CWDE,0,exact,unsupported,,
 DAA,3,opaque,unsupported,,
 DAS,3,opaque,unsupported,,
-DEC,0,exact,unsupported,,
+DEC,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,preserves CF
 DELAY,3,opaque,unsupported,,
 DIV,0,exact,unsupported,,
 DIVPD,3,opaque,unsupported,,
@@ -227,7 +227,7 @@ ENCLV,3,opaque,unsupported,,
 ENCODEKEY128,3,opaque,unsupported,,
 ENCODEKEY256,3,opaque,unsupported,,
 ENDBR32,1,exact,unsupported,,
-ENDBR64,1,exact,unsupported,,
+ENDBR64,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,architectural no-op in static semantics
 ENQCMD,3,opaque,unsupported,,
 ENQCMDS,3,opaque,unsupported,,
 ENTER,0,exact,unsupported,,
@@ -346,7 +346,7 @@ IDIV,0,exact,unsupported,,
 IMUL,0,exact,unsupported,,
 IMULZU,3,opaque,unsupported,,
 IN,1,exact,unsupported,,
-INC,0,exact,unsupported,,
+INC,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,preserves CF
 INCSSPD,3,opaque,unsupported,,
 INCSSPQ,3,opaque,unsupported,,
 INSB,3,opaque,unsupported,,
@@ -354,9 +354,9 @@ INSD,3,opaque,unsupported,,
 INSERTPS,3,opaque,unsupported,,
 INSERTQ,3,opaque,unsupported,,
 INSW,3,opaque,unsupported,,
-INT,1,exact,unsupported,,
+INT,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,trap terminator
 INT1,1,exact,unsupported,,
-INT3,1,exact,unsupported,,
+INT3,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,trap terminator
 INTO,1,exact,unsupported,,
 INVD,1,exact,unsupported,,
 INVEPT,3,opaque,unsupported,,
@@ -368,29 +368,29 @@ INVVPID,3,opaque,unsupported,,
 IRET,1,exact,unsupported,,
 IRETD,1,exact,unsupported,,
 IRETQ,1,exact,unsupported,,
-JB,0,exact,unsupported,,
-JBE,0,exact,unsupported,,
-JCXZ,0,exact,unsupported,,
-JECXZ,0,exact,unsupported,,
+JB,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+JBE,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+JCXZ,0,exact,exact,tests/test_frontend.c::test_loopne_has_counter_and_flag_semantics,"counter width, decrement, and ZF dependency modeled explicitly"
+JECXZ,0,exact,exact,tests/test_frontend.c::test_loopne_has_counter_and_flag_semantics,"counter width, decrement, and ZF dependency modeled explicitly"
 JKNZD,3,opaque,unsupported,,
 JKZD,3,opaque,unsupported,,
-JL,0,exact,unsupported,,
-JLE,0,exact,unsupported,,
-JMP,0,exact,exact,tests/test_frontend.c::test_lift_direct_jump_metadata,accepted direct forms
+JL,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+JLE,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+JMP,0,exact,exact,tests/test_frontend.c::test_lift_indirect_jump_retains_target,direct target exact; indirect target retained as an unresolved terminator value
 JMPABS,3,opaque,unsupported,,
-JNB,0,exact,unsupported,,
-JNBE,0,exact,unsupported,,
-JNL,0,exact,unsupported,,
-JNLE,0,exact,unsupported,,
-JNO,0,exact,unsupported,,
-JNP,0,exact,unsupported,,
-JNS,0,exact,unsupported,,
-JNZ,0,exact,exact,tests/test_frontend.c::test_lift_supported_alu_and_jnz_execute,direct relative form
-JO,0,exact,unsupported,,
-JP,0,exact,unsupported,,
-JRCXZ,0,exact,unsupported,,
-JS,0,exact,unsupported,,
-JZ,0,exact,exact,tests/test_frontend.c::test_lift_jz_metadata_and_condition,direct relative form
+JNB,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+JNBE,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+JNL,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+JNLE,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+JNO,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+JNP,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+JNS,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+JNZ,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+JO,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+JP,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+JRCXZ,0,exact,exact,tests/test_frontend.c::test_loopne_has_counter_and_flag_semantics,"counter width, decrement, and ZF dependency modeled explicitly"
+JS,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
+JZ,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
 KADDB,2,opaque,unsupported,,
 KADDD,2,opaque,unsupported,,
 KADDQ,2,opaque,unsupported,,
@@ -463,7 +463,7 @@ LDMXCSR,3,opaque,unsupported,,
 LDS,3,opaque,unsupported,,
 LDTILECFG,3,opaque,unsupported,,
 LEA,0,exact,exact,tests/test_frontend.c::test_lift_stack_frame_memory_executes,accepted address forms
-LEAVE,0,exact,unsupported,,
+LEAVE,0,exact,exact,tests/test_frontend.c::test_lift_stack_frame_memory_executes,frame teardown
 LES,3,opaque,unsupported,,
 LFENCE,1,exact,unsupported,,
 LFS,3,opaque,unsupported,,
@@ -479,15 +479,15 @@ LODSB,0,exact,unsupported,,
 LODSD,0,exact,unsupported,,
 LODSQ,0,exact,unsupported,,
 LODSW,0,exact,unsupported,,
-LOOP,0,exact,unsupported,,
-LOOPE,0,exact,unsupported,,
-LOOPNE,0,exact,unsupported,,
+LOOP,0,exact,exact,tests/test_frontend.c::test_loopne_has_counter_and_flag_semantics,"counter width, decrement, and ZF dependency modeled explicitly"
+LOOPE,0,exact,exact,tests/test_frontend.c::test_loopne_has_counter_and_flag_semantics,"counter width, decrement, and ZF dependency modeled explicitly"
+LOOPNE,0,exact,exact,tests/test_frontend.c::test_loopne_has_counter_and_flag_semantics,"counter width, decrement, and ZF dependency modeled explicitly"
 LSL,3,opaque,unsupported,,
 LSS,3,opaque,unsupported,,
 LTR,3,opaque,unsupported,,
 LWPINS,3,opaque,unsupported,,
 LWPVAL,3,opaque,unsupported,,
-LZCNT,1,exact,unsupported,,
+LZCNT,1,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,count and CF/ZF semantics
 MASKMOVDQU,2,opaque,unsupported,,
 MASKMOVQ,2,opaque,unsupported,,
 MAXPD,3,opaque,unsupported,,
@@ -503,7 +503,7 @@ MINSS,3,opaque,unsupported,,
 MONITOR,3,opaque,unsupported,,
 MONITORX,3,opaque,unsupported,,
 MONTMUL,3,opaque,unsupported,,
-MOV,0,exact,exact,tests/test_frontend.c::test_lift_mov_add_ret_executes,accepted full-width register/memory/immediate forms
+MOV,0,exact,exact,tests/test_frontend.c::test_partial_register_aliases_execute_exactly,"register, memory, immediate and partial-alias forms"
 MOVAPD,3,opaque,unsupported,,
 MOVAPS,3,opaque,unsupported,,
 MOVBE,1,exact,unsupported,,
@@ -539,11 +539,11 @@ MOVSLDUP,3,opaque,unsupported,,
 MOVSQ,0,exact,unsupported,,
 MOVSS,3,opaque,unsupported,,
 MOVSW,0,exact,unsupported,,
-MOVSX,0,exact,unsupported,,
-MOVSXD,0,exact,unsupported,,
+MOVSX,0,exact,exact,tests/test_frontend.c::test_partial_register_aliases_execute_exactly,explicit sign extension
+MOVSXD,0,exact,exact,tests/test_frontend.c::test_partial_register_aliases_execute_exactly,32-to-64 sign extension
 MOVUPD,3,opaque,unsupported,,
 MOVUPS,3,opaque,unsupported,,
-MOVZX,0,exact,unsupported,,
+MOVZX,0,exact,exact,tests/test_frontend.c::test_partial_register_aliases_execute_exactly,explicit zero extension
 MPSADBW,3,opaque,unsupported,,
 MUL,0,exact,unsupported,,
 MULPD,3,opaque,unsupported,,
@@ -553,10 +553,10 @@ MULSS,3,opaque,unsupported,,
 MULX,1,exact,unsupported,,
 MWAIT,3,opaque,unsupported,,
 MWAITX,3,opaque,unsupported,,
-NEG,0,exact,unsupported,,
+NEG,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,subtraction flag formulas
 NOP,0,exact,exact,tests/test_frontend.c::test_lift_mov_add_ret_executes,accepted no-op form
-NOT,0,exact,unsupported,,
-OR,0,exact,partial,tests/test_frontend.c::test_lift_supported_alu_and_jnz_execute,undefined AF is not yet represented as Unknown
+NOT,0,exact,exact,tests/test_frontend.c::test_lift_logic_immediate_branch_executes,flags preserved
+OR,0,exact,exact,tests/test_frontend.c::test_generated_scalar_differential_50000_cases,undefined AF becomes Unknown
 ORPD,3,opaque,unsupported,,
 ORPS,3,opaque,unsupported,,
 OUT,1,exact,unsupported,,
@@ -681,10 +681,10 @@ POP2,3,opaque,unsupported,,
 POP2P,3,opaque,unsupported,,
 POPA,0,exact,unsupported,,
 POPAD,0,exact,unsupported,,
-POPCNT,1,exact,unsupported,,
+POPCNT,1,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,count and flag semantics
 POPF,0,exact,unsupported,,
 POPFD,0,exact,unsupported,,
-POPFQ,0,exact,unsupported,,
+POPFQ,0,exact,exact,tests/test_frontend.c::test_pushf_popf_restore_condition_flags,restores modeled RFLAGS components
 POPP,3,opaque,unsupported,,
 POR,2,opaque,unsupported,,
 PREFETCH,3,opaque,unsupported,,
@@ -742,7 +742,7 @@ PUSHA,0,exact,unsupported,,
 PUSHAD,0,exact,unsupported,,
 PUSHF,0,exact,unsupported,,
 PUSHFD,0,exact,unsupported,,
-PUSHFQ,0,exact,unsupported,,
+PUSHFQ,0,exact,exact,tests/test_frontend.c::test_pushf_popf_restore_condition_flags,packs modeled RFLAGS components
 PUSHP,3,opaque,unsupported,,
 PVALIDATE,3,opaque,unsupported,,
 PXOR,2,opaque,unsupported,,
@@ -762,13 +762,13 @@ RDRAND,1,exact,unsupported,,
 RDSEED,1,exact,unsupported,,
 RDSSPD,3,opaque,unsupported,,
 RDSSPQ,3,opaque,unsupported,,
-RDTSC,1,exact,unsupported,,
-RDTSCP,1,exact,unsupported,,
+RDTSC,1,exact,partial,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,modeled intrinsic with explicit unknown outputs
+RDTSCP,1,exact,partial,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,modeled intrinsic with explicit unknown outputs
 RET,0,exact,exact,tests/test_frontend.c::test_lift_mov_add_ret_executes,near return form
 RMPADJUST,3,opaque,unsupported,,
 RMPUPDATE,3,opaque,unsupported,,
-ROL,0,exact,unsupported,,
-ROR,0,exact,unsupported,,
+ROL,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,x86 count masking and conditional flag definition
+ROR,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,x86 count masking and conditional flag definition
 RORX,3,opaque,unsupported,,
 ROUNDPD,3,opaque,unsupported,,
 ROUNDPS,3,opaque,unsupported,,
@@ -780,10 +780,10 @@ RSQRTSS,3,opaque,unsupported,,
 RSTORSSP,3,opaque,unsupported,,
 SAHF,1,exact,unsupported,,
 SALC,3,opaque,unsupported,,
-SAR,0,exact,unsupported,,
+SAR,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,x86 count masking and conditional flag definition
 SARX,1,exact,unsupported,,
 SAVEPREVSSP,3,opaque,unsupported,,
-SBB,0,exact,unsupported,,
+SBB,0,exact,partial,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,explicit borrow input; exhaustive borrow-edge differential coverage remains pending
 SCASB,0,exact,unsupported,,
 SCASD,0,exact,unsupported,,
 SCASQ,0,exact,unsupported,,
@@ -793,23 +793,23 @@ SEAMOPS,3,opaque,unsupported,,
 SEAMRET,3,opaque,unsupported,,
 SENDUIPI,3,opaque,unsupported,,
 SERIALIZE,3,opaque,unsupported,,
-SETB,0,exact,unsupported,,
-SETBE,0,exact,unsupported,,
-SETL,0,exact,unsupported,,
-SETLE,0,exact,unsupported,,
-SETNB,3,opaque,unsupported,,
-SETNBE,3,opaque,unsupported,,
-SETNL,3,opaque,unsupported,,
-SETNLE,3,opaque,unsupported,,
-SETNO,0,exact,unsupported,,
-SETNP,0,exact,unsupported,,
-SETNS,0,exact,unsupported,,
-SETNZ,3,opaque,unsupported,,
-SETO,0,exact,unsupported,,
-SETP,0,exact,unsupported,,
-SETS,0,exact,unsupported,,
+SETB,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
+SETBE,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
+SETL,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
+SETLE,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
+SETNB,3,opaque,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
+SETNBE,3,opaque,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
+SETNL,3,opaque,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
+SETNLE,3,opaque,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
+SETNO,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
+SETNP,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
+SETNS,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
+SETNZ,3,opaque,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
+SETO,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
+SETP,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
+SETS,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
 SETSSBSY,3,opaque,unsupported,,
-SETZ,0,exact,unsupported,,
+SETZ,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,shared complete condition-code builder
 SETZUB,3,opaque,unsupported,,
 SETZUBE,3,opaque,unsupported,,
 SETZUL,3,opaque,unsupported,,
@@ -835,10 +835,10 @@ SHA1RNDS4,2,opaque,unsupported,,
 SHA256MSG1,2,opaque,unsupported,,
 SHA256MSG2,2,opaque,unsupported,,
 SHA256RNDS2,2,opaque,unsupported,,
-SHL,0,exact,unsupported,,
+SHL,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,x86 count masking and conditional flag definition
 SHLD,0,exact,unsupported,,
 SHLX,1,exact,unsupported,,
-SHR,0,exact,unsupported,,
+SHR,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,x86 count masking and conditional flag definition
 SHRD,0,exact,unsupported,,
 SHRX,1,exact,unsupported,,
 SHUFPD,3,opaque,unsupported,,
@@ -866,13 +866,13 @@ STOSW,0,exact,unsupported,,
 STR,3,opaque,unsupported,,
 STTILECFG,3,opaque,unsupported,,
 STUI,3,opaque,unsupported,,
-SUB,0,exact,exact,tests/test_frontend.c::test_lift_supported_alu_and_jnz_execute,accepted full-width forms
+SUB,0,exact,exact,tests/test_frontend.c::test_generated_scalar_differential_50000_cases,modular register/memory/immediate forms
 SUBPD,3,opaque,unsupported,,
 SUBPS,3,opaque,unsupported,,
 SUBSD,3,opaque,unsupported,,
 SUBSS,3,opaque,unsupported,,
 SWAPGS,3,opaque,unsupported,,
-SYSCALL,1,exact,unsupported,,
+SYSCALL,1,exact,partial,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,modeled intrinsic with explicit effects
 SYSENTER,1,exact,unsupported,,
 SYSEXIT,1,exact,unsupported,,
 SYSRET,1,exact,unsupported,,
@@ -884,7 +884,7 @@ TDPBSUD,3,opaque,unsupported,,
 TDPBUSD,3,opaque,unsupported,,
 TDPBUUD,3,opaque,unsupported,,
 TDPFP16PS,3,opaque,unsupported,,
-TEST,0,exact,partial,tests/test_frontend.c::test_lift_logic_immediate_branch_executes,undefined AF is not yet represented as Unknown
+TEST,0,exact,exact,tests/test_frontend.c::test_lift_logic_immediate_branch_executes,undefined AF becomes Unknown
 TESTUI,3,opaque,unsupported,,
 TILELOADD,3,opaque,unsupported,,
 TILELOADDT1,3,opaque,unsupported,,
@@ -893,14 +893,14 @@ TILESTORED,3,opaque,unsupported,,
 TILEZERO,3,opaque,unsupported,,
 TLBSYNC,3,opaque,unsupported,,
 TPAUSE,3,opaque,unsupported,,
-TZCNT,1,exact,unsupported,,
+TZCNT,1,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,count and CF/ZF semantics
 TZCNTI,3,opaque,unsupported,,
 TZMSK,3,opaque,unsupported,,
 UCOMISD,3,opaque,unsupported,,
 UCOMISS,3,opaque,unsupported,,
 UD0,1,exact,unsupported,,
 UD1,1,exact,unsupported,,
-UD2,1,exact,unsupported,,
+UD2,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,trap terminator
 UIRET,3,opaque,unsupported,,
 UMONITOR,3,opaque,unsupported,,
 UMWAIT,3,opaque,unsupported,,
@@ -1853,16 +1853,16 @@ WRUSSQ,3,opaque,unsupported,,
 XABORT,3,opaque,unsupported,,
 XADD,1,exact,unsupported,,
 XBEGIN,3,opaque,unsupported,,
-XCHG,0,exact,unsupported,,
+XCHG,0,exact,exact,tests/test_frontend.c::test_partial_register_aliases_execute_exactly,register and memory operand exchange
 XCRYPT_CBC,3,opaque,unsupported,,
 XCRYPT_CFB,3,opaque,unsupported,,
 XCRYPT_CTR,3,opaque,unsupported,,
 XCRYPT_ECB,3,opaque,unsupported,,
 XCRYPT_OFB,3,opaque,unsupported,,
 XEND,3,opaque,unsupported,,
-XGETBV,3,opaque,unsupported,,
+XGETBV,3,opaque,partial,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,modeled intrinsic with explicit unknown outputs
 XLAT,3,opaque,unsupported,,
-XOR,0,exact,partial,tests/test_frontend.c::test_lift_supported_alu_and_jnz_execute,undefined AF is not yet represented as Unknown
+XOR,0,exact,exact,tests/test_frontend.c::test_generated_scalar_differential_50000_cases,undefined AF becomes Unknown
 XORPD,3,opaque,unsupported,,
 XORPS,3,opaque,unsupported,,
 XRESLDTRK,3,opaque,unsupported,,

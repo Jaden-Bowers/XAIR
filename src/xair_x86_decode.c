@@ -58,14 +58,20 @@ static void decode_set_reg(xair_x86_operand *operand, xair_x86_reg reg, uint16_t
     memset(operand, 0, sizeof(*operand));
     operand->kind = XAIR_X86_OPERAND_REGISTER;
     operand->size_bits = bits;
-    operand->value.reg = reg;
+    operand->visibility = XAIR_X86_VISIBILITY_EXPLICIT;
+    operand->actions = XAIR_X86_ACTION_READ;
+    operand->value.reg.reg_class = XAIR_X86_REG_CLASS_GPR;
+    operand->value.reg.parent = reg;
+    operand->value.reg.width = bits;
 }
 
 static void decode_set_imm(xair_x86_operand *operand, uint16_t bits, int64_t value) {
     memset(operand, 0, sizeof(*operand));
     operand->kind = XAIR_X86_OPERAND_IMMEDIATE;
     operand->size_bits = bits;
-    operand->value.imm = value;
+    operand->visibility = XAIR_X86_VISIBILITY_EXPLICIT;
+    operand->immediate_is_signed = 1;
+    operand->value.imm = (uint64_t)value;
 }
 
 static void decode_set_rip_mem(xair_x86_operand *operand, uint16_t bits, int64_t displacement) {
@@ -91,9 +97,13 @@ static void decode_set_base_index_mem(
     operand->size_bits = bits;
     operand->value.mem.kind = XAIR_X86_MEM_BASE_INDEX;
     operand->value.mem.has_base = (uint8_t)(has_base != 0);
-    operand->value.mem.base = base;
+    operand->value.mem.base.reg_class = XAIR_X86_REG_CLASS_GPR;
+    operand->value.mem.base.parent = base;
+    operand->value.mem.base.width = bits;
     operand->value.mem.has_index = (uint8_t)(has_index != 0);
-    operand->value.mem.index = index;
+    operand->value.mem.index.reg_class = XAIR_X86_REG_CLASS_GPR;
+    operand->value.mem.index.parent = index;
+    operand->value.mem.index.width = bits;
     operand->value.mem.scale = scale == 0 ? 1u : scale;
     operand->value.mem.displacement = displacement;
 }
@@ -602,7 +612,9 @@ static xair_status xair_x86_decode_mode(
             return XAIR_ERR_RANGE;
         }
         ++offset;
-        inst.mnemonic = opcode == 0x74u ? XAIR_X86_MNEMONIC_JZ : XAIR_X86_MNEMONIC_JNZ;
+        inst.mnemonic = XAIR_X86_MNEMONIC_JCC;
+        inst.condition = opcode == 0x74u ? XAIR_X86_COND_E : XAIR_X86_COND_NE;
+        inst.flow = XAIR_X86_FLOW_CONDITIONAL_JUMP;
         inst.operand_count = 1;
         inst.length = (uint8_t)offset;
         decode_set_imm(&inst.operands[0], 8, decode_sign_extend8(rel));
@@ -624,7 +636,9 @@ static xair_status xair_x86_decode_mode(
                 return XAIR_ERR_RANGE;
             }
             offset += 4u;
-            inst.mnemonic = opcode2 == 0x84u ? XAIR_X86_MNEMONIC_JZ : XAIR_X86_MNEMONIC_JNZ;
+            inst.mnemonic = XAIR_X86_MNEMONIC_JCC;
+            inst.condition = opcode2 == 0x84u ? XAIR_X86_COND_E : XAIR_X86_COND_NE;
+            inst.flow = XAIR_X86_FLOW_CONDITIONAL_JUMP;
             inst.operand_count = 1;
             inst.length = (uint8_t)offset;
             decode_set_imm(&inst.operands[0], 32, decode_sign_extend32(rel));
@@ -649,14 +663,18 @@ xair_status xair_x86_decode32(
     const uint8_t *bytes,
     size_t size,
     xair_x86_decoded_inst *out_inst) {
-    return xair_x86_decode_mode(bytes, size, 32, out_inst);
+    xair_status status = xair_x86_decode_mode(bytes, size, 32, out_inst);
+    if (status == XAIR_OK) out_inst->visible_operand_count = out_inst->operand_count;
+    return status;
 }
 
 xair_status xair_x86_decode64(
     const uint8_t *bytes,
     size_t size,
     xair_x86_decoded_inst *out_inst) {
-    return xair_x86_decode_mode(bytes, size, 64, out_inst);
+    xair_status status = xair_x86_decode_mode(bytes, size, 64, out_inst);
+    if (status == XAIR_OK) out_inst->visible_operand_count = out_inst->operand_count;
+    return status;
 }
 
 static const xair_x86_decoder_backend xair_x86_stub_decoder_backend = {

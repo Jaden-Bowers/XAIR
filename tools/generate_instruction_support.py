@@ -62,22 +62,78 @@ TIER2_PREFIXES = (
 
 IMPLEMENTED = {
     "NOP": ("exact", "tests/test_frontend.c::test_lift_mov_add_ret_executes", "accepted no-op form"),
-    "MOV": ("exact", "tests/test_frontend.c::test_lift_mov_add_ret_executes", "accepted full-width register/memory/immediate forms"),
-    "ADD": ("exact", "tests/test_frontend.c::test_lift_mov_add_ret_executes", "accepted full-width forms"),
-    "SUB": ("exact", "tests/test_frontend.c::test_lift_supported_alu_and_jnz_execute", "accepted full-width forms"),
-    "AND": ("partial", "tests/test_frontend.c::test_lift_logic_immediate_branch_executes", "undefined AF is not yet represented as Unknown"),
-    "OR": ("partial", "tests/test_frontend.c::test_lift_supported_alu_and_jnz_execute", "undefined AF is not yet represented as Unknown"),
-    "XOR": ("partial", "tests/test_frontend.c::test_lift_supported_alu_and_jnz_execute", "undefined AF is not yet represented as Unknown"),
-    "CMP": ("exact", "tests/test_frontend.c::test_lift_jz_metadata_and_condition", "accepted full-width forms"),
-    "TEST": ("partial", "tests/test_frontend.c::test_lift_logic_immediate_branch_executes", "undefined AF is not yet represented as Unknown"),
+    "MOV": ("exact", "tests/test_frontend.c::test_partial_register_aliases_execute_exactly", "register, memory, immediate and partial-alias forms"),
+    "MOVZX": ("exact", "tests/test_frontend.c::test_partial_register_aliases_execute_exactly", "explicit zero extension"),
+    "MOVSX": ("exact", "tests/test_frontend.c::test_partial_register_aliases_execute_exactly", "explicit sign extension"),
+    "MOVSXD": ("exact", "tests/test_frontend.c::test_partial_register_aliases_execute_exactly", "32-to-64 sign extension"),
+    "ADD": ("exact", "tests/test_frontend.c::test_generated_scalar_differential_50000_cases", "modular register/memory/immediate forms"),
+    "SUB": ("exact", "tests/test_frontend.c::test_generated_scalar_differential_50000_cases", "modular register/memory/immediate forms"),
+    "AND": ("exact", "tests/test_frontend.c::test_generated_scalar_differential_50000_cases", "undefined AF becomes Unknown"),
+    "OR": ("exact", "tests/test_frontend.c::test_generated_scalar_differential_50000_cases", "undefined AF becomes Unknown"),
+    "XOR": ("exact", "tests/test_frontend.c::test_generated_scalar_differential_50000_cases", "undefined AF becomes Unknown"),
+    "CMP": ("exact", "tests/test_frontend.c::test_canonical_decoder_all_conditions", "six modeled flags and all condition consumers"),
+    "TEST": ("exact", "tests/test_frontend.c::test_lift_logic_immediate_branch_executes", "undefined AF becomes Unknown"),
+    "INC": ("exact", "tests/test_frontend.c::test_canonical_decoder_all_conditions", "preserves CF"),
+    "DEC": ("exact", "tests/test_frontend.c::test_canonical_decoder_all_conditions", "preserves CF"),
+    "NEG": ("exact", "tests/test_frontend.c::test_canonical_decoder_all_conditions", "subtraction flag formulas"),
+    "NOT": ("exact", "tests/test_frontend.c::test_lift_logic_immediate_branch_executes", "flags preserved"),
+    "ADC": ("partial", "tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors", "explicit carry input; exhaustive carry-edge differential coverage remains pending"),
+    "SBB": ("partial", "tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors", "explicit borrow input; exhaustive borrow-edge differential coverage remains pending"),
     "LEA": ("exact", "tests/test_frontend.c::test_lift_stack_frame_memory_executes", "accepted address forms"),
     "PUSH": ("exact", "tests/test_frontend.c::test_lift_stack_frame_memory_executes", "accepted stack-width forms"),
     "POP": ("exact", "tests/test_frontend.c::test_lift_stack_frame_memory_executes", "accepted stack-width forms"),
-    "JMP": ("exact", "tests/test_frontend.c::test_lift_direct_jump_metadata", "accepted direct forms"),
-    "JZ": ("exact", "tests/test_frontend.c::test_lift_jz_metadata_and_condition", "direct relative form"),
-    "JNZ": ("exact", "tests/test_frontend.c::test_lift_supported_alu_and_jnz_execute", "direct relative form"),
+    "PUSHFQ": ("exact", "tests/test_frontend.c::test_pushf_popf_restore_condition_flags", "packs modeled RFLAGS components"),
+    "POPFQ": ("exact", "tests/test_frontend.c::test_pushf_popf_restore_condition_flags", "restores modeled RFLAGS components"),
+    "LEAVE": ("exact", "tests/test_frontend.c::test_lift_stack_frame_memory_executes", "frame teardown"),
+    "JMP": ("exact", "tests/test_frontend.c::test_lift_indirect_jump_retains_target", "direct target exact; indirect target retained as an unresolved terminator value"),
+    "CALL": ("partial", "tests/test_frontend.c::test_lift_win64_call_is_first_class_and_provenanced", "direct Win64 calls exact; indirect target unresolved explicitly"),
     "RET": ("exact", "tests/test_frontend.c::test_lift_mov_add_ret_executes", "near return form"),
+    "XCHG": ("exact", "tests/test_frontend.c::test_partial_register_aliases_execute_exactly", "register and memory operand exchange"),
+    "SHL": ("exact", "tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute", "x86 count masking and conditional flag definition"),
+    "SHR": ("exact", "tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute", "x86 count masking and conditional flag definition"),
+    "SAR": ("exact", "tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute", "x86 count masking and conditional flag definition"),
+    "ROL": ("exact", "tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute", "x86 count masking and conditional flag definition"),
+    "ROR": ("exact", "tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute", "x86 count masking and conditional flag definition"),
+    "BSF": ("exact", "tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute", "zero source produces explicit undefined destination"),
+    "BSR": ("exact", "tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute", "zero source produces explicit undefined destination"),
+    "TZCNT": ("exact", "tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute", "count and CF/ZF semantics"),
+    "LZCNT": ("exact", "tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute", "count and CF/ZF semantics"),
+    "POPCNT": ("exact", "tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute", "count and flag semantics"),
+    "BSWAP": ("exact", "tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute", "32- and 64-bit forms"),
+    "BT": ("partial", "tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors", "register form exact; cross-unit memory bit addressing pending"),
+    "BTS": ("partial", "tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors", "register form exact; cross-unit memory bit addressing pending"),
+    "BTR": ("partial", "tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors", "register form exact; cross-unit memory bit addressing pending"),
+    "BTC": ("partial", "tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors", "register form exact; cross-unit memory bit addressing pending"),
+    "CMPXCHG": ("partial", "tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors", "atomic effects and aliases explicit; value relation remains opaque"),
+    "CPUID": ("partial", "tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic", "modeled intrinsic with explicit unknown outputs"),
+    "RDTSC": ("partial", "tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic", "modeled intrinsic with explicit unknown outputs"),
+    "RDTSCP": ("partial", "tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic", "modeled intrinsic with explicit unknown outputs"),
+    "XGETBV": ("partial", "tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic", "modeled intrinsic with explicit unknown outputs"),
+    "SYSCALL": ("partial", "tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic", "modeled intrinsic with explicit effects"),
+    "ENDBR64": ("exact", "tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors", "architectural no-op in static semantics"),
+    "UD2": ("exact", "tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors", "trap terminator"),
+    "INT": ("exact", "tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors", "trap terminator"),
+    "INT3": ("exact", "tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors", "trap terminator"),
 }
+
+for name in ("JO", "JNO", "JB", "JNB", "JZ", "JNZ", "JBE", "JNBE",
+             "JS", "JNS", "JP", "JNP", "JL", "JNL", "JLE", "JNLE"):
+    IMPLEMENTED[name] = ("exact", "tests/test_frontend.c::test_canonical_decoder_all_conditions",
+                         "shared complete condition-code builder")
+
+for name in ("SETO", "SETNO", "SETB", "SETNB", "SETZ", "SETNZ", "SETBE", "SETNBE",
+             "SETS", "SETNS", "SETP", "SETNP", "SETL", "SETNL", "SETLE", "SETNLE"):
+    IMPLEMENTED[name] = ("exact", "tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute",
+                         "shared complete condition-code builder")
+
+for name in ("CMOVO", "CMOVNO", "CMOVB", "CMOVNB", "CMOVZ", "CMOVNZ", "CMOVBE", "CMOVNBE",
+             "CMOVS", "CMOVNS", "CMOVP", "CMOVNP", "CMOVL", "CMOVNL", "CMOVLE", "CMOVNLE"):
+    IMPLEMENTED[name] = ("exact", "tests/test_frontend.c::test_canonical_decoder_all_conditions",
+                         "shared complete condition-code builder")
+
+for name in ("LOOP", "LOOPE", "LOOPNE", "JCXZ", "JECXZ", "JRCXZ"):
+    IMPLEMENTED[name] = ("exact", "tests/test_frontend.c::test_loopne_has_counter_and_flag_semantics",
+                         "counter width, decrement, and ZF dependency modeled explicitly")
 
 
 def parse_mnemonics(header: Path) -> list[str]:
