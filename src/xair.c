@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define XAIR_IR_VERSION_TEXT "0.2.0"
+#define XAIR_IR_VERSION_TEXT "0.3.0"
 
 typedef enum {
     XAIR_TERM_NONE = 0,
@@ -30,6 +30,14 @@ typedef struct {
     uint8_t src_count;
     uint8_t endian;
     uint64_t imm;
+    uint64_t imm_hi;
+    uint32_t input_offset;
+    uint16_t input_count;
+    uint32_t result_offset;
+    uint16_t result_count;
+    uint32_t attribute_offset;
+    uint32_t source_offset;
+    uint16_t source_count;
 } xair_op_rec;
 
 typedef struct {
@@ -42,7 +50,23 @@ typedef struct {
     size_t false_arg_offset;
     size_t false_arg_count;
     uint32_t code;
+    uint32_t source_offset;
+    uint16_t source_count;
 } xair_term_rec;
+
+typedef struct {
+    xair_source_record view;
+    char *decoder_name;
+    char *decoder_version;
+    char *semantic_id;
+} xair_source_owned;
+
+typedef struct {
+    xair_op_attributes view;
+    char *semantic_id;
+    char *import_module;
+    char *import_name;
+} xair_attribute_owned;
 
 typedef struct {
     char *name;
@@ -74,6 +98,28 @@ struct xair_module {
     xair_value_id *term_args;
     size_t term_arg_count;
     size_t term_arg_cap;
+    xair_value_id *op_inputs;
+    size_t op_input_count;
+    size_t op_input_cap;
+    xair_value_id *op_results;
+    size_t op_result_count;
+    size_t op_result_cap;
+    xair_source_id *op_sources;
+    size_t op_source_count;
+    size_t op_source_cap;
+    xair_source_owned *sources;
+    size_t source_count;
+    size_t source_cap;
+    xair_attribute_owned *attributes;
+    size_t attribute_count;
+    size_t attribute_cap;
+    uint8_t *wide_constants;
+    size_t wide_constant_count;
+    size_t wide_constant_cap;
+    xair_source_id current_source;
+    char *target_architecture;
+    char *target_abi;
+    char *analysis_fingerprint;
     xair_value_number_entry *value_numbers;
     size_t value_number_count;
     size_t value_number_cap;
@@ -161,6 +207,16 @@ static char *copy_name(const char *src, const char *prefix, uint32_t id) {
     return copy;
 }
 
+static char *copy_string(const char *src) {
+    size_t length;
+    char *copy;
+    if (src == NULL) return NULL;
+    length = strlen(src);
+    copy = (char *)malloc(length + 1u);
+    if (copy != NULL) memcpy(copy, src, length + 1u);
+    return copy;
+}
+
 static int valid_block(const xair_module *module, xair_block_id block) {
     return module != NULL && block < module->block_count;
 }
@@ -178,7 +234,8 @@ static int value_is_global_const(const xair_module *module, xair_value_id value)
     op_id = module->values[value].op;
     return op_id != XAIR_INVALID_ID &&
         op_id < module->op_count &&
-        module->ops[op_id].opcode == XAIR_OP_CONST_U64;
+        (module->ops[op_id].opcode == XAIR_OP_CONST_U64 ||
+         module->ops[op_id].opcode == XAIR_OP_CONST_WIDE);
 }
 
 static int value_is_available(const xair_module *module, const unsigned char *available, xair_value_id value) {
@@ -261,6 +318,88 @@ static xair_status append_op(xair_block_rec *block, xair_op_id op) {
     return status;
 }
 
+static xair_status append_ids(
+    xair_value_id **values, size_t *count, size_t *cap,
+    const xair_value_id *items, size_t item_count, uint32_t *out_offset) {
+    xair_status status;
+    if (values == NULL || count == NULL || cap == NULL || out_offset == NULL ||
+        item_count > UINT16_MAX || *count > UINT32_MAX ||
+        (item_count != 0 && items == NULL)) return XAIR_ERR_BAD_ARG;
+    if (item_count > UINT32_MAX - *count) return XAIR_ERR_RANGE;
+    *out_offset = (uint32_t)*count;
+    status = grow_array((void **)values, sizeof(**values), cap, *count + item_count);
+    if (status != XAIR_OK) return status;
+    if (item_count != 0) memcpy(*values + *count, items, item_count * sizeof(**values));
+    *count += item_count;
+    return XAIR_OK;
+}
+
+static xair_status append_op_source(xair_module *module, xair_op_rec *op, xair_source_id source) {
+    xair_status status;
+    size_t i;
+    if (source == XAIR_INVALID_SOURCE_ID) return XAIR_OK;
+    if (source >= module->source_count) return XAIR_ERR_BAD_ARG;
+    for (i = 0; i < op->source_count; ++i) {
+        if (module->op_sources[op->source_offset + i] == source) return XAIR_OK;
+    }
+    if (op->source_count == 0) {
+        if (module->op_source_count > UINT32_MAX) return XAIR_ERR_RANGE;
+        op->source_offset = (uint32_t)module->op_source_count;
+    } else if ((size_t)op->source_offset + op->source_count != module->op_source_count) {
+        size_t old_count = op->source_count;
+        status = grow_array((void **)&module->op_sources, sizeof(*module->op_sources),
+            &module->op_source_cap, module->op_source_count + old_count + 1u);
+        if (status != XAIR_OK) return status;
+        memcpy(module->op_sources + module->op_source_count,
+            module->op_sources + op->source_offset, old_count * sizeof(*module->op_sources));
+        op->source_offset = (uint32_t)module->op_source_count;
+        module->op_source_count += old_count;
+    }
+    status = grow_array((void **)&module->op_sources, sizeof(*module->op_sources),
+        &module->op_source_cap, module->op_source_count + 1u);
+    if (status != XAIR_OK) return status;
+    module->op_sources[module->op_source_count++] = source;
+    ++op->source_count;
+    return XAIR_OK;
+}
+
+static int opcode_is_effectful(xair_opcode opcode, const xair_op_attributes *attributes) {
+    if (opcode == XAIR_OP_STORE || opcode == XAIR_OP_OPAQUE_EFFECT || opcode == XAIR_OP_CALL ||
+        opcode == XAIR_OP_INTRINSIC || opcode == XAIR_OP_MEMORY_BARRIER) return 1;
+    return attributes != NULL && (attributes->effects &
+        (XAIR_EFFECT_WRITE_MEMORY | XAIR_EFFECT_VOLATILE | XAIR_EFFECT_ATOMIC |
+         XAIR_EFFECT_BARRIER | XAIR_EFFECT_MAY_FAULT | XAIR_EFFECT_MAY_THROW)) != 0;
+}
+
+static xair_status add_attributes(
+    xair_module *module, const xair_op_attributes *attributes, uint32_t *out_index) {
+    xair_attribute_owned *owned;
+    xair_status status;
+    if (module == NULL || out_index == NULL) return XAIR_ERR_BAD_ARG;
+    if (attributes == NULL) { *out_index = XAIR_INVALID_ATTRIBUTE_ID; return XAIR_OK; }
+    if (module->attribute_count >= UINT32_MAX) return XAIR_ERR_RANGE;
+    status = grow_array((void **)&module->attributes, sizeof(*module->attributes),
+        &module->attribute_cap, module->attribute_count + 1u);
+    if (status != XAIR_OK) return status;
+    owned = &module->attributes[module->attribute_count];
+    memset(owned, 0, sizeof(*owned));
+    owned->view = *attributes;
+    owned->semantic_id = copy_string(attributes->semantic_id);
+    owned->import_module = copy_string(attributes->import_module);
+    owned->import_name = copy_string(attributes->import_name);
+    if ((attributes->semantic_id != NULL && owned->semantic_id == NULL) ||
+        (attributes->import_module != NULL && owned->import_module == NULL) ||
+        (attributes->import_name != NULL && owned->import_name == NULL)) {
+        free(owned->semantic_id); free(owned->import_module); free(owned->import_name);
+        return XAIR_ERR_OOM;
+    }
+    owned->view.semantic_id = owned->semantic_id;
+    owned->view.import_module = owned->import_module;
+    owned->view.import_name = owned->import_name;
+    *out_index = (uint32_t)module->attribute_count++;
+    return XAIR_OK;
+}
+
 static uint64_t hash_mix_u64(uint64_t hash, uint64_t value) {
     hash ^= value + UINT64_C(0x9e3779b97f4a7c15) + (hash << 6u) + (hash >> 2u);
     return hash == 0 ? UINT64_C(0x9e3779b97f4a7c15) : hash;
@@ -277,7 +416,14 @@ static int type_same(xair_type lhs, xair_type rhs) {
 }
 
 static int value_number_is_global(xair_opcode opcode) {
-    return opcode == XAIR_OP_CONST_U64;
+    return opcode == XAIR_OP_CONST_U64 || opcode == XAIR_OP_CONST_WIDE;
+}
+
+static int opcode_is_value_numbered(xair_opcode opcode) {
+    return opcode != XAIR_OP_UNKNOWN && opcode != XAIR_OP_UNDEF &&
+        opcode != XAIR_OP_OPAQUE_PURE && opcode != XAIR_OP_OPAQUE_EFFECT &&
+        opcode != XAIR_OP_CALL && opcode != XAIR_OP_INTRINSIC &&
+        opcode != XAIR_OP_MEMORY_BARRIER && opcode != XAIR_OP_LOAD && opcode != XAIR_OP_STORE;
 }
 
 static uint64_t value_number_hash(
@@ -541,7 +687,7 @@ static xair_status add_op(
     }
 
     structural_hash = value_number_hash(block_id, opcode, type, srcs, src_count, imm, endian);
-    if (value_number_lookup(
+    if (opcode_is_value_numbered(opcode) && value_number_lookup(
         module,
         structural_hash,
         block_id,
@@ -552,11 +698,16 @@ static xair_status add_op(
         imm,
         endian,
         out_value)) {
+        xair_op_id reused_op = module->values[*out_value].op;
+        if (reused_op < module->op_count) {
+            status = append_op_source(module, &module->ops[reused_op], module->current_source);
+            if (status != XAIR_OK) return status;
+        }
         return XAIR_OK;
     }
-    status = value_number_prepare_insert(module);
-    if (status != XAIR_OK) {
-        return status;
+    if (opcode_is_value_numbered(opcode)) {
+        status = value_number_prepare_insert(module);
+        if (status != XAIR_OK) return status;
     }
 
     status = add_value(module, block_id, type, name, &value_id);
@@ -580,6 +731,17 @@ static xair_status add_op(
     if (src_count != 0) {
         memcpy(op->src, srcs, src_count * sizeof(*srcs));
     }
+    status = append_ids(&module->op_inputs, &module->op_input_count, &module->op_input_cap,
+        srcs, src_count, &op->input_offset);
+    if (status != XAIR_OK) return status;
+    op->input_count = src_count;
+    status = append_ids(&module->op_results, &module->op_result_count, &module->op_result_cap,
+        &value_id, 1u, &op->result_offset);
+    if (status != XAIR_OK) return status;
+    op->result_count = 1u;
+    op->attribute_offset = XAIR_INVALID_ATTRIBUTE_ID;
+    status = append_op_source(module, op, module->current_source);
+    if (status != XAIR_OK) return status;
     module->values[value_id].op = op_id;
 
     status = append_op(block, op_id);
@@ -589,7 +751,7 @@ static xair_status add_op(
         module->value_count--;
         return status;
     }
-    value_number_insert(module, structural_hash, value_id);
+    if (opcode_is_value_numbered(opcode)) value_number_insert(module, structural_hash, value_id);
     *out_value = value_id;
     return XAIR_OK;
 }
@@ -696,6 +858,8 @@ const char *xair_status_name(xair_status status) {
     case XAIR_ERR_SOLVER_UNKNOWN: return "solver unknown";
     case XAIR_ERR_CANCELED: return "canceled";
     case XAIR_ERR_INTERNAL: return "internal invariant failure";
+    case XAIR_ERR_UNKNOWN_VALUE_REQUIRED: return "unknown value required";
+    case XAIR_ERR_SCHEMA_MISMATCH: return "serialization schema mismatch";
     default:
         return "unknown status";
     }
@@ -760,6 +924,14 @@ const char *xair_opcode_name(xair_opcode opcode) {
     case XAIR_OP_FLAG_AF: return "flag_af";
     case XAIR_OP_LOAD: return "load";
     case XAIR_OP_STORE: return "store";
+    case XAIR_OP_CONST_WIDE: return "const_wide";
+    case XAIR_OP_UNKNOWN: return "unknown";
+    case XAIR_OP_UNDEF: return "undef";
+    case XAIR_OP_OPAQUE_PURE: return "opaque_pure";
+    case XAIR_OP_OPAQUE_EFFECT: return "opaque_effect";
+    case XAIR_OP_CALL: return "call";
+    case XAIR_OP_INTRINSIC: return "intrinsic";
+    case XAIR_OP_MEMORY_BARRIER: return "memory_barrier";
     default: return "unknown";
     }
 }
@@ -784,6 +956,7 @@ xair_status xair_module_create(xair_module **out_module) {
     if (module == NULL) {
         return XAIR_ERR_OOM;
     }
+    module->current_source = XAIR_INVALID_SOURCE_ID;
     *out_module = module;
     return XAIR_OK;
 }
@@ -844,6 +1017,12 @@ static xair_status finalize_module_storage(xair_module *module) {
     if (status != XAIR_OK) {
         return status;
     }
+    status = shrink_array((void **)&module->op_inputs, sizeof(*module->op_inputs), &module->op_input_cap, module->op_input_count);
+    if (status != XAIR_OK) return status;
+    status = shrink_array((void **)&module->op_results, sizeof(*module->op_results), &module->op_result_cap, module->op_result_count);
+    if (status != XAIR_OK) return status;
+    status = shrink_array((void **)&module->op_sources, sizeof(*module->op_sources), &module->op_source_cap, module->op_source_count);
+    if (status != XAIR_OK) return status;
     status = shrink_array((void **)&module->values, sizeof(*module->values), &module->value_cap, module->value_count);
     if (status != XAIR_OK) {
         return status;
@@ -905,7 +1084,26 @@ void xair_module_destroy(xair_module *module) {
         free(module->blocks[i].ops);
     }
     for (i = 0; i < module->value_count; ++i) free(module->values[i].name);
+    for (i = 0; i < module->source_count; ++i) {
+        free(module->sources[i].decoder_name);
+        free(module->sources[i].decoder_version);
+        free(module->sources[i].semantic_id);
+    }
+    for (i = 0; i < module->attribute_count; ++i) {
+        free(module->attributes[i].semantic_id);
+        free(module->attributes[i].import_module);
+        free(module->attributes[i].import_name);
+    }
     free(module->term_args);
+    free(module->op_inputs);
+    free(module->op_results);
+    free(module->op_sources);
+    free(module->sources);
+    free(module->attributes);
+    free(module->wide_constants);
+    free(module->target_architecture);
+    free(module->target_abi);
+    free(module->analysis_fingerprint);
     free(module->value_numbers);
     free(module->blocks);
     free(module->ops);
@@ -942,6 +1140,141 @@ xair_status xair_module_get_op(const xair_module *module, xair_op_id op, xair_op
     return XAIR_OK;
 }
 
+xair_status xair_module_get_op_v3(const xair_module *module, xair_op_id op, xair_op_view_v3 *out_op) {
+    const xair_op_rec *record;
+    if (module == NULL || out_op == NULL || op >= module->op_count) return XAIR_ERR_BAD_ARG;
+    record = &module->ops[op];
+    out_op->opcode = record->opcode;
+    out_op->input_offset = record->input_offset;
+    out_op->input_count = record->input_count;
+    out_op->result_offset = record->result_offset;
+    out_op->result_count = record->result_count;
+    out_op->attribute_offset = record->attribute_offset;
+    out_op->source = record->source_count == 0 ? XAIR_INVALID_SOURCE_ID : module->op_sources[record->source_offset];
+    return XAIR_OK;
+}
+
+xair_status xair_op_inputs(const xair_module *module, xair_op_id op,
+    const xair_value_id **out_inputs, size_t *out_count) {
+    const xair_op_rec *record;
+    if (module == NULL || out_inputs == NULL || out_count == NULL || op >= module->op_count) return XAIR_ERR_BAD_ARG;
+    record = &module->ops[op];
+    *out_count = record->input_count;
+    *out_inputs = record->input_count == 0 ? NULL : module->op_inputs + record->input_offset;
+    return XAIR_OK;
+}
+
+xair_status xair_op_results(const xair_module *module, xair_op_id op,
+    const xair_value_id **out_results, size_t *out_count) {
+    const xair_op_rec *record;
+    if (module == NULL || out_results == NULL || out_count == NULL || op >= module->op_count) return XAIR_ERR_BAD_ARG;
+    record = &module->ops[op];
+    *out_count = record->result_count;
+    *out_results = record->result_count == 0 ? NULL : module->op_results + record->result_offset;
+    return XAIR_OK;
+}
+
+xair_status xair_op_attributes_get(const xair_module *module, xair_op_id op,
+    xair_op_attributes *out_attributes) {
+    uint32_t index;
+    if (module == NULL || out_attributes == NULL || op >= module->op_count) return XAIR_ERR_BAD_ARG;
+    index = module->ops[op].attribute_offset;
+    if (index == XAIR_INVALID_ATTRIBUTE_ID) { memset(out_attributes, 0, sizeof(*out_attributes)); return XAIR_OK; }
+    if (index >= module->attribute_count) return XAIR_ERR_INTERNAL;
+    *out_attributes = module->attributes[index].view;
+    return XAIR_OK;
+}
+
+xair_status xair_op_immediate_wide(const xair_module *module, xair_op_id op,
+    uint64_t *out_lo, uint64_t *out_hi) {
+    if (module == NULL || out_lo == NULL || out_hi == NULL || op >= module->op_count) return XAIR_ERR_BAD_ARG;
+    *out_lo = module->ops[op].imm; *out_hi = module->ops[op].imm_hi; return XAIR_OK;
+}
+
+xair_status xair_op_sources(const xair_module *module, xair_op_id op,
+    const xair_source_id **out_sources, size_t *out_count) {
+    const xair_op_rec *record;
+    if (module == NULL || out_sources == NULL || out_count == NULL || op >= module->op_count) return XAIR_ERR_BAD_ARG;
+    record = &module->ops[op];
+    *out_count = record->source_count;
+    *out_sources = record->source_count == 0 ? NULL : module->op_sources + record->source_offset;
+    return XAIR_OK;
+}
+
+xair_status xair_source_operations(const xair_module *module, xair_source_id source,
+    xair_op_id *out_ops, size_t capacity, size_t *out_count) {
+    size_t i, count = 0;
+    if (module == NULL || source >= module->source_count || out_count == NULL ||
+        (capacity != 0 && out_ops == NULL)) return XAIR_ERR_BAD_ARG;
+    for (i = 0; i < module->op_count; ++i) {
+        const xair_op_rec *op = &module->ops[i]; size_t j;
+        for (j = 0; j < op->source_count; ++j) {
+            if (module->op_sources[op->source_offset + j] == source) {
+                if (count < capacity) out_ops[count] = (xair_op_id)i;
+                ++count; break;
+            }
+        }
+    }
+    *out_count = count;
+    return count > capacity ? XAIR_ERR_RANGE : XAIR_OK;
+}
+
+xair_status xair_module_add_source(xair_module *module, const xair_source_record *record,
+    xair_source_id *out_source) {
+    xair_source_owned *owned;
+    xair_status status;
+    if (module == NULL || record == NULL || out_source == NULL || module->frozen ||
+        module->source_count >= UINT32_MAX) return XAIR_ERR_BAD_ARG;
+    status = grow_array((void **)&module->sources, sizeof(*module->sources),
+        &module->source_cap, module->source_count + 1u);
+    if (status != XAIR_OK) return status;
+    owned = &module->sources[module->source_count];
+    memset(owned, 0, sizeof(*owned));
+    owned->view = *record;
+    owned->decoder_name = copy_string(record->decoder_name);
+    owned->decoder_version = copy_string(record->decoder_version);
+    owned->semantic_id = copy_string(record->semantic_id);
+    if ((record->decoder_name != NULL && owned->decoder_name == NULL) ||
+        (record->decoder_version != NULL && owned->decoder_version == NULL) ||
+        (record->semantic_id != NULL && owned->semantic_id == NULL)) {
+        free(owned->decoder_name); free(owned->decoder_version); free(owned->semantic_id);
+        return XAIR_ERR_OOM;
+    }
+    owned->view.decoder_name = owned->decoder_name;
+    owned->view.decoder_version = owned->decoder_version;
+    owned->view.semantic_id = owned->semantic_id;
+    *out_source = (xair_source_id)module->source_count++;
+    return XAIR_OK;
+}
+
+xair_status xair_module_get_source(const xair_module *module, xair_source_id source,
+    xair_source_record *out_record) {
+    if (module == NULL || out_record == NULL || source >= module->source_count) return XAIR_ERR_BAD_ARG;
+    *out_record = module->sources[source].view;
+    return XAIR_OK;
+}
+
+xair_status xair_module_set_current_source(xair_module *module, xair_source_id source) {
+    if (module == NULL || module->frozen ||
+        (source != XAIR_INVALID_SOURCE_ID && source >= module->source_count)) return XAIR_ERR_BAD_ARG;
+    module->current_source = source;
+    return XAIR_OK;
+}
+
+xair_source_id xair_module_current_source(const xair_module *module) {
+    return module == NULL ? XAIR_INVALID_SOURCE_ID : module->current_source;
+}
+
+xair_status xair_terminator_sources(const xair_module *module, xair_block_id block,
+    const xair_source_id **out_sources, size_t *out_count) {
+    const xair_term_rec *term;
+    if (!valid_block(module, block) || out_sources == NULL || out_count == NULL) return XAIR_ERR_BAD_ARG;
+    term = &module->blocks[block].term;
+    *out_count = term->source_count;
+    *out_sources = term->source_count == 0 ? NULL : module->op_sources + term->source_offset;
+    return XAIR_OK;
+}
+
 xair_status xair_block_ops(
     const xair_module *module,
     xair_block_id block,
@@ -975,6 +1308,8 @@ xair_status xair_block_terminator(
     out_term->false_args = term_args_const(module, record, 1);
     out_term->false_arg_count = record->false_arg_count;
     out_term->code = record->code;
+    out_term->source = record->source_count == 0 ? XAIR_INVALID_SOURCE_ID :
+        module->op_sources[record->source_offset];
     return XAIR_OK;
 }
 
@@ -1159,6 +1494,9 @@ xair_status xair_build_load(
     const char *name,
     xair_value_id *out_value) {
     xair_value_id srcs[2];
+    xair_op_attributes attr;
+    xair_op_spec_v3 spec;
+    const char *names[1];
 
     if (!valid_value(module, memory) || !valid_value(module, address) ||
         (endian != XAIR_ENDIAN_LE && endian != XAIR_ENDIAN_BE)) {
@@ -1166,7 +1504,15 @@ xair_status xair_build_load(
     }
     srcs[0] = memory;
     srcs[1] = address;
-    return add_op(module, block, XAIR_OP_LOAD, result_type, srcs, 2, 0, endian, name, out_value);
+    memset(&attr, 0, sizeof(attr)); attr.kind = XAIR_ATTR_MEMORY;
+    attr.effects = XAIR_EFFECT_READ_MEMORY | XAIR_EFFECT_MAY_FAULT;
+    attr.width_bits = result_type.bits; attr.address_space = module->values[memory].type.aux;
+    attr.endian = endian; attr.access_category = XAIR_ACCESS_UNKNOWN;
+    memset(&spec, 0, sizeof(spec)); names[0] = name; spec.opcode = XAIR_OP_LOAD;
+    spec.inputs = srcs; spec.input_count = 2u; spec.result_types = &result_type;
+    spec.result_names = names; spec.result_count = 1u; spec.attributes = &attr;
+    spec.source = module->current_source;
+    return xair_build_op_v3(module, block, &spec, out_value);
 }
 
 xair_status xair_build_store(
@@ -1179,6 +1525,10 @@ xair_status xair_build_store(
     const char *name,
     xair_value_id *out_memory) {
     xair_value_id srcs[3];
+    xair_op_attributes attr;
+    xair_op_spec_v3 spec;
+    xair_type result_type;
+    const char *names[1];
 
     if (!valid_value(module, memory) || !valid_value(module, address) || !valid_value(module, data) ||
         (endian != XAIR_ENDIAN_LE && endian != XAIR_ENDIAN_BE)) {
@@ -1187,15 +1537,167 @@ xair_status xair_build_store(
     srcs[0] = memory;
     srcs[1] = address;
     srcs[2] = data;
-    return add_op(module, block, XAIR_OP_STORE, module->values[memory].type, srcs, 3, 0, endian, name, out_memory);
+    result_type = module->values[memory].type;
+    memset(&attr, 0, sizeof(attr)); attr.kind = XAIR_ATTR_MEMORY;
+    attr.effects = XAIR_EFFECT_WRITE_MEMORY | XAIR_EFFECT_MAY_FAULT;
+    attr.width_bits = module->values[data].type.bits; attr.address_space = result_type.aux;
+    attr.endian = endian; attr.access_category = XAIR_ACCESS_UNKNOWN;
+    memset(&spec, 0, sizeof(spec)); names[0] = name; spec.opcode = XAIR_OP_STORE;
+    spec.inputs = srcs; spec.input_count = 3u; spec.result_types = &result_type;
+    spec.result_names = names; spec.result_count = 1u; spec.attributes = &attr;
+    spec.source = module->current_source;
+    return xair_build_op_v3(module, block, &spec, out_memory);
+}
+
+xair_status xair_build_op_v3(
+    xair_module *module, xair_block_id block, const xair_op_spec_v3 *spec,
+    xair_value_id *out_results) {
+    xair_op_rec *op;
+    xair_block_rec *bb;
+    xair_op_id op_id;
+    xair_status status;
+    size_t i;
+    if (module == NULL || spec == NULL || module->frozen || !valid_block(module, block) ||
+        spec->input_count > UINT16_MAX || spec->result_count > UINT16_MAX ||
+        (spec->input_count != 0 && spec->inputs == NULL) ||
+        (spec->result_count != 0 && (spec->result_types == NULL || out_results == NULL)) ||
+        (spec->source != XAIR_INVALID_SOURCE_ID && spec->source >= module->source_count) ||
+        module->op_count >= UINT32_MAX) return XAIR_ERR_BAD_ARG;
+    bb = &module->blocks[block];
+    if (bb->term.kind != XAIR_TERM_NONE) return XAIR_ERR_BAD_ARG;
+    for (i = 0; i < spec->input_count; ++i) if (!valid_value(module, spec->inputs[i])) return XAIR_ERR_BAD_ARG;
+    for (i = 0; i < spec->result_count; ++i) if (!is_value_type(spec->result_types[i])) return XAIR_ERR_BAD_ARG;
+    status = grow_array((void **)&module->ops, sizeof(*module->ops), &module->op_cap, module->op_count + 1u);
+    if (status != XAIR_OK) return status;
+    op_id = (xair_op_id)module->op_count++;
+    op = &module->ops[op_id];
+    memset(op, 0, sizeof(*op));
+    op->opcode = spec->opcode;
+    op->dst = XAIR_INVALID_ID;
+    op->attribute_offset = XAIR_INVALID_ATTRIBUTE_ID;
+    status = append_ids(&module->op_inputs, &module->op_input_count, &module->op_input_cap,
+        spec->inputs, spec->input_count, &op->input_offset);
+    if (status != XAIR_OK) goto fail;
+    op->input_count = (uint16_t)spec->input_count;
+    op->src_count = (uint8_t)(spec->input_count > 3u ? 3u : spec->input_count);
+    for (i = 0; i < op->src_count; ++i) op->src[i] = spec->inputs[i];
+    if (spec->attributes != NULL) op->endian = (uint8_t)spec->attributes->endian;
+    for (i = 0; i < spec->result_count; ++i) {
+        const char *name = spec->result_names == NULL ? NULL : spec->result_names[i];
+        status = add_value(module, block, spec->result_types[i], name, &out_results[i]);
+        if (status != XAIR_OK) goto fail;
+        module->values[out_results[i]].op = op_id;
+    }
+    status = append_ids(&module->op_results, &module->op_result_count, &module->op_result_cap,
+        out_results, spec->result_count, &op->result_offset);
+    if (status != XAIR_OK) goto fail;
+    op->result_count = (uint16_t)spec->result_count;
+    if (spec->result_count != 0) op->dst = out_results[0];
+    status = add_attributes(module, spec->attributes, &op->attribute_offset);
+    if (status != XAIR_OK) goto fail;
+    status = append_op_source(module, op,
+        spec->source == XAIR_INVALID_SOURCE_ID ? module->current_source : spec->source);
+    if (status != XAIR_OK) goto fail;
+    status = append_op(bb, op_id);
+    if (status != XAIR_OK) goto fail;
+    return XAIR_OK;
+fail:
+    module->op_count--;
+    return status;
+}
+
+xair_status xair_build_const_wide(
+    xair_module *module, xair_block_id block, xair_type type,
+    const uint8_t *bytes, size_t byte_count, const char *name, xair_value_id *out_value) {
+    xair_op_spec_v3 spec;
+    const char *names[1];
+    xair_status status;
+    xair_op_rec *op;
+    size_t expected;
+    if (module == NULL || !is_int(type) || type.bits == 0 || type.bits > 128 || bytes == NULL) return XAIR_ERR_BAD_ARG;
+    expected = (type.bits + 7u) / 8u;
+    if (byte_count != expected || (type.bits % 8u != 0u &&
+        (bytes[byte_count - 1u] >> (type.bits % 8u)) != 0u)) return XAIR_ERR_RANGE;
+    memset(&spec, 0, sizeof(spec)); names[0] = name;
+    spec.opcode = XAIR_OP_CONST_WIDE; spec.result_types = &type; spec.result_names = names;
+    spec.result_count = 1u; spec.source = module->current_source;
+    status = xair_build_op_v3(module, block, &spec, out_value);
+    if (status != XAIR_OK) return status;
+    op = &module->ops[module->values[*out_value].op];
+    for (expected = 0; expected < byte_count && expected < 8u; ++expected)
+        op->imm |= ((uint64_t)bytes[expected]) << (expected * 8u);
+    for (; expected < byte_count; ++expected)
+        op->imm_hi |= ((uint64_t)bytes[expected]) << ((expected - 8u) * 8u);
+    return XAIR_OK;
+}
+
+static xair_status build_origin_value(xair_module *module, xair_block_id block,
+    xair_opcode opcode, xair_type type, const char *origin, const char *name,
+    xair_value_id *out_value) {
+    xair_op_attributes attr;
+    xair_op_spec_v3 spec;
+    const char *names[1];
+    memset(&attr, 0, sizeof(attr)); attr.semantic_id = origin; attr.kind = XAIR_ATTR_OPAQUE;
+    memset(&spec, 0, sizeof(spec)); names[0] = name; spec.opcode = opcode;
+    spec.result_types = &type; spec.result_names = names; spec.result_count = 1u;
+    spec.attributes = &attr; spec.source = module == NULL ? XAIR_INVALID_SOURCE_ID : module->current_source;
+    return xair_build_op_v3(module, block, &spec, out_value);
+}
+
+xair_status xair_build_unknown(xair_module *module, xair_block_id block, xair_type type,
+    const char *origin, const char *name, xair_value_id *out_value) {
+    return build_origin_value(module, block, XAIR_OP_UNKNOWN, type, origin, name, out_value);
+}
+
+xair_status xair_build_undef(xair_module *module, xair_block_id block, xair_type type,
+    const char *origin, const char *name, xair_value_id *out_value) {
+    return build_origin_value(module, block, XAIR_OP_UNDEF, type, origin, name, out_value);
+}
+
+xair_status xair_build_opaque(xair_module *module, xair_block_id block, int effectful,
+    const xair_value_id *inputs, size_t input_count, const xair_type *result_types,
+    const char *const *result_names, size_t result_count,
+    const xair_op_attributes *attributes, xair_value_id *out_results) {
+    xair_op_spec_v3 spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.opcode = effectful ? XAIR_OP_OPAQUE_EFFECT : XAIR_OP_OPAQUE_PURE;
+    spec.inputs = inputs; spec.input_count = input_count; spec.result_types = result_types;
+    spec.result_names = result_names; spec.result_count = result_count;
+    spec.attributes = attributes; spec.source = module == NULL ? XAIR_INVALID_SOURCE_ID : module->current_source;
+    return xair_build_op_v3(module, block, &spec, out_results);
+}
+
+xair_status xair_build_call(xair_module *module, xair_block_id block,
+    const xair_value_id *inputs, size_t input_count, const xair_type *result_types,
+    const char *const *result_names, size_t result_count,
+    const xair_op_attributes *attributes, xair_value_id *out_results) {
+    xair_op_spec_v3 spec;
+    if (attributes == NULL || attributes->kind != XAIR_ATTR_CALL) return XAIR_ERR_BAD_ARG;
+    memset(&spec, 0, sizeof(spec)); spec.opcode = XAIR_OP_CALL;
+    spec.inputs = inputs; spec.input_count = input_count; spec.result_types = result_types;
+    spec.result_names = result_names; spec.result_count = result_count;
+    spec.attributes = attributes; spec.source = module == NULL ? XAIR_INVALID_SOURCE_ID : module->current_source;
+    return xair_build_op_v3(module, block, &spec, out_results);
 }
 
 static xair_status set_term(xair_module *module, xair_block_id block, const xair_term_rec *term) {
+    xair_status status;
+    xair_term_rec copy;
     if (module == NULL || module->frozen || !valid_block(module, block) ||
         term == NULL || module->blocks[block].term.kind != XAIR_TERM_NONE) {
         return XAIR_ERR_BAD_ARG;
     }
-    module->blocks[block].term = *term;
+    copy = *term;
+    if (module->current_source != XAIR_INVALID_SOURCE_ID) {
+        if (module->op_source_count > UINT32_MAX) return XAIR_ERR_RANGE;
+        status = grow_array((void **)&module->op_sources, sizeof(*module->op_sources),
+            &module->op_source_cap, module->op_source_count + 1u);
+        if (status != XAIR_OK) return status;
+        copy.source_offset = (uint32_t)module->op_source_count;
+        copy.source_count = 1u;
+        module->op_sources[module->op_source_count++] = module->current_source;
+    }
+    module->blocks[block].term = copy;
     return XAIR_OK;
 }
 
@@ -1496,6 +1998,40 @@ static xair_status verify_select_op(
 static xair_status verify_op(const xair_module *module, const xair_op_rec *op, xair_block_id block, xair_error *error) {
     xair_type out;
 
+    if ((size_t)op->input_offset + op->input_count > module->op_input_count ||
+        (size_t)op->result_offset + op->result_count > module->op_result_count ||
+        (size_t)op->source_offset + op->source_count > module->op_source_count ||
+        (op->attribute_offset != XAIR_INVALID_ATTRIBUTE_ID && op->attribute_offset >= module->attribute_count))
+        return set_error(error, block, XAIR_INVALID_ID, "operation span is out of bounds");
+    switch (op->opcode) {
+    case XAIR_OP_CONST_WIDE:
+        if (op->input_count != 0 || op->result_count != 1 ||
+            !is_int(module->values[module->op_results[op->result_offset]].type))
+            return set_error(error, block, op->dst, "const_wide requires one integer result");
+        return XAIR_OK;
+    case XAIR_OP_UNKNOWN:
+    case XAIR_OP_UNDEF:
+        if (op->input_count != 0 || op->result_count != 1)
+            return set_error(error, block, op->dst, "unknown/undef requires exactly one result");
+        return XAIR_OK;
+    case XAIR_OP_OPAQUE_PURE:
+    case XAIR_OP_OPAQUE_EFFECT:
+    case XAIR_OP_CALL:
+    case XAIR_OP_INTRINSIC:
+        if (op->attribute_offset == XAIR_INVALID_ATTRIBUTE_ID)
+            return set_error(error, block, op->dst, "opaque/call operation requires attributes");
+        if (op->opcode == XAIR_OP_OPAQUE_EFFECT &&
+            !opcode_is_effectful(op->opcode, &module->attributes[op->attribute_offset].view))
+            return set_error(error, block, op->dst, "effectful opaque operation has no effects");
+        return XAIR_OK;
+    case XAIR_OP_MEMORY_BARRIER:
+        if (op->result_count != 0 || op->attribute_offset == XAIR_INVALID_ATTRIBUTE_ID)
+            return set_error(error, block, XAIR_INVALID_ID, "memory barrier requires attributes and no results");
+        return XAIR_OK;
+    default:
+        break;
+    }
+
     if (op->dst >= module->value_count) {
         return set_error(error, block, XAIR_INVALID_ID, "operation has invalid destination");
     }
@@ -1677,12 +2213,8 @@ xair_status xair_verify_module(const xair_module *module, xair_error *error) {
                 return set_error(error, (xair_block_id)block_id, XAIR_INVALID_ID, "block operation id is invalid");
             }
             op = &module->ops[op_id];
-            if (!valid_value(module, op->dst) || module->values[op->dst].block != block_id || module->values[op->dst].op != op_id) {
-                free(available);
-                return set_error(error, (xair_block_id)block_id, op->dst, "operation destination is inconsistent");
-            }
-            for (src_i = 0; src_i < op->src_count; ++src_i) {
-                xair_value_id src = op->src[src_i];
+            for (src_i = 0; src_i < op->input_count; ++src_i) {
+                xair_value_id src = module->op_inputs[op->input_offset + src_i];
                 if (!value_is_available(module, available, src)) {
                     free(available);
                     return set_error(error, (xair_block_id)block_id, src, "operation source is not available in block");
@@ -1692,7 +2224,16 @@ xair_status xair_verify_module(const xair_module *module, xair_error *error) {
                 free(available);
                 return XAIR_ERR_VERIFY;
             }
-            available[op->dst] = 1;
+            for (src_i = 0; src_i < op->result_count; ++src_i) {
+                xair_value_id result = module->op_results[op->result_offset + src_i];
+                if (!valid_value(module, result) || module->values[result].block != block_id ||
+                    module->values[result].op != op_id) {
+                    free(available);
+                    return set_error(error, (xair_block_id)block_id, result,
+                        "operation result is inconsistent");
+                }
+                available[result] = 1;
+            }
         }
         if (verify_term(module, (xair_block_id)block_id, available, error) != XAIR_OK) {
             free(available);
@@ -1743,10 +2284,106 @@ xair_status xair_get_value_numbering_stats(
     return XAIR_OK;
 }
 
+xair_status xair_value_definition(const xair_module *module, xair_value_id value, xair_op_id *out_op) {
+    if (!valid_value(module, value) || out_op == NULL) return XAIR_ERR_BAD_ARG;
+    *out_op = module->values[value].op;
+    return XAIR_OK;
+}
+
+xair_status xair_value_uses(const xair_module *module, xair_value_id value,
+    xair_op_id *out_ops, size_t capacity, size_t *out_count) {
+    size_t i, count = 0;
+    if (!valid_value(module, value) || out_count == NULL || (capacity != 0 && out_ops == NULL)) return XAIR_ERR_BAD_ARG;
+    for (i = 0; i < module->op_count; ++i) {
+        const xair_op_rec *op = &module->ops[i];
+        size_t j;
+        for (j = 0; j < op->input_count; ++j) {
+            if (module->op_inputs[op->input_offset + j] == value) {
+                if (count < capacity) out_ops[count] = (xair_op_id)i;
+                ++count;
+                break;
+            }
+        }
+    }
+    *out_count = count;
+    return count > capacity ? XAIR_ERR_RANGE : XAIR_OK;
+}
+
+xair_status xair_block_successors(const xair_module *module, xair_block_id block,
+    xair_block_id *out_blocks, size_t capacity, size_t *out_count) {
+    const xair_term_rec *term;
+    size_t count = 0;
+    if (!valid_block(module, block) || out_count == NULL || (capacity != 0 && out_blocks == NULL)) return XAIR_ERR_BAD_ARG;
+    term = &module->blocks[block].term;
+    if (term->kind == XAIR_TERM_JUMP || term->kind == XAIR_TERM_CBRANCH) {
+        if (count < capacity) out_blocks[count] = term->true_target;
+        ++count;
+    }
+    if (term->kind == XAIR_TERM_CBRANCH && term->false_target != term->true_target) {
+        if (count < capacity) out_blocks[count] = term->false_target;
+        ++count;
+    }
+    *out_count = count;
+    return count > capacity ? XAIR_ERR_RANGE : XAIR_OK;
+}
+
+xair_status xair_block_predecessors(const xair_module *module, xair_block_id block,
+    xair_block_id *out_blocks, size_t capacity, size_t *out_count) {
+    size_t i, count = 0;
+    if (!valid_block(module, block) || out_count == NULL || (capacity != 0 && out_blocks == NULL)) return XAIR_ERR_BAD_ARG;
+    for (i = 0; i < module->block_count; ++i) {
+        const xair_term_rec *term = &module->blocks[i].term;
+        if ((term->kind == XAIR_TERM_JUMP && term->true_target == block) ||
+            (term->kind == XAIR_TERM_CBRANCH && (term->true_target == block || term->false_target == block))) {
+            if (count < capacity) out_blocks[count] = (xair_block_id)i;
+            ++count;
+        }
+    }
+    *out_count = count;
+    return count > capacity ? XAIR_ERR_RANGE : XAIR_OK;
+}
+
+static xair_status replace_string(char **target, const char *value) {
+    char *copy = copy_string(value == NULL ? "" : value);
+    if (copy == NULL) return XAIR_ERR_OOM;
+    free(*target); *target = copy; return XAIR_OK;
+}
+
+xair_status xair_module_set_target(xair_module *module, const char *architecture, const char *abi) {
+    xair_status status;
+    if (module == NULL || module->frozen || architecture == NULL || abi == NULL) return XAIR_ERR_BAD_ARG;
+    status = replace_string(&module->target_architecture, architecture);
+    if (status != XAIR_OK) return status;
+    return replace_string(&module->target_abi, abi);
+}
+
+xair_status xair_module_get_target(const xair_module *module,
+    const char **out_architecture, const char **out_abi) {
+    if (module == NULL || out_architecture == NULL || out_abi == NULL) return XAIR_ERR_BAD_ARG;
+    *out_architecture = module->target_architecture == NULL ? "unknown" : module->target_architecture;
+    *out_abi = module->target_abi == NULL ? "unknown" : module->target_abi;
+    return XAIR_OK;
+}
+
+xair_status xair_module_set_analysis_fingerprint(xair_module *module, const char *fingerprint) {
+    if (module == NULL || module->frozen || fingerprint == NULL) return XAIR_ERR_BAD_ARG;
+    return replace_string(&module->analysis_fingerprint, fingerprint);
+}
+
+const char *xair_module_analysis_fingerprint(const xair_module *module) {
+    return module == NULL || module->analysis_fingerprint == NULL ? "" : module->analysis_fingerprint;
+}
+
 static uint64_t fingerprint_mix_type(uint64_t hash, xair_type type) {
     hash = hash_mix_u64(hash, (uint64_t)type.kind);
     hash = hash_mix_u64(hash, (uint64_t)type.bits);
     return hash_mix_u64(hash, (uint64_t)type.aux);
+}
+
+static uint64_t fingerprint_mix_string(uint64_t hash, const char *text) {
+    if (text == NULL) return hash_mix_u64(hash, 0u);
+    while (*text != '\0') hash = hash_mix_u64(hash, (unsigned char)*text++);
+    return hash_mix_u64(hash, UINT64_C(0xff));
 }
 
 xair_status xair_module_fingerprint(const xair_module *module, uint64_t *out_hash) {
@@ -1773,12 +2410,27 @@ xair_status xair_module_fingerprint(const xair_module *module, uint64_t *out_has
         hash = hash_mix_u64(hash, (uint64_t)i);
         hash = hash_mix_u64(hash, (uint64_t)op->opcode);
         hash = hash_mix_u64(hash, (uint64_t)op->dst);
-        hash = hash_mix_u64(hash, (uint64_t)op->src_count);
-        for (src_i = 0; src_i < op->src_count; ++src_i) {
-            hash = hash_mix_u64(hash, (uint64_t)op->src[src_i]);
+        hash = hash_mix_u64(hash, (uint64_t)op->input_count);
+        for (src_i = 0; src_i < op->input_count; ++src_i) {
+            hash = hash_mix_u64(hash, (uint64_t)module->op_inputs[op->input_offset + src_i]);
         }
+        hash = hash_mix_u64(hash, (uint64_t)op->result_count);
+        for (src_i = 0; src_i < op->result_count; ++src_i)
+            hash = hash_mix_u64(hash, (uint64_t)module->op_results[op->result_offset + src_i]);
         hash = hash_mix_u64(hash, (uint64_t)op->endian);
         hash = hash_mix_u64(hash, op->imm);
+        hash = hash_mix_u64(hash, op->imm_hi);
+        for (src_i = 0; src_i < op->source_count; ++src_i)
+            hash = hash_mix_u64(hash, module->op_sources[op->source_offset + src_i]);
+    }
+    for (i = 0; i < module->source_count; ++i) {
+        const xair_source_record *source = &module->sources[i].view;
+        hash = hash_mix_u64(hash, source->location.instruction_va);
+        hash = hash_mix_u64(hash, source->location.instruction_length);
+        hash = hash_mix_u64(hash, source->location.instruction_index);
+        hash = hash_mix_u64(hash, source->location.micro_op_index);
+        hash = hash_mix_u64(hash, source->location.section_id);
+        hash = hash_mix_u64(hash, source->location.flags);
     }
     for (i = 0; i < module->block_count; ++i) {
         const xair_block_rec *block = &module->blocks[i];
@@ -1808,6 +2460,20 @@ xair_status xair_module_fingerprint(const xair_module *module, uint64_t *out_has
             hash = hash_mix_u64(hash, (uint64_t)false_args[j]);
         }
         hash = hash_mix_u64(hash, (uint64_t)block->term.code);
+    }
+    hash = fingerprint_mix_string(hash, module->target_architecture);
+    hash = fingerprint_mix_string(hash, module->target_abi);
+    hash = fingerprint_mix_string(hash, module->analysis_fingerprint);
+    for (i = 0; i < module->attribute_count; ++i) {
+        const xair_op_attributes *attr = &module->attributes[i].view;
+        hash = hash_mix_u64(hash, attr->kind);
+        hash = hash_mix_u64(hash, attr->effects);
+        hash = hash_mix_u64(hash, attr->width_bits);
+        hash = hash_mix_u64(hash, attr->address_space);
+        hash = hash_mix_u64(hash, attr->direct_target);
+        hash = fingerprint_mix_string(hash, attr->semantic_id);
+        hash = fingerprint_mix_string(hash, attr->import_module);
+        hash = fingerprint_mix_string(hash, attr->import_name);
     }
     *out_hash = hash;
     return XAIR_OK;
@@ -1954,6 +2620,7 @@ static int even_parity8(uint64_t value) {
 static void fold_to_const(xair_op_rec *op, uint64_t value, xair_type type) {
     op->opcode = XAIR_OP_CONST_U64;
     op->src_count = 0;
+    op->input_count = 0;
     op->src[0] = XAIR_INVALID_ID;
     op->src[1] = XAIR_INVALID_ID;
     op->src[2] = XAIR_INVALID_ID;
@@ -2317,6 +2984,10 @@ static void canonicalize_local_ops(xair_module *module, xair_canonicalize_stats 
             xair_value_id tmp = op->src[0];
             op->src[0] = op->src[1];
             op->src[1] = tmp;
+            if (op->input_count >= 2) {
+                module->op_inputs[op->input_offset] = op->src[0];
+                module->op_inputs[op->input_offset + 1u] = op->src[1];
+            }
             stats->operands_reordered++;
         }
     }
@@ -2336,8 +3007,8 @@ static void mark_live_value(const xair_module *module, unsigned char *live, xair
         return;
     }
     op = &module->ops[op_id];
-    for (i = 0; i < op->src_count; ++i) {
-        mark_live_value(module, live, op->src[i]);
+    for (i = 0; i < op->input_count; ++i) {
+        mark_live_value(module, live, module->op_inputs[op->input_offset + i]);
     }
 }
 
@@ -2411,9 +3082,20 @@ static xair_status compact_live_values(
         }
         for (i = 0; i < block->op_count; ++i) {
             xair_op_id op_id = block->ops[i];
-            xair_value_id dst = module->ops[op_id].dst;
-            if (live[dst]) {
-                value_map[dst] = (xair_value_id)new_value_count++;
+            const xair_op_rec *op = &module->ops[op_id];
+            int keep = opcode_is_effectful(op->opcode,
+                op->attribute_offset == XAIR_INVALID_ATTRIBUTE_ID ? NULL :
+                &module->attributes[op->attribute_offset].view);
+            size_t result_i;
+            for (result_i = 0; result_i < op->result_count; ++result_i) {
+                xair_value_id result = module->op_results[op->result_offset + result_i];
+                if (live[result]) keep = 1;
+            }
+            if (keep) {
+                for (result_i = 0; result_i < op->result_count; ++result_i) {
+                    xair_value_id result = module->op_results[op->result_offset + result_i];
+                    value_map[result] = (xair_value_id)new_value_count++;
+                }
                 op_map[op_id] = (xair_op_id)new_op_count++;
             }
         }
@@ -2456,12 +3138,23 @@ static xair_status compact_live_values(
                 xair_op_rec new_op = module->ops[old_op_id];
                 size_t src_i;
 
-                new_op.dst = value_map[new_op.dst];
+                if (new_op.dst != XAIR_INVALID_ID) new_op.dst = value_map[new_op.dst];
                 for (src_i = 0; src_i < new_op.src_count; ++src_i) {
                     new_op.src[src_i] = value_map[new_op.src[src_i]];
                 }
+                for (src_i = 0; src_i < new_op.input_count; ++src_i) {
+                    xair_value_id *input = &module->op_inputs[new_op.input_offset + src_i];
+                    *input = value_map[*input];
+                }
+                for (src_i = 0; src_i < new_op.result_count; ++src_i) {
+                    xair_value_id *result = &module->op_results[new_op.result_offset + src_i];
+                    *result = value_map[*result];
+                }
                 new_ops[new_op_id] = new_op;
-                new_values[new_op.dst].op = new_op_id;
+                for (src_i = 0; src_i < new_op.result_count; ++src_i) {
+                    xair_value_id result = module->op_results[new_op.result_offset + src_i];
+                    new_values[result].op = new_op_id;
+                }
                 block->ops[kept_ops++] = new_op_id;
             }
         }
@@ -2516,6 +3209,18 @@ static xair_status eliminate_dead_values(xair_module *module, xair_canonicalize_
             mark_live_value(module, live, block->params[i]);
         }
         mark_term_live_values(module, block, live);
+        for (i = 0; i < block->op_count; ++i) {
+            const xair_op_rec *op = &module->ops[block->ops[i]];
+            const xair_op_attributes *attributes = op->attribute_offset == XAIR_INVALID_ATTRIBUTE_ID ?
+                NULL : &module->attributes[op->attribute_offset].view;
+            if (opcode_is_effectful(op->opcode, attributes)) {
+                size_t result_i;
+                for (result_i = 0; result_i < op->result_count; ++result_i)
+                    mark_live_value(module, live, module->op_results[op->result_offset + result_i]);
+                for (result_i = 0; result_i < op->input_count; ++result_i)
+                    mark_live_value(module, live, module->op_inputs[op->input_offset + result_i]);
+            }
+        }
     }
 
     status = compact_live_values(module, live, stats);
@@ -2623,19 +3328,50 @@ static void print_args(const xair_module *module, xair_printer *printer, const x
     print_append(printer, ")");
 }
 
+static void print_source_annotation(
+    const xair_module *module, xair_printer *printer, uint32_t offset, uint16_t count) {
+    size_t i;
+    if (count == 0) { print_append(printer, "\n"); return; }
+    print_append(printer, " ; source[");
+    for (i = 0; i < count; ++i) {
+        xair_source_id id = module->op_sources[offset + i];
+        const xair_source_location *location = &module->sources[id].view.location;
+        if (i != 0) print_append(printer, ",");
+        print_append(printer, "0x%llx+%u", (unsigned long long)location->instruction_va,
+            (unsigned)location->instruction_length);
+    }
+    print_append(printer, "]\n");
+}
+
 static void print_op(const xair_module *module, xair_printer *printer, const xair_op_rec *op) {
-    xair_type dst_type = module->values[op->dst].type;
+    xair_type dst_type = op->result_count == 0 ? xair_type_void() : module->values[op->dst].type;
+    size_t i;
 
     print_append(printer, "  ");
-    print_value_ref(module, printer, op->dst);
-    print_append(printer, ":");
-    print_type(printer, dst_type);
-    print_append(printer, " = ");
+    if (op->result_count != 0) {
+        if (op->result_count > 1) print_append(printer, "(");
+        for (i = 0; i < op->result_count; ++i) {
+            xair_value_id result = module->op_results[op->result_offset + i];
+            if (i != 0) print_append(printer, ", ");
+            print_value_ref(module, printer, result); print_append(printer, ":");
+            print_type(printer, module->values[result].type);
+        }
+        if (op->result_count > 1) print_append(printer, ")");
+        print_append(printer, " = ");
+    }
 
     if (op->opcode == XAIR_OP_CONST_U64) {
         print_append(printer, "const.");
         print_type(printer, dst_type);
-        print_append(printer, " 0x%llx\n", (unsigned long long)op->imm);
+        print_append(printer, " 0x%llx", (unsigned long long)op->imm);
+        print_source_annotation(module, printer, op->source_offset, op->source_count);
+        return;
+    }
+    if (op->opcode == XAIR_OP_CONST_WIDE) {
+        print_append(printer, "const_wide."); print_type(printer, dst_type);
+        print_append(printer, " 0x%llx%016llx", (unsigned long long)op->imm_hi,
+            (unsigned long long)op->imm);
+        print_source_annotation(module, printer, op->source_offset, op->source_count);
         return;
     }
     if (op->opcode == XAIR_OP_LOAD) {
@@ -2645,7 +3381,7 @@ static void print_op(const xair_module *module, xair_printer *printer, const xai
         print_value_ref(module, printer, op->src[0]);
         print_append(printer, ", ");
         print_value_ref(module, printer, op->src[1]);
-        print_append(printer, "\n");
+        print_source_annotation(module, printer, op->source_offset, op->source_count);
         return;
     }
     if (op->opcode == XAIR_OP_STORE) {
@@ -2655,31 +3391,24 @@ static void print_op(const xair_module *module, xair_printer *printer, const xai
         print_value_ref(module, printer, op->src[1]);
         print_append(printer, ", ");
         print_value_ref(module, printer, op->src[2]);
-        print_append(printer, "\n");
+        print_source_annotation(module, printer, op->source_offset, op->source_count);
         return;
     }
 
     print_append(printer, "%s", xair_opcode_name(op->opcode));
-    if (op->src_count != 0) {
+    if (op->input_count != 0) {
         print_append(printer, ".");
         print_type(printer, module->values[op->src[0]].type);
         print_append(printer, " ");
     }
-    if (op->src_count >= 1) {
-        print_value_ref(module, printer, op->src[0]);
-    }
-    if (op->src_count >= 2) {
-        print_append(printer, ", ");
-        print_value_ref(module, printer, op->src[1]);
-    }
-    if (op->src_count >= 3) {
-        print_append(printer, ", ");
-        print_value_ref(module, printer, op->src[2]);
+    for (i = 0; i < op->input_count; ++i) {
+        if (i != 0) print_append(printer, ", ");
+        print_value_ref(module, printer, module->op_inputs[op->input_offset + i]);
     }
     if (op->opcode == XAIR_OP_EXTRACT) {
         print_append(printer, ", lsb %u", (unsigned)op->imm);
     }
-    print_append(printer, "\n");
+    print_source_annotation(module, printer, op->source_offset, op->source_count);
 }
 
 static void print_term(const xair_module *module, xair_printer *printer, const xair_block_rec *block) {
@@ -2688,7 +3417,7 @@ static void print_term(const xair_module *module, xair_printer *printer, const x
         print_append(printer, "  jump ");
         print_block_ref(module, printer, block->term.true_target);
         print_args(module, printer, term_args_const(module, &block->term, 0), block->term.true_arg_count);
-        print_append(printer, "\n");
+        print_source_annotation(module, printer, block->term.source_offset, block->term.source_count);
         break;
     case XAIR_TERM_CBRANCH:
         print_append(printer, "  cbranch ");
@@ -2699,7 +3428,7 @@ static void print_term(const xair_module *module, xair_printer *printer, const x
         print_append(printer, ", ");
         print_block_ref(module, printer, block->term.false_target);
         print_args(module, printer, term_args_const(module, &block->term, 1), block->term.false_arg_count);
-        print_append(printer, "\n");
+        print_source_annotation(module, printer, block->term.source_offset, block->term.source_count);
         break;
     case XAIR_TERM_RETURN:
         print_append(printer, "  return");
@@ -2707,13 +3436,15 @@ static void print_term(const xair_module *module, xair_printer *printer, const x
             print_append(printer, " ");
             print_args(module, printer, term_args_const(module, &block->term, 0), block->term.true_arg_count);
         }
-        print_append(printer, "\n");
+        print_source_annotation(module, printer, block->term.source_offset, block->term.source_count);
         break;
     case XAIR_TERM_TRAP:
-        print_append(printer, "  trap %u\n", (unsigned)block->term.code);
+        print_append(printer, "  trap %u", (unsigned)block->term.code);
+        print_source_annotation(module, printer, block->term.source_offset, block->term.source_count);
         break;
     case XAIR_TERM_FAULT:
-        print_append(printer, "  fault %u\n", (unsigned)block->term.code);
+        print_append(printer, "  fault %u", (unsigned)block->term.code);
+        print_source_annotation(module, printer, block->term.source_offset, block->term.source_count);
         break;
     default:
         print_append(printer, "  <unterminated>\n");
@@ -2760,6 +3491,319 @@ xair_status xair_format_module(const xair_module *module, char *buffer, size_t b
     return printer.truncated ? XAIR_ERR_RANGE : XAIR_OK;
 }
 
+static void print_json_string(xair_printer *printer, const char *text) {
+    const unsigned char *cursor = (const unsigned char *)(text == NULL ? "" : text);
+    print_append(printer, "\"");
+    while (*cursor != 0) {
+        unsigned char ch = *cursor++;
+        if (ch == '\"' || ch == '\\') print_append(printer, "\\%c", ch);
+        else if (ch == '\n') print_append(printer, "\\n");
+        else if (ch == '\r') print_append(printer, "\\r");
+        else if (ch == '\t') print_append(printer, "\\t");
+        else if (ch < 0x20u) print_append(printer, "\\u%04x", (unsigned)ch);
+        else print_append(printer, "%c", ch);
+    }
+    print_append(printer, "\"");
+}
+
+xair_status xair_format_module_json(const xair_module *module, char *buffer, size_t buffer_size) {
+    xair_printer printer;
+    size_t i, j;
+    if (module == NULL || buffer == NULL || buffer_size == 0) return XAIR_ERR_BAD_ARG;
+    printer.data = buffer; printer.size = buffer_size; printer.used = 0; printer.truncated = 0; buffer[0] = '\0';
+    print_append(&printer, "{\"schema\":3,\"ir_version\":\"%s\",\"target\":{\"architecture\":", XAIR_IR_VERSION_TEXT);
+    print_json_string(&printer, module->target_architecture == NULL ? "unknown" : module->target_architecture);
+    print_append(&printer, ",\"abi\":"); print_json_string(&printer, module->target_abi == NULL ? "unknown" : module->target_abi);
+    print_append(&printer, "},\"analysis_fingerprint\":"); print_json_string(&printer, xair_module_analysis_fingerprint(module));
+    print_append(&printer, ",\"sources\":[");
+    for (i = 0; i < module->source_count; ++i) {
+        const xair_source_record *source = &module->sources[i].view;
+        if (i != 0) print_append(&printer, ",");
+        print_append(&printer, "{\"id\":%u,\"va\":%llu,\"length\":%u,\"instruction_index\":%u,\"micro_op_index\":%u,\"section_id\":%u,\"flags\":%u,\"kind\":%u,\"confidence\":%u,\"decoder_id\":%u,\"decoder\":",
+            (unsigned)i, (unsigned long long)source->location.instruction_va,
+            (unsigned)source->location.instruction_length, (unsigned)source->location.instruction_index,
+            (unsigned)source->location.micro_op_index, (unsigned)source->location.section_id,
+            (unsigned)source->location.flags, (unsigned)source->kind, (unsigned)source->confidence,
+            (unsigned)source->decoder_instruction_id);
+        print_json_string(&printer, source->decoder_name); print_append(&printer, ",\"decoder_version\":");
+        print_json_string(&printer, source->decoder_version); print_append(&printer, ",\"semantic_id\":");
+        print_json_string(&printer, source->semantic_id); print_append(&printer, "}");
+    }
+    print_append(&printer, "],\"operations\":[");
+    for (i = 0; i < module->op_count; ++i) {
+        const xair_op_rec *op = &module->ops[i];
+        if (i != 0) print_append(&printer, ",");
+        print_append(&printer, "{\"id\":%u,\"opcode\":", (unsigned)i); print_json_string(&printer, xair_opcode_name(op->opcode));
+        print_append(&printer, ",\"inputs\":[");
+        for (j = 0; j < op->input_count; ++j) { if (j != 0) print_append(&printer, ","); print_append(&printer, "%u", (unsigned)module->op_inputs[op->input_offset + j]); }
+        print_append(&printer, "],\"results\":[");
+        for (j = 0; j < op->result_count; ++j) { if (j != 0) print_append(&printer, ","); print_append(&printer, "%u", (unsigned)module->op_results[op->result_offset + j]); }
+        print_append(&printer, "],\"sources\":[");
+        for (j = 0; j < op->source_count; ++j) { if (j != 0) print_append(&printer, ","); print_append(&printer, "%u", (unsigned)module->op_sources[op->source_offset + j]); }
+        print_append(&printer, "],\"attribute\":%u}", (unsigned)op->attribute_offset);
+    }
+    print_append(&printer, "],\"blocks\":[");
+    for (i = 0; i < module->block_count; ++i) {
+        const xair_block_rec *block = &module->blocks[i];
+        if (i != 0) print_append(&printer, ",");
+        print_append(&printer, "{\"id\":%u,\"name\":", (unsigned)i); print_json_string(&printer, block->name);
+        print_append(&printer, ",\"operations\":[");
+        for (j = 0; j < block->op_count; ++j) { if (j != 0) print_append(&printer, ","); print_append(&printer, "%u", (unsigned)block->ops[j]); }
+        print_append(&printer, "],\"terminator\":%u,\"source\":%u}",
+            (unsigned)block->term.kind, block->term.source_count == 0 ? UINT32_MAX :
+            (unsigned)module->op_sources[block->term.source_offset]);
+    }
+    print_append(&printer, "]}");
+    return printer.truncated ? XAIR_ERR_RANGE : XAIR_OK;
+}
+
+xair_status xair_run_passes(xair_module *module, const xair_pass_options *passes,
+    size_t pass_count, xair_pass_statistics *out_statistics, xair_error *error) {
+    xair_pass_statistics stats;
+    size_t i;
+    if (module == NULL || module->frozen || (pass_count != 0 && passes == NULL)) return XAIR_ERR_BAD_ARG;
+    memset(&stats, 0, sizeof(stats));
+    for (i = 0; i < pass_count; ++i) {
+        xair_status status;
+        if (passes[i].verify_before && xair_verify_module(module, error) != XAIR_OK) {
+            if (passes[i].debug_dump != NULL) passes[i].debug_dump(passes[i].name, module, passes[i].debug_user);
+            return XAIR_ERR_VERIFY;
+        }
+        if (passes[i].name == NULL || strcmp(passes[i].name, "canonicalize") == 0 ||
+            strcmp(passes[i].name, "dce") == 0) {
+            xair_canonicalize_stats current;
+            status = xair_canonicalize_module(module, &current, error);
+            if (status == XAIR_OK && passes[i].collect_statistics) stats.canonicalize = current;
+        } else if (strcmp(passes[i].name, "verify") == 0) status = xair_verify_module(module, error);
+        else status = XAIR_ERR_BAD_ARG;
+        if (status != XAIR_OK) {
+            if (passes[i].debug_dump != NULL) passes[i].debug_dump(passes[i].name, module, passes[i].debug_user);
+            return status;
+        }
+        if (passes[i].verify_after && xair_verify_module(module, error) != XAIR_OK) {
+            if (passes[i].debug_dump != NULL) passes[i].debug_dump(passes[i].name, module, passes[i].debug_user);
+            return XAIR_ERR_VERIFY;
+        }
+        ++stats.passes_run;
+    }
+    if (out_statistics != NULL) *out_statistics = stats;
+    return XAIR_OK;
+}
+
+typedef struct { uint8_t *data; size_t used; size_t cap; } xair_blob_writer;
+typedef struct { const uint8_t *data; size_t size; size_t offset; } xair_blob_reader;
+
+static xair_status blob_write(xair_blob_writer *writer, const void *data, size_t size) {
+    xair_status status;
+    if (size > SIZE_MAX - writer->used) return XAIR_ERR_OOM;
+    status = grow_array((void **)&writer->data, 1u, &writer->cap, writer->used + size);
+    if (status != XAIR_OK) return status;
+    if (size != 0) memcpy(writer->data + writer->used, data, size);
+    writer->used += size; return XAIR_OK;
+}
+static xair_status blob_u8(xair_blob_writer *w, uint8_t v) { return blob_write(w, &v, 1u); }
+static xair_status blob_u16(xair_blob_writer *w, uint16_t v) {
+    uint8_t b[2] = {(uint8_t)v, (uint8_t)(v >> 8u)}; return blob_write(w, b, 2u);
+}
+static xair_status blob_u32(xair_blob_writer *w, uint32_t v) {
+    uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8u), (uint8_t)(v >> 16u), (uint8_t)(v >> 24u)};
+    return blob_write(w, b, 4u);
+}
+static xair_status blob_u64(xair_blob_writer *w, uint64_t v) {
+    uint8_t b[8]; size_t i; for (i = 0; i < 8u; ++i) b[i] = (uint8_t)(v >> (i * 8u));
+    return blob_write(w, b, 8u);
+}
+static xair_status blob_string(xair_blob_writer *w, const char *text) {
+    size_t length = text == NULL ? 0 : strlen(text);
+    xair_status status;
+    if (length > UINT32_MAX) return XAIR_ERR_RANGE;
+    status = blob_u32(w, (uint32_t)length); if (status != XAIR_OK) return status;
+    return blob_write(w, text, length);
+}
+static xair_status blob_type(xair_blob_writer *w, xair_type type) {
+    xair_status s = blob_u32(w, (uint32_t)type.kind); if (s != XAIR_OK) return s;
+    s = blob_u16(w, type.bits); return s == XAIR_OK ? blob_u16(w, type.aux) : s;
+}
+#define BW(call) do { status = (call); if (status != XAIR_OK) goto fail; } while (0)
+
+xair_status xair_module_serialize(const xair_module *module, xair_blob *out_blob) {
+    xair_blob_writer w = {0}; xair_status status; size_t i, j;
+    if (module == NULL || out_blob == NULL) return XAIR_ERR_BAD_ARG;
+    memset(out_blob, 0, sizeof(*out_blob));
+    BW(blob_u32(&w, XAIR_SERIALIZATION_MAGIC)); BW(blob_u32(&w, XAIR_SERIALIZATION_SCHEMA));
+    BW(blob_u32(&w, xair_ir_version_u32())); BW(blob_string(&w, module->target_architecture));
+    BW(blob_string(&w, module->target_abi)); BW(blob_string(&w, module->analysis_fingerprint));
+    BW(blob_u32(&w, (uint32_t)module->source_count));
+    for (i = 0; i < module->source_count; ++i) {
+        const xair_source_record *s = &module->sources[i].view;
+        BW(blob_u64(&w, s->location.instruction_va)); BW(blob_u8(&w, s->location.instruction_length));
+        BW(blob_u16(&w, s->location.instruction_index)); BW(blob_u16(&w, s->location.micro_op_index));
+        BW(blob_u32(&w, s->location.section_id)); BW(blob_u32(&w, s->location.flags));
+        BW(blob_u32(&w, (uint32_t)s->kind)); BW(blob_u32(&w, (uint32_t)s->confidence));
+        BW(blob_u32(&w, s->decoder_instruction_id)); BW(blob_string(&w, s->decoder_name));
+        BW(blob_string(&w, s->decoder_version)); BW(blob_string(&w, s->semantic_id));
+    }
+    BW(blob_u32(&w, (uint32_t)module->attribute_count));
+    for (i = 0; i < module->attribute_count; ++i) {
+        const xair_op_attributes *a = &module->attributes[i].view;
+        BW(blob_u32(&w, a->kind)); BW(blob_u32(&w, a->effects)); BW(blob_u16(&w, a->width_bits));
+        BW(blob_u16(&w, a->alignment)); BW(blob_u16(&w, a->address_space)); BW(blob_u32(&w, a->endian));
+        BW(blob_u32(&w, a->access_category)); BW(blob_u32(&w, a->call_kind));
+        BW(blob_u32(&w, a->calling_convention)); BW(blob_u32(&w, (uint32_t)a->stack_delta));
+        BW(blob_u64(&w, a->direct_target)); BW(blob_u64(&w, a->register_reads));
+        BW(blob_u64(&w, a->register_writes)); BW(blob_u64(&w, a->flag_reads));
+        BW(blob_u64(&w, a->flag_writes)); BW(blob_u32(&w, a->confidence));
+        BW(blob_string(&w, a->semantic_id)); BW(blob_string(&w, a->import_module));
+        BW(blob_string(&w, a->import_name)); BW(blob_u32(&w, a->import_ordinal));
+    }
+    BW(blob_u32(&w, (uint32_t)module->value_count));
+    for (i = 0; i < module->value_count; ++i) {
+        BW(blob_type(&w, module->values[i].type)); BW(blob_u32(&w, module->values[i].block));
+        BW(blob_u32(&w, module->values[i].op)); BW(blob_string(&w, module->values[i].name));
+    }
+#define WRITE_ID_POOL(pool,count) do { BW(blob_u32(&w, (uint32_t)(count))); \
+    for (j = 0; j < (count); ++j) BW(blob_u32(&w, (pool)[j])); } while (0)
+    WRITE_ID_POOL(module->op_inputs, module->op_input_count);
+    WRITE_ID_POOL(module->op_results, module->op_result_count);
+    WRITE_ID_POOL(module->op_sources, module->op_source_count);
+    WRITE_ID_POOL(module->term_args, module->term_arg_count);
+    BW(blob_u32(&w, (uint32_t)module->op_count));
+    for (i = 0; i < module->op_count; ++i) {
+        const xair_op_rec *op = &module->ops[i];
+        BW(blob_u32(&w, op->opcode)); BW(blob_u32(&w, op->dst));
+        for (j = 0; j < 3u; ++j) BW(blob_u32(&w, op->src[j]));
+        BW(blob_u8(&w, op->src_count)); BW(blob_u8(&w, op->endian));
+        BW(blob_u64(&w, op->imm)); BW(blob_u64(&w, op->imm_hi));
+        BW(blob_u32(&w, op->input_offset)); BW(blob_u16(&w, op->input_count));
+        BW(blob_u32(&w, op->result_offset)); BW(blob_u16(&w, op->result_count));
+        BW(blob_u32(&w, op->attribute_offset)); BW(blob_u32(&w, op->source_offset));
+        BW(blob_u16(&w, op->source_count));
+    }
+    BW(blob_u32(&w, (uint32_t)module->block_count));
+    for (i = 0; i < module->block_count; ++i) {
+        const xair_block_rec *b = &module->blocks[i]; const xair_term_rec *t = &b->term;
+        BW(blob_string(&w, b->name)); BW(blob_u32(&w, (uint32_t)b->param_count));
+        for (j = 0; j < b->param_count; ++j) BW(blob_u32(&w, b->params[j]));
+        BW(blob_u32(&w, (uint32_t)b->op_count)); for (j = 0; j < b->op_count; ++j) BW(blob_u32(&w, b->ops[j]));
+        BW(blob_u32(&w, t->kind)); BW(blob_u32(&w, t->condition)); BW(blob_u32(&w, t->true_target));
+        BW(blob_u32(&w, t->false_target)); BW(blob_u64(&w, t->true_arg_offset));
+        BW(blob_u64(&w, t->true_arg_count)); BW(blob_u64(&w, t->false_arg_offset));
+        BW(blob_u64(&w, t->false_arg_count)); BW(blob_u32(&w, t->code));
+        BW(blob_u32(&w, t->source_offset)); BW(blob_u16(&w, t->source_count));
+    }
+    BW(blob_u8(&w, module->frozen ? 1u : 0u));
+    out_blob->data = w.data; out_blob->size = w.used; return XAIR_OK;
+fail: free(w.data); return status;
+}
+
+static int read_bytes(xair_blob_reader *r, void *out, size_t size) {
+    if (size > r->size - r->offset) return 0;
+    if (size != 0) memcpy(out, r->data + r->offset, size); r->offset += size; return 1;
+}
+static int read_u8(xair_blob_reader *r, uint8_t *v) { return read_bytes(r, v, 1u); }
+static int read_u16(xair_blob_reader *r, uint16_t *v) {
+    uint8_t b[2]; if (!read_bytes(r, b, 2u)) return 0; *v = (uint16_t)(b[0] | ((uint16_t)b[1] << 8u)); return 1;
+}
+static int read_u32(xair_blob_reader *r, uint32_t *v) {
+    uint8_t b[4]; if (!read_bytes(r, b, 4u)) return 0;
+    *v = (uint32_t)b[0] | ((uint32_t)b[1] << 8u) | ((uint32_t)b[2] << 16u) | ((uint32_t)b[3] << 24u); return 1;
+}
+static int read_u64(xair_blob_reader *r, uint64_t *v) {
+    uint8_t b[8]; size_t i; if (!read_bytes(r, b, 8u)) return 0; *v = 0;
+    for (i = 0; i < 8u; ++i) *v |= (uint64_t)b[i] << (i * 8u); return 1;
+}
+static int read_string(xair_blob_reader *r, char **out) {
+    uint32_t n; char *s; if (!read_u32(r, &n) || n > r->size - r->offset) return 0;
+    s = (char *)malloc((size_t)n + 1u); if (s == NULL) return 0;
+    if (!read_bytes(r, s, n)) { free(s); return 0; } s[n] = '\0'; *out = s; return 1;
+}
+static int read_type(xair_blob_reader *r, xair_type *type) {
+    uint32_t kind; return read_u32(r, &kind) && (type->kind = (xair_type_kind)kind, 1) &&
+        read_u16(r, &type->bits) && read_u16(r, &type->aux);
+}
+static int sane_count(xair_blob_reader *r, uint32_t count, size_t minimum) {
+    return minimum == 0 ? count <= r->size - r->offset : count <= (r->size - r->offset) / minimum;
+}
+#define BR(call) do { if (!(call)) goto malformed; } while (0)
+
+xair_status xair_module_deserialize(const uint8_t *data, size_t size,
+    xair_module **out_module, xair_error *error) {
+    xair_blob_reader r = {data, size, 0}; xair_module *m = NULL; uint32_t u, count, version;
+    uint8_t byte; uint64_t u64; size_t i, j; xair_status status;
+    if (data == NULL || out_module == NULL) return XAIR_ERR_BAD_ARG; *out_module = NULL;
+    BR(read_u32(&r, &u)); if (u != XAIR_SERIALIZATION_MAGIC) goto malformed;
+    BR(read_u32(&r, &u)); if (u != XAIR_SERIALIZATION_SCHEMA) return XAIR_ERR_SCHEMA_MISMATCH;
+    BR(read_u32(&r, &version)); if (version != xair_ir_version_u32()) return XAIR_ERR_SCHEMA_MISMATCH;
+    status = xair_module_create(&m); if (status != XAIR_OK) return status;
+    BR(read_string(&r, &m->target_architecture)); BR(read_string(&r, &m->target_abi)); BR(read_string(&r, &m->analysis_fingerprint));
+    BR(read_u32(&r, &count)); BR(sane_count(&r, count, 39u));
+    if (count != 0) { m->sources = (xair_source_owned *)calloc(count, sizeof(*m->sources)); if (m->sources == NULL) goto oom; }
+    m->source_count = m->source_cap = count;
+    for (i = 0; i < count; ++i) {
+        xair_source_owned *s = &m->sources[i];
+        BR(read_u64(&r, &s->view.location.instruction_va)); BR(read_u8(&r, &s->view.location.instruction_length));
+        BR(read_u16(&r, &s->view.location.instruction_index)); BR(read_u16(&r, &s->view.location.micro_op_index));
+        BR(read_u32(&r, &s->view.location.section_id)); BR(read_u32(&r, &s->view.location.flags));
+        BR(read_u32(&r, &u)); s->view.kind = (xair_source_kind)u; BR(read_u32(&r, &u)); s->view.confidence = (xair_confidence)u;
+        BR(read_u32(&r, &s->view.decoder_instruction_id)); BR(read_string(&r, &s->decoder_name));
+        BR(read_string(&r, &s->decoder_version)); BR(read_string(&r, &s->semantic_id));
+        s->view.decoder_name = s->decoder_name; s->view.decoder_version = s->decoder_version; s->view.semantic_id = s->semantic_id;
+    }
+    BR(read_u32(&r, &count)); BR(sane_count(&r, count, 76u));
+    if (count != 0) { m->attributes = (xair_attribute_owned *)calloc(count, sizeof(*m->attributes)); if (m->attributes == NULL) goto oom; }
+    m->attribute_count = m->attribute_cap = count;
+    for (i = 0; i < count; ++i) {
+        xair_attribute_owned *o = &m->attributes[i]; xair_op_attributes *a = &o->view;
+        BR(read_u32(&r, &u)); a->kind=(xair_attribute_kind)u; BR(read_u32(&r,&a->effects));
+        BR(read_u16(&r,&a->width_bits)); BR(read_u16(&r,&a->alignment)); BR(read_u16(&r,&a->address_space));
+        BR(read_u32(&r,&u)); a->endian=(xair_endian)u; BR(read_u32(&r,&u)); a->access_category=(xair_access_category)u;
+        BR(read_u32(&r,&u)); a->call_kind=(xair_call_kind)u; BR(read_u32(&r,&u)); a->calling_convention=(xair_calling_convention)u;
+        BR(read_u32(&r,&u)); a->stack_delta=(int32_t)u; BR(read_u64(&r,&a->direct_target));
+        BR(read_u64(&r,&a->register_reads)); BR(read_u64(&r,&a->register_writes)); BR(read_u64(&r,&a->flag_reads)); BR(read_u64(&r,&a->flag_writes));
+        BR(read_u32(&r,&u)); a->confidence=(xair_confidence)u; BR(read_string(&r,&o->semantic_id));
+        BR(read_string(&r,&o->import_module)); BR(read_string(&r,&o->import_name)); BR(read_u32(&r,&a->import_ordinal));
+        a->semantic_id=o->semantic_id; a->import_module=o->import_module; a->import_name=o->import_name;
+    }
+    BR(read_u32(&r,&count)); BR(sane_count(&r,count,20u));
+    if (count != 0) { m->values=(xair_value_rec *)calloc(count,sizeof(*m->values)); if(m->values==NULL)goto oom; }
+    m->value_count=m->value_cap=count;
+    for(i=0;i<count;++i){BR(read_type(&r,&m->values[i].type));BR(read_u32(&r,&m->values[i].block));BR(read_u32(&r,&m->values[i].op));BR(read_string(&r,&m->values[i].name));}
+#define READ_POOL(field,countfield,capfield,type) do { BR(read_u32(&r,&count)); BR(sane_count(&r,count,sizeof(type))); \
+    if(count){m->field=(type*)malloc((size_t)count*sizeof(type));if(m->field==NULL)goto oom;} \
+    m->countfield=m->capfield=count;for(j=0;j<count;++j){BR(read_u32(&r,&u));m->field[j]=(type)u;} } while(0)
+    READ_POOL(op_inputs,op_input_count,op_input_cap,xair_value_id);
+    READ_POOL(op_results,op_result_count,op_result_cap,xair_value_id);
+    READ_POOL(op_sources,op_source_count,op_source_cap,xair_source_id);
+    READ_POOL(term_args,term_arg_count,term_arg_cap,xair_value_id);
+    BR(read_u32(&r,&count)); BR(sane_count(&r,count,62u));
+    if(count){m->ops=(xair_op_rec*)calloc(count,sizeof(*m->ops));if(m->ops==NULL)goto oom;}m->op_count=m->op_cap=count;
+    for(i=0;i<count;++i){xair_op_rec*o=&m->ops[i];BR(read_u32(&r,&u));o->opcode=(xair_opcode)u;BR(read_u32(&r,&o->dst));
+        for(j=0;j<3u;++j)BR(read_u32(&r,&o->src[j]));BR(read_u8(&r,&o->src_count));BR(read_u8(&r,&o->endian));
+        BR(read_u64(&r,&o->imm));BR(read_u64(&r,&o->imm_hi));BR(read_u32(&r,&o->input_offset));BR(read_u16(&r,&o->input_count));
+        BR(read_u32(&r,&o->result_offset));BR(read_u16(&r,&o->result_count));BR(read_u32(&r,&o->attribute_offset));
+        BR(read_u32(&r,&o->source_offset));BR(read_u16(&r,&o->source_count));}
+    BR(read_u32(&r,&count)); BR(sane_count(&r,count,59u));
+    if(count){m->blocks=(xair_block_rec*)calloc(count,sizeof(*m->blocks));if(m->blocks==NULL)goto oom;}m->block_count=m->block_cap=count;
+    for(i=0;i<count;++i){xair_block_rec*b=&m->blocks[i];xair_term_rec*t=&b->term;uint32_t n;
+        BR(read_string(&r,&b->name));BR(read_u32(&r,&n));BR(sane_count(&r,n,4u));if(n){b->params=(xair_value_id*)malloc((size_t)n*4u);if(!b->params)goto oom;}b->param_count=b->param_cap=n;for(j=0;j<n;++j)BR(read_u32(&r,&b->params[j]));
+        BR(read_u32(&r,&n));BR(sane_count(&r,n,4u));if(n){b->ops=(xair_op_id*)malloc((size_t)n*4u);if(!b->ops)goto oom;}b->op_count=b->op_cap=n;for(j=0;j<n;++j)BR(read_u32(&r,&b->ops[j]));
+        BR(read_u32(&r,&u));t->kind=(xair_term_kind)u;BR(read_u32(&r,&t->condition));BR(read_u32(&r,&t->true_target));BR(read_u32(&r,&t->false_target));
+        BR(read_u64(&r,&u64));if(u64>SIZE_MAX)goto malformed;t->true_arg_offset=(size_t)u64;BR(read_u64(&r,&u64));if(u64>SIZE_MAX)goto malformed;t->true_arg_count=(size_t)u64;
+        BR(read_u64(&r,&u64));if(u64>SIZE_MAX)goto malformed;t->false_arg_offset=(size_t)u64;BR(read_u64(&r,&u64));if(u64>SIZE_MAX)goto malformed;t->false_arg_count=(size_t)u64;
+        BR(read_u32(&r,&t->code));BR(read_u32(&r,&t->source_offset));BR(read_u16(&r,&t->source_count));}
+    BR(read_u8(&r,&byte)); if(r.offset!=r.size)goto malformed; m->frozen=byte?1:0;m->current_source=XAIR_INVALID_SOURCE_ID;
+    if(xair_verify_module(m,error)!=XAIR_OK)goto malformed;*out_module=m;return XAIR_OK;
+oom: xair_module_destroy(m); return XAIR_ERR_OOM;
+malformed: xair_module_destroy(m); if(error!=NULL)set_error(error,XAIR_INVALID_ID,XAIR_INVALID_ID,"malformed XA IR v0.3 module"); return XAIR_ERR_MALFORMED_BINARY;
+}
+
+void xair_blob_destroy(xair_blob *blob) { if (blob == NULL) return; free(blob->data); blob->data = NULL; blob->size = 0; }
+
+#undef BW
+#undef BR
+#undef WRITE_ID_POOL
+#undef READ_POOL
+
 #define XAIR_EXEC_PAGE_BITS 12
 #define XAIR_EXEC_PAGE_SIZE ((size_t)1u << XAIR_EXEC_PAGE_BITS)
 #define XAIR_EXEC_PAGE_MASK ((uint64_t)(XAIR_EXEC_PAGE_SIZE - 1u))
@@ -2792,8 +3836,8 @@ static xair_exec_value exec_value_make(xair_type type, uint64_t lo, uint64_t hi)
     xair_exec_value value;
 
     value.type = type;
-    value.lo = truncate_to_type(lo, type);
-    value.hi = hi;
+    value.lo = type.bits <= 64 ? truncate_to_type(lo, type) : lo;
+    value.hi = type.bits <= 64 ? 0 : hi & mask_for_bits((uint16_t)(type.bits - 64u));
     return value;
 }
 
@@ -2863,12 +3907,13 @@ static xair_status exec_read_value(
     if (status != XAIR_OK) {
         return status;
     }
+    if (state->defined[value] == 2u) return XAIR_ERR_UNKNOWN_VALUE_REQUIRED;
     if (!state->defined[value]) {
         if (value_is_global_const(state->module, value)) {
             xair_op_id op_id = state->module->values[value].op;
             const xair_op_rec *op = &state->module->ops[op_id];
 
-            *out_value = exec_value_make(state->module->values[value].type, op->imm, 0);
+            *out_value = exec_value_make(state->module->values[value].type, op->imm, op->imm_hi);
             return XAIR_OK;
         }
         return XAIR_ERR_BAD_ARG;
@@ -3183,6 +4228,179 @@ static uint64_t exec_shift_left_flags(uint64_t lhs, uint64_t shift, uint16_t bit
     return packed;
 }
 
+static xair_exec_value exec_wide_shift(xair_exec_value value, uint64_t shift, int right, int arithmetic) {
+    uint64_t lo = 0, hi = 0;
+    int negative = value.type.bits > 64 &&
+        (value.hi & (UINT64_C(1) << (value.type.bits - 65u))) != 0;
+    if (shift >= value.type.bits) {
+        if (right && arithmetic && negative) { lo = UINT64_MAX; hi = UINT64_MAX; }
+    } else if (shift == 0) { lo = value.lo; hi = value.hi; }
+    else if (!right && shift < 64) {
+        lo = value.lo << shift; hi = (value.hi << shift) | (value.lo >> (64u - shift));
+    } else if (!right) { hi = value.lo << (shift - 64u); }
+    else if (shift < 64) {
+        lo = (value.lo >> shift) | (value.hi << (64u - shift));
+        hi = value.hi >> shift;
+        if (arithmetic && negative) hi |= UINT64_MAX << (64u - shift);
+    } else {
+        lo = value.hi >> (shift - 64u);
+        if (arithmetic && negative) {
+            lo |= UINT64_MAX << (128u - shift);
+            hi = UINT64_MAX;
+        }
+    }
+    return exec_value_make(value.type, lo, hi);
+}
+
+static xair_exec_value exec_wide_add(xair_type type, xair_exec_value lhs, xair_exec_value rhs, int subtract) {
+    uint64_t lo, hi;
+    if (!subtract) {
+        lo = lhs.lo + rhs.lo;
+        hi = lhs.hi + rhs.hi + (lo < lhs.lo);
+    } else {
+        lo = lhs.lo - rhs.lo;
+        hi = lhs.hi - rhs.hi - (lhs.lo < rhs.lo);
+    }
+    return exec_value_make(type, lo, hi);
+}
+
+static int exec_wide_compare(xair_exec_value lhs, xair_exec_value rhs) {
+    if (lhs.hi != rhs.hi) return lhs.hi < rhs.hi ? -1 : 1;
+    if (lhs.lo != rhs.lo) return lhs.lo < rhs.lo ? -1 : 1;
+    return 0;
+}
+
+static xair_exec_value exec_wide_negate(xair_exec_value value) {
+    value.lo = ~value.lo + 1u;
+    value.hi = ~value.hi + (value.lo == 0);
+    return exec_value_make(value.type, value.lo, value.hi);
+}
+
+static uint64_t multiply_high_u64(uint64_t lhs, uint64_t rhs) {
+    uint64_t a0 = (uint32_t)lhs, a1 = lhs >> 32u;
+    uint64_t b0 = (uint32_t)rhs, b1 = rhs >> 32u;
+    uint64_t p0 = a0 * b0, p1 = a0 * b1, p2 = a1 * b0, p3 = a1 * b1;
+    uint64_t carry = (p0 >> 32u) + (uint32_t)p1 + (uint32_t)p2;
+    return p3 + (p1 >> 32u) + (p2 >> 32u) + (carry >> 32u);
+}
+
+static xair_exec_value exec_wide_multiply(xair_type type, xair_exec_value lhs, xair_exec_value rhs) {
+    uint64_t lo = lhs.lo * rhs.lo;
+    uint64_t hi = multiply_high_u64(lhs.lo, rhs.lo) + lhs.lo * rhs.hi + lhs.hi * rhs.lo;
+    return exec_value_make(type, lo, hi);
+}
+
+static void exec_wide_set_bit(xair_exec_value *value, uint16_t bit) {
+    if (bit < 64u) value->lo |= UINT64_C(1) << bit;
+    else value->hi |= UINT64_C(1) << (bit - 64u);
+}
+
+static int exec_wide_bit(xair_exec_value value, uint16_t bit) {
+    return bit < 64u ? (int)((value.lo >> bit) & 1u) : (int)((value.hi >> (bit - 64u)) & 1u);
+}
+
+static void exec_wide_udivrem(xair_exec_value lhs, xair_exec_value rhs,
+    xair_exec_value *quotient, xair_exec_value *remainder) {
+    xair_exec_value q = exec_value_make(lhs.type, 0, 0);
+    xair_exec_value r = exec_value_make(lhs.type, 0, 0);
+    uint16_t bit = lhs.type.bits;
+    if (rhs.lo == 0 && rhs.hi == 0) {
+        *quotient = exec_value_make(lhs.type, UINT64_MAX, UINT64_MAX);
+        *remainder = lhs; return;
+    }
+    while (bit-- != 0) {
+        r = exec_wide_shift(r, 1u, 0, 0);
+        if (exec_wide_bit(lhs, bit)) r.lo |= 1u;
+        if (exec_wide_compare(r, rhs) >= 0) {
+            r = exec_wide_add(lhs.type, r, rhs, 1);
+            exec_wide_set_bit(&q, bit);
+        }
+    }
+    *quotient = q; *remainder = r;
+}
+
+static xair_status exec_wide_binary(
+    xair_exec_state *state, const xair_op_rec *op, xair_type out,
+    xair_exec_value lhs, xair_exec_value rhs) {
+    xair_exec_value result = exec_value_make(out, 0, 0);
+    uint64_t shift = rhs.lo;
+    int comparison = 0;
+    switch (op->opcode) {
+    case XAIR_OP_ADD: result = exec_wide_add(out, lhs, rhs, 0); break;
+    case XAIR_OP_SUB: result = exec_wide_add(out, lhs, rhs, 1); break;
+    case XAIR_OP_MUL: result = exec_wide_multiply(out, lhs, rhs); break;
+    case XAIR_OP_UDIV:
+    case XAIR_OP_UREM: {
+        xair_exec_value quotient, remainder;
+        exec_wide_udivrem(lhs, rhs, &quotient, &remainder);
+        result = op->opcode == XAIR_OP_UDIV ? quotient : remainder; break;
+    }
+    case XAIR_OP_SDIV:
+    case XAIR_OP_SREM: {
+        uint64_t sign = UINT64_C(1) << (lhs.type.bits - 65u);
+        int lhs_negative = (lhs.hi & sign) != 0, rhs_negative = (rhs.hi & sign) != 0;
+        xair_exec_value quotient, remainder, left_mag = lhs_negative ? exec_wide_negate(lhs) : lhs;
+        xair_exec_value right_mag = rhs_negative ? exec_wide_negate(rhs) : rhs;
+        if (rhs.lo == 0 && rhs.hi == 0) {
+            result = op->opcode == XAIR_OP_SREM ? lhs :
+                exec_value_make(out, lhs_negative ? 1u : UINT64_MAX, lhs_negative ? 0u : UINT64_MAX);
+            break;
+        }
+        exec_wide_udivrem(left_mag, right_mag, &quotient, &remainder);
+        if (lhs_negative != rhs_negative) quotient = exec_wide_negate(quotient);
+        if (lhs_negative) remainder = exec_wide_negate(remainder);
+        result = op->opcode == XAIR_OP_SDIV ? quotient : remainder; break;
+    }
+    case XAIR_OP_AND: result.lo = lhs.lo & rhs.lo; result.hi = lhs.hi & rhs.hi; break;
+    case XAIR_OP_OR: result.lo = lhs.lo | rhs.lo; result.hi = lhs.hi | rhs.hi; break;
+    case XAIR_OP_XOR: result.lo = lhs.lo ^ rhs.lo; result.hi = lhs.hi ^ rhs.hi; break;
+    case XAIR_OP_SHL: result = exec_wide_shift(lhs, shift, 0, 0); break;
+    case XAIR_OP_LSHR: result = exec_wide_shift(lhs, shift, 1, 0); break;
+    case XAIR_OP_ASHR: result = exec_wide_shift(lhs, shift, 1, 1); break;
+    case XAIR_OP_ROL:
+    case XAIR_OP_ROR: {
+        xair_exec_value a, b;
+        shift %= lhs.type.bits;
+        if (shift == 0) { result = lhs; break; }
+        if (op->opcode == XAIR_OP_ROL) {
+            a = exec_wide_shift(lhs, shift, 0, 0);
+            b = exec_wide_shift(lhs, lhs.type.bits - shift, 1, 0);
+        } else {
+            a = exec_wide_shift(lhs, shift, 1, 0);
+            b = exec_wide_shift(lhs, lhs.type.bits - shift, 0, 0);
+        }
+        result.lo = a.lo | b.lo; result.hi = a.hi | b.hi; break;
+    }
+    case XAIR_OP_EQ: comparison = lhs.lo == rhs.lo && lhs.hi == rhs.hi; goto make_bool;
+    case XAIR_OP_NE: comparison = lhs.lo != rhs.lo || lhs.hi != rhs.hi; goto make_bool;
+    case XAIR_OP_ULT: comparison = lhs.hi < rhs.hi || (lhs.hi == rhs.hi && lhs.lo < rhs.lo); goto make_bool;
+    case XAIR_OP_ULE: comparison = lhs.hi < rhs.hi || (lhs.hi == rhs.hi && lhs.lo <= rhs.lo); goto make_bool;
+    case XAIR_OP_SLT:
+    case XAIR_OP_SLE: {
+        uint64_t sign = UINT64_C(1) << (lhs.type.bits - 65u);
+        int ln = (lhs.hi & sign) != 0, rn = (rhs.hi & sign) != 0;
+        int less = ln != rn ? ln : (lhs.hi < rhs.hi || (lhs.hi == rhs.hi && lhs.lo < rhs.lo));
+        comparison = less || (op->opcode == XAIR_OP_SLE && lhs.lo == rhs.lo && lhs.hi == rhs.hi);
+        goto make_bool;
+    }
+    case XAIR_OP_CONCAT: {
+        uint16_t rhs_bits = rhs.type.bits;
+        result.lo = rhs.lo;
+        result.hi = rhs.hi;
+        if (rhs_bits < 64u) {
+            result.lo |= lhs.lo << rhs_bits;
+            result.hi |= (lhs.hi << rhs_bits) | (lhs.lo >> (64u - rhs_bits));
+        } else if (rhs_bits == 64u) result.hi |= lhs.lo;
+        else result.hi |= lhs.lo << (rhs_bits - 64u);
+        break;
+    }
+    default: return XAIR_ERR_UNSUPPORTED;
+    }
+    return exec_define_value(state, op->dst, exec_value_make(out, result.lo, result.hi));
+make_bool:
+    return exec_define_value(state, op->dst, exec_value_make(out, bool_u64(comparison), 0));
+}
+
 static xair_status exec_binary_op(
     xair_exec_state *state,
     const xair_op_rec *op,
@@ -3193,9 +4411,9 @@ static xair_status exec_binary_op(
     uint64_t result;
     uint64_t shift;
 
-    if (!exec_scalar_u64_type(lhs.type) || lhs.type.bits > 64 || rhs.type.bits > 64) {
-        return XAIR_ERR_UNSUPPORTED;
-    }
+    if (lhs.type.bits > 64 || rhs.type.bits > 64)
+        return exec_wide_binary(state, op, out, lhs, rhs);
+    if (!exec_scalar_u64_type(lhs.type)) return XAIR_ERR_UNSUPPORTED;
     mask = mask_for_bits(lhs.type.bits);
     lhs.lo &= mask;
     rhs.lo &= mask_for_bits(rhs.type.bits);
@@ -3323,17 +4541,16 @@ static xair_status exec_unary_op(
     case XAIR_OP_TRUNC:
     case XAIR_OP_INT_TO_ADDR:
     case XAIR_OP_ADDR_TO_INT:
-        if (!exec_scalar_u64_type(out) || !exec_scalar_u64_type(src.type)) {
-            return XAIR_ERR_UNSUPPORTED;
-        }
-        result = src.lo;
-        break;
+        return exec_define_value(state, op->dst, exec_value_make(out, src.lo, src.hi));
     case XAIR_OP_EXTRACT:
-        if (!is_int(out) || !is_int(src.type) || out.bits > 64) {
+        if (!is_int(out) || !is_int(src.type)) {
             return XAIR_ERR_UNSUPPORTED;
         }
-        result = src.lo >> op->imm;
-        break;
+        if (src.type.bits > 64) {
+            xair_exec_value shifted = exec_wide_shift(src, op->imm, 1, 0);
+            return exec_define_value(state, op->dst, exec_value_make(out, shifted.lo, shifted.hi));
+        }
+        result = src.lo >> op->imm; break;
     case XAIR_OP_FLAGS_LOGIC:
         if (!is_flags(out) || !is_int(src.type) || src.type.bits > 64) {
             return XAIR_ERR_UNSUPPORTED;
@@ -3341,15 +4558,20 @@ static xair_status exec_unary_op(
         result = exec_logic_flags(src.lo, src.type.bits);
         break;
     case XAIR_OP_SEXT:
-        if (!exec_scalar_u64_type(out) || !exec_scalar_u64_type(src.type)) {
-            return XAIR_ERR_UNSUPPORTED;
-        }
-        if ((src.lo & sign_bit_for_bits(src.type.bits)) != 0) {
-            result = src.lo | ~mask_for_bits(src.type.bits);
-        } else {
+        if (!is_int(out) || !is_int(src.type)) return XAIR_ERR_UNSUPPORTED;
+        if (src.type.bits <= 64) {
+            uint64_t hi = 0;
             result = src.lo;
+            if ((src.lo & sign_bit_for_bits(src.type.bits)) != 0) {
+                result = src.lo | ~mask_for_bits(src.type.bits); hi = UINT64_MAX;
+            }
+            return exec_define_value(state, op->dst, exec_value_make(out, result, hi));
+        } else {
+            uint64_t sign = UINT64_C(1) << (src.type.bits - 65u);
+            uint64_t hi = src.hi;
+            if ((hi & sign) != 0 && src.type.bits < 128u) hi |= UINT64_MAX << (src.type.bits - 64u);
+            return exec_define_value(state, op->dst, exec_value_make(out, src.lo, hi));
         }
-        break;
     case XAIR_OP_FLAG_ZF:
         flag = XAIR_EXEC_FLAG_ZF;
         result = bool_u64((src.lo & flag) != 0);
@@ -3401,6 +4623,18 @@ static xair_status exec_memory_op(xair_exec_state *state, const xair_op_rec *op,
     if (op->opcode == XAIR_OP_LOAD) {
         uint64_t loaded;
 
+        if (is_int(out) && out.bits > 64 && out.bits <= 128 && out.bits % 8u == 0) {
+            uint8_t bytes[16]; uint64_t lo = 0, hi = 0; size_t i;
+            size = out.bits / 8u;
+            status = xair_exec_load_bytes(state, memory.type.aux, address.lo, bytes, size);
+            if (status != XAIR_OK) return status;
+            for (i = 0; i < size; ++i) {
+                size_t bit_byte = op->endian == XAIR_ENDIAN_LE ? i : size - 1u - i;
+                if (bit_byte < 8u) lo |= (uint64_t)bytes[i] << (bit_byte * 8u);
+                else hi |= (uint64_t)bytes[i] << ((bit_byte - 8u) * 8u);
+            }
+            return exec_define_value(state, op->dst, exec_value_make(out, lo, hi));
+        }
         if (!exec_byte_sized_scalar(out, &size)) {
             return XAIR_ERR_UNSUPPORTED;
         }
@@ -3417,6 +4651,19 @@ static xair_status exec_memory_op(xair_exec_state *state, const xair_op_rec *op,
         if (status != XAIR_OK) {
             return status;
         }
+        if (is_int(data.type) && data.type.bits > 64 && data.type.bits <= 128 && data.type.bits % 8u == 0) {
+            uint8_t bytes[16]; size_t i;
+            size = data.type.bits / 8u;
+            for (i = 0; i < size; ++i) {
+                size_t bit_byte = op->endian == XAIR_ENDIAN_LE ? i : size - 1u - i;
+                bytes[i] = bit_byte < 8u ? (uint8_t)(data.lo >> (bit_byte * 8u)) :
+                    (uint8_t)(data.hi >> ((bit_byte - 8u) * 8u));
+            }
+            status = xair_exec_store_bytes(state, memory.type.aux, address.lo, bytes, size);
+            if (status != XAIR_OK) return status;
+            ++state->mem_generation;
+            return exec_define_value(state, op->dst, exec_value_make(out, state->mem_generation, 0));
+        }
         if (!exec_byte_sized_scalar(data.type, &size)) {
             return XAIR_ERR_UNSUPPORTED;
         }
@@ -3431,11 +4678,25 @@ static xair_status exec_memory_op(xair_exec_state *state, const xair_op_rec *op,
 }
 
 static xair_status exec_op(xair_exec_state *state, const xair_op_rec *op) {
-    xair_type out = state->module->values[op->dst].type;
+    xair_type out;
     xair_status status;
+    size_t i;
 
-    if (op->opcode == XAIR_OP_CONST_U64) {
-        return exec_define_value(state, op->dst, exec_value_make(out, op->imm, 0));
+    if (op->opcode == XAIR_OP_MEMORY_BARRIER) return XAIR_OK;
+    if (op->opcode == XAIR_OP_UNKNOWN || op->opcode == XAIR_OP_UNDEF ||
+        op->opcode == XAIR_OP_OPAQUE_PURE || op->opcode == XAIR_OP_OPAQUE_EFFECT ||
+        op->opcode == XAIR_OP_CALL || op->opcode == XAIR_OP_INTRINSIC) {
+        for (i = 0; i < op->result_count; ++i) {
+            xair_value_id result = state->module->op_results[op->result_offset + i];
+            state->defined[result] = 2u;
+        }
+        return XAIR_OK;
+    }
+    if (op->dst == XAIR_INVALID_ID) return XAIR_ERR_UNSUPPORTED;
+    out = state->module->values[op->dst].type;
+
+    if (op->opcode == XAIR_OP_CONST_U64 || op->opcode == XAIR_OP_CONST_WIDE) {
+        return exec_define_value(state, op->dst, exec_value_make(out, op->imm, op->imm_hi));
     }
     if (op->opcode == XAIR_OP_LOAD || op->opcode == XAIR_OP_STORE) {
         return exec_memory_op(state, op, out);
@@ -3570,6 +4831,10 @@ xair_status xair_exec_run(
                 exec_set_result(out_result, XAIR_EXEC_HALTED_UNSUPPORTED, current, (uint32_t)op->opcode);
                 return XAIR_OK;
             }
+            if (status == XAIR_ERR_UNKNOWN_VALUE_REQUIRED) {
+                exec_set_result(out_result, XAIR_EXEC_HALTED_UNKNOWN_VALUE_REQUIRED, current, (uint32_t)op->opcode);
+                return XAIR_OK;
+            }
             if (status != XAIR_OK) {
                 return status;
             }
@@ -3592,6 +4857,10 @@ xair_status xair_exec_run(
             int take_true;
 
             status = exec_read_value(state, block->term.condition, &condition);
+            if (status == XAIR_ERR_UNKNOWN_VALUE_REQUIRED) {
+                exec_set_result(out_result, XAIR_EXEC_HALTED_UNKNOWN_VALUE_REQUIRED, current, 0);
+                return XAIR_OK;
+            }
             if (status != XAIR_OK) {
                 return status;
             }
@@ -3621,6 +4890,10 @@ xair_status xair_exec_run(
                     state,
                     term_args_const(module, &block->term, 0)[i],
                     &out_result->returns[i]);
+                if (status == XAIR_ERR_UNKNOWN_VALUE_REQUIRED) {
+                    exec_set_result(out_result, XAIR_EXEC_HALTED_UNKNOWN_VALUE_REQUIRED, current, 0);
+                    return XAIR_OK;
+                }
                 if (status != XAIR_OK) {
                     return status;
                 }

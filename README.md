@@ -10,11 +10,13 @@ summaries, and no opaque helper calls in optimized hot paths.
 Current status: binary-to-IR frontend prototype with raw byte, PE, and ELF
 entry lifting paths plus loader metadata for CFG root discovery.
 
-IR version: XAIR v0.2.0.
+IR version: XAIR v0.3.0.
 
 Build all three components with the [unified build](docs/building.md), and see
 [thread safety](docs/thread-safety.md) plus
 [diagnostics and limits](docs/diagnostics-and-limits.md) for Phase 1 API rules.
+The v0.3 representation, provenance, effects, passes, and serialization APIs are
+documented in [IR v0.3](docs/ir-v0.3.md).
 
 Implemented pieces:
 - Core XAIR module, verifier, formatter, and metrics.
@@ -57,7 +59,7 @@ type rules, or printed IR should be treated as versioned changes.
 The normative, versioned AIRECE contract is [`docs/semantics.md`](docs/semantics.md).
 The Zydis-wide release classification is [`docs/x86-instruction-support.csv`](docs/x86-instruction-support.csv),
 with schema and workflow documented in [`docs/x86-instruction-support.md`](docs/x86-instruction-support.md).
-The summary below describes the v0.2 implementation; where it differs, the
+The summary below describes the v0.3 implementation; where it differs, the
 normative contract and its explicit non-conformity list control readiness claims.
 
 XAIR integer operations use fixed-width bit-vector semantics. Results are
@@ -80,11 +82,12 @@ parameters instead of selecting memory tokens.
 Address arithmetic remains separate from integer arithmetic. Loads and stores
 require matching memory-space address widths, and every store creates a new
 memory version. Trap and fault terminators are explicit path-ending events with
-caller-defined codes. Unsupported lifted instructions end lifting explicitly;
-they are never treated as no-ops.
+caller-defined codes. Unsupported decoded instructions become explicit
+conservative Opaque operations; they are never treated as no-ops or silently dropped.
 
-Construction performs structural value numbering for constants, unary nodes,
-binary nodes, loads, and stores. Constants are pooled globally across blocks.
+Construction performs structural value numbering for known pure constants,
+unary nodes, and binary nodes. Fault-observable loads, stores, Unknowns, calls,
+and Opaque operations are never merged by shape. Constants are pooled globally across blocks.
 Non-constant expressions remain block-local, which keeps the current dominance
 model simple and avoids unsafe global CSE.
 

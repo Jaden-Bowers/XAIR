@@ -91,6 +91,8 @@ static xair_x86_mnemonic zydis_mnemonic_to_xair(ZydisMnemonic mnemonic) {
         return XAIR_X86_MNEMONIC_PUSH;
     case ZYDIS_MNEMONIC_POP:
         return XAIR_X86_MNEMONIC_POP;
+    case ZYDIS_MNEMONIC_CALL:
+        return XAIR_X86_MNEMONIC_CALL;
     case ZYDIS_MNEMONIC_JMP:
         return XAIR_X86_MNEMONIC_JMP;
     case ZYDIS_MNEMONIC_JZ:

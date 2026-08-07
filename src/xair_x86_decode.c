@@ -579,6 +579,7 @@ static xair_status xair_x86_decode_mode(
         *out_inst = inst;
         return XAIR_OK;
     }
+    case 0xe8u:
     case 0xe9u: {
         uint32_t rel;
 
@@ -586,7 +587,7 @@ static xair_status xair_x86_decode_mode(
             return XAIR_ERR_RANGE;
         }
         offset += 4u;
-        inst.mnemonic = XAIR_X86_MNEMONIC_JMP;
+        inst.mnemonic = opcode == 0xe8u ? XAIR_X86_MNEMONIC_CALL : XAIR_X86_MNEMONIC_JMP;
         inst.operand_count = 1;
         inst.length = (uint8_t)offset;
         decode_set_imm(&inst.operands[0], 32, decode_sign_extend32(rel));

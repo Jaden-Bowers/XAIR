@@ -10,12 +10,17 @@ extern "C" {
 
 #define XAIR_INVALID_ID UINT32_MAX
 #define XAIR_IR_VERSION_MAJOR 0u
-#define XAIR_IR_VERSION_MINOR 2u
+#define XAIR_IR_VERSION_MINOR 3u
 #define XAIR_IR_VERSION_PATCH 0u
 
 typedef uint32_t xair_value_id;
 typedef uint32_t xair_block_id;
 typedef uint32_t xair_op_id;
+typedef uint32_t xair_source_id;
+typedef uint32_t xair_attribute_id;
+
+#define XAIR_INVALID_SOURCE_ID UINT32_MAX
+#define XAIR_INVALID_ATTRIBUTE_ID UINT32_MAX
 
 typedef enum {
     XAIR_OK = 0,
@@ -32,7 +37,9 @@ typedef enum {
     XAIR_ERR_SOLVER_TIMEOUT,
     XAIR_ERR_SOLVER_UNKNOWN,
     XAIR_ERR_CANCELED,
-    XAIR_ERR_INTERNAL
+    XAIR_ERR_INTERNAL,
+    XAIR_ERR_UNKNOWN_VALUE_REQUIRED,
+    XAIR_ERR_SCHEMA_MISMATCH
 } xair_status;
 
 typedef enum {
@@ -164,8 +171,129 @@ typedef enum {
     XAIR_OP_FLAG_PF,
     XAIR_OP_FLAG_AF,
     XAIR_OP_LOAD,
-    XAIR_OP_STORE
+    XAIR_OP_STORE,
+    XAIR_OP_CONST_WIDE,
+    XAIR_OP_UNKNOWN,
+    XAIR_OP_UNDEF,
+    XAIR_OP_OPAQUE_PURE,
+    XAIR_OP_OPAQUE_EFFECT,
+    XAIR_OP_CALL,
+    XAIR_OP_INTRINSIC,
+    XAIR_OP_MEMORY_BARRIER
 } xair_opcode;
+
+typedef enum {
+    XAIR_SOURCE_MACHINE = 0,
+    XAIR_SOURCE_SYNTHETIC,
+    XAIR_SOURCE_LOADER,
+    XAIR_SOURCE_INFERENCE
+} xair_source_kind;
+
+typedef enum {
+    XAIR_CONFIDENCE_UNKNOWN = 0,
+    XAIR_CONFIDENCE_LOW,
+    XAIR_CONFIDENCE_MEDIUM,
+    XAIR_CONFIDENCE_HIGH,
+    XAIR_CONFIDENCE_EXACT
+} xair_confidence;
+
+typedef enum {
+    XAIR_SOURCE_FLAG_NONE = 0,
+    XAIR_SOURCE_FLAG_SYNTHETIC = 1u << 0,
+    XAIR_SOURCE_FLAG_LOADER_DERIVED = 1u << 1,
+    XAIR_SOURCE_FLAG_INFERRED = 1u << 2
+} xair_source_flags;
+
+typedef struct {
+    uint64_t instruction_va;
+    uint8_t instruction_length;
+    uint16_t instruction_index;
+    uint16_t micro_op_index;
+    uint32_t section_id;
+    uint32_t flags;
+} xair_source_location;
+
+typedef struct {
+    xair_source_location location;
+    xair_source_kind kind;
+    xair_confidence confidence;
+    uint32_t decoder_instruction_id;
+    const char *decoder_name;
+    const char *decoder_version;
+    const char *semantic_id;
+} xair_source_record;
+
+typedef enum {
+    XAIR_ACCESS_UNKNOWN = 0,
+    XAIR_ACCESS_STACK,
+    XAIR_ACCESS_HEAP,
+    XAIR_ACCESS_GLOBAL,
+    XAIR_ACCESS_TLS,
+    XAIR_ACCESS_MMIO
+} xair_access_category;
+
+typedef enum {
+    XAIR_CALL_DIRECT_INTERNAL = 0,
+    XAIR_CALL_DIRECT_EXTERNAL,
+    XAIR_CALL_INDIRECT,
+    XAIR_CALL_TAIL,
+    XAIR_CALL_INTRINSIC,
+    XAIR_CALL_UNKNOWN_EXTERNAL
+} xair_call_kind;
+
+typedef enum {
+    XAIR_CC_UNKNOWN = 0,
+    XAIR_CC_WIN64,
+    XAIR_CC_SYSV_X64,
+    XAIR_CC_CDECL_X86,
+    XAIR_CC_STDCALL_X86
+} xair_calling_convention;
+
+typedef enum {
+    XAIR_ATTR_NONE = 0,
+    XAIR_ATTR_MEMORY,
+    XAIR_ATTR_OPAQUE,
+    XAIR_ATTR_CALL,
+    XAIR_ATTR_INTRINSIC
+} xair_attribute_kind;
+
+enum {
+    XAIR_EFFECT_READ_MEMORY = 1u << 0,
+    XAIR_EFFECT_WRITE_MEMORY = 1u << 1,
+    XAIR_EFFECT_READ_FLAGS = 1u << 2,
+    XAIR_EFFECT_WRITE_FLAGS = 1u << 3,
+    XAIR_EFFECT_MAY_FAULT = 1u << 4,
+    XAIR_EFFECT_VOLATILE = 1u << 5,
+    XAIR_EFFECT_ATOMIC = 1u << 6,
+    XAIR_EFFECT_BARRIER = 1u << 7,
+    XAIR_EFFECT_MAY_THROW = 1u << 8,
+    XAIR_EFFECT_NORETURN = 1u << 9,
+    XAIR_EFFECT_READ_ONLY = 1u << 10,
+    XAIR_EFFECT_PURE = 1u << 11
+};
+
+typedef struct {
+    xair_attribute_kind kind;
+    uint32_t effects;
+    uint16_t width_bits;
+    uint16_t alignment;
+    uint16_t address_space;
+    xair_endian endian;
+    xair_access_category access_category;
+    xair_call_kind call_kind;
+    xair_calling_convention calling_convention;
+    int32_t stack_delta;
+    uint64_t direct_target;
+    uint64_t register_reads;
+    uint64_t register_writes;
+    uint64_t flag_reads;
+    uint64_t flag_writes;
+    xair_confidence confidence;
+    const char *semantic_id;
+    const char *import_module;
+    const char *import_name;
+    uint32_t import_ordinal;
+} xair_op_attributes;
 
 typedef struct {
     xair_status status;
@@ -225,6 +353,27 @@ typedef struct {
 } xair_op_view;
 
 typedef struct {
+    xair_opcode opcode;
+    uint32_t input_offset;
+    uint16_t input_count;
+    uint32_t result_offset;
+    uint16_t result_count;
+    uint32_t attribute_offset;
+    xair_source_id source;
+} xair_op_view_v3;
+
+typedef struct {
+    xair_opcode opcode;
+    const xair_value_id *inputs;
+    size_t input_count;
+    const xair_type *result_types;
+    const char *const *result_names;
+    size_t result_count;
+    const xair_op_attributes *attributes;
+    xair_source_id source;
+} xair_op_spec_v3;
+
+typedef struct {
     xair_term_kind_view kind;
     xair_value_id condition;
     xair_block_id true_target;
@@ -234,6 +383,7 @@ typedef struct {
     const xair_value_id *false_args;
     size_t false_arg_count;
     uint32_t code;
+    xair_source_id source;
 } xair_term_view;
 
 #define XAIR_EXEC_MAX_RETURNS 8
@@ -243,7 +393,8 @@ typedef enum {
     XAIR_EXEC_HALTED_TRAP,
     XAIR_EXEC_HALTED_FAULT,
     XAIR_EXEC_HALTED_STEP_LIMIT,
-    XAIR_EXEC_HALTED_UNSUPPORTED
+    XAIR_EXEC_HALTED_UNSUPPORTED,
+    XAIR_EXEC_HALTED_UNKNOWN_VALUE_REQUIRED
 } xair_exec_halt_kind;
 
 typedef struct {
@@ -307,6 +458,29 @@ size_t xair_module_block_count(const xair_module *module);
 size_t xair_module_value_count(const xair_module *module);
 size_t xair_module_op_count(const xair_module *module);
 xair_status xair_module_get_op(const xair_module *module, xair_op_id op, xair_op_view *out_op);
+xair_status xair_module_get_op_v3(const xair_module *module, xair_op_id op, xair_op_view_v3 *out_op);
+xair_status xair_op_inputs(
+    const xair_module *module, xair_op_id op, const xair_value_id **out_inputs, size_t *out_count);
+xair_status xair_op_results(
+    const xair_module *module, xair_op_id op, const xair_value_id **out_results, size_t *out_count);
+xair_status xair_op_attributes_get(
+    const xair_module *module, xair_op_id op, xair_op_attributes *out_attributes);
+xair_status xair_op_immediate_wide(
+    const xair_module *module, xair_op_id op, uint64_t *out_lo, uint64_t *out_hi);
+xair_status xair_op_sources(
+    const xair_module *module, xair_op_id op, const xair_source_id **out_sources, size_t *out_count);
+xair_status xair_source_operations(
+    const xair_module *module, xair_source_id source,
+    xair_op_id *out_ops, size_t capacity, size_t *out_count);
+xair_status xair_module_add_source(
+    xair_module *module, const xair_source_record *record, xair_source_id *out_source);
+xair_status xair_module_get_source(
+    const xair_module *module, xair_source_id source, xair_source_record *out_record);
+xair_status xair_module_set_current_source(xair_module *module, xair_source_id source);
+xair_source_id xair_module_current_source(const xair_module *module);
+xair_status xair_terminator_sources(
+    const xair_module *module, xair_block_id block,
+    const xair_source_id **out_sources, size_t *out_count);
 xair_status xair_block_ops(
     const xair_module *module,
     xair_block_id block,
@@ -401,6 +575,32 @@ xair_status xair_build_store(
     const char *name,
     xair_value_id *out_memory);
 
+xair_status xair_build_op_v3(
+    xair_module *module,
+    xair_block_id block,
+    const xair_op_spec_v3 *spec,
+    xair_value_id *out_results);
+xair_status xair_build_const_wide(
+    xair_module *module, xair_block_id block, xair_type type,
+    const uint8_t *little_endian_bytes, size_t byte_count,
+    const char *name, xair_value_id *out_value);
+xair_status xair_build_unknown(
+    xair_module *module, xair_block_id block, xair_type type,
+    const char *origin, const char *name, xair_value_id *out_value);
+xair_status xair_build_undef(
+    xair_module *module, xair_block_id block, xair_type type,
+    const char *origin, const char *name, xair_value_id *out_value);
+xair_status xair_build_opaque(
+    xair_module *module, xair_block_id block, int effectful,
+    const xair_value_id *inputs, size_t input_count,
+    const xair_type *result_types, const char *const *result_names, size_t result_count,
+    const xair_op_attributes *attributes, xair_value_id *out_results);
+xair_status xair_build_call(
+    xair_module *module, xair_block_id block,
+    const xair_value_id *inputs, size_t input_count,
+    const xair_type *result_types, const char *const *result_names, size_t result_count,
+    const xair_op_attributes *attributes, xair_value_id *out_results);
+
 xair_status xair_set_jump(
     xair_module *module,
     xair_block_id block,
@@ -436,6 +636,23 @@ xair_status xair_get_value_numbering_stats(
     const xair_module *module,
     xair_value_numbering_stats *out_stats);
 xair_status xair_module_fingerprint(const xair_module *module, uint64_t *out_hash);
+xair_status xair_value_definition(
+    const xair_module *module, xair_value_id value, xair_op_id *out_op);
+xair_status xair_value_uses(
+    const xair_module *module, xair_value_id value,
+    xair_op_id *out_ops, size_t capacity, size_t *out_count);
+xair_status xair_block_predecessors(
+    const xair_module *module, xair_block_id block,
+    xair_block_id *out_blocks, size_t capacity, size_t *out_count);
+xair_status xair_block_successors(
+    const xair_module *module, xair_block_id block,
+    xair_block_id *out_blocks, size_t capacity, size_t *out_count);
+xair_status xair_module_set_target(
+    xair_module *module, const char *architecture, const char *abi);
+xair_status xair_module_get_target(
+    const xair_module *module, const char **out_architecture, const char **out_abi);
+xair_status xair_module_set_analysis_fingerprint(xair_module *module, const char *fingerprint);
+const char *xair_module_analysis_fingerprint(const xair_module *module);
 xair_status xair_ops_per_instruction(
     const xair_module *module,
     size_t machine_instruction_count,
@@ -447,6 +664,34 @@ xair_status xair_canonicalize_module(
 
 xair_status xair_verify_module(const xair_module *module, xair_error *error);
 xair_status xair_format_module(const xair_module *module, char *buffer, size_t buffer_size);
+xair_status xair_format_module_json(const xair_module *module, char *buffer, size_t buffer_size);
+
+#define XAIR_SERIALIZATION_MAGIC UINT32_C(0x52494158)
+#define XAIR_SERIALIZATION_SCHEMA 3u
+typedef struct {
+    uint8_t *data;
+    size_t size;
+} xair_blob;
+xair_status xair_module_serialize(const xair_module *module, xair_blob *out_blob);
+xair_status xair_module_deserialize(
+    const uint8_t *data, size_t size, xair_module **out_module, xair_error *error);
+void xair_blob_destroy(xair_blob *blob);
+
+typedef struct {
+    const char *name;
+    int verify_before;
+    int verify_after;
+    int collect_statistics;
+    void (*debug_dump)(const char *pass_name, const xair_module *module, void *user);
+    void *debug_user;
+} xair_pass_options;
+typedef struct {
+    size_t passes_run;
+    xair_canonicalize_stats canonicalize;
+} xair_pass_statistics;
+xair_status xair_run_passes(
+    xair_module *module, const xair_pass_options *passes, size_t pass_count,
+    xair_pass_statistics *out_statistics, xair_error *error);
 
 xair_exec_value xair_exec_i(uint16_t bits, uint64_t value);
 xair_exec_value xair_exec_addr(uint16_t bits, uint64_t value);

@@ -1,7 +1,7 @@
 # XA IR Semantic Correctness Contract
 
-Contract version: **1.0.0**  
-Applies to: XA IR 0.2.x, XA CFG 0.1.x, and XA Symbolic 0.4.x on the `AIRCE-prep` line  
+Contract version: **1.1.0**
+Applies to: XA IR 0.3.x, XA CFG 0.1.x, and XA Symbolic 0.5.x on the `AIRCE-prep` line
 Status: **normative**
 
 This document defines the observable meaning of XA IR. Implementations may be more conservative, but they may not silently invent a value, discard an effect or edge, or report a partial result as complete. An incompatible semantic change requires a contract-version bump, tests, and an update to the instruction support matrix.
@@ -51,6 +51,14 @@ IR shifts do not mask their counts. For a width `N`, `shl` and `lshr` with a cou
 | Opcode | Concrete behavior | Symbolic behavior |
 |---|---|---|
 | `XAIR_OP_CONST_U64` | Low `N` bits of the immediate; construction rejects an unrepresentable promised width. | An `N`-bit numeral with the identical low bits. |
+| `XAIR_OP_CONST_WIDE` | Exact 1–128-bit little-endian constant; construction rejects excess high bits. | An exact bit-vector numeral of the same width and bits. |
+| `XAIR_OP_UNKNOWN` | Creates one stable unconstrained value identified by its origin. Concrete execution stops only when its bits are demanded. | Creates one fresh symbol per operation/origin; distinct operations never alias. |
+| `XAIR_OP_UNDEF` | Creates an uninitialized stable value whose origin is retained; demanding its bits yields unknown-value-required. | Creates a fresh origin symbol and preserves it through uses. |
+| `XAIR_OP_OPAQUE_PURE` | Produces declared Unknown results from declared inputs without side effects. | Fresh typed results model an uninterpreted pure semantic identifier. |
+| `XAIR_OP_OPAQUE_EFFECT` | Produces declared Unknown results and applies all declared register, flag, memory, fault, volatile, and atomic effects. | Fresh results plus conservative effect-token updates; passes may not remove or reorder it across dependencies. |
+| `XAIR_OP_CALL` | Applies the recorded ABI, arguments, returns, clobbers, stack delta, memory version, and control effects. Unknown results stay Unknown. | Dispatches to an installed call model or creates fresh declared results while preserving call effects. |
+| `XAIR_OP_INTRINSIC` | Applies the named intrinsic contract and declared effects. | Uses an installed exact model or conservative fresh results/effects. |
+| `XAIR_OP_MEMORY_BARRIER` | Produces no scalar result and prevents forbidden memory reordering according to its attributes. | Preserves the same memory-order dependency. |
 | `XAIR_OP_ADD` | Modular `N`-bit addition. | `bvadd`. |
 | `XAIR_OP_SUB` | Modular `N`-bit subtraction. | `bvsub`. |
 | `XAIR_OP_MUL` | Low `N` bits of the product. | `bvmul`. |
@@ -142,15 +150,12 @@ A consumer must not derive an unlabeled high-confidence conclusion from an Opaqu
 
 ## Known baseline non-conformities
 
-The following v0.2/v0.4 behaviors are tracked gaps, not exceptions to this contract:
+The v0.3 representation closes the prior Unknown/Opaque, call-effect, provenance,
+memory-attribute, and 128-bit construction gaps. Remaining instruction-family and
+solver-model gaps are represented explicitly by opaque operations, fresh symbolic
+results, or unsupported/incomplete statuses; they are not semantic exceptions.
 
-- XA IR has no first-class Unknown or Opaque node yet; unsupported lifting stops explicitly at the instruction. Dependent results are incomplete until IR-002 lands.
-- Logic and shift flag summaries cannot yet retain every undefined/preserved flag; in particular, some undefined AF cases are concretized. Any conclusion depending on those bits is non-conformant/incomplete until IR-002 and FE-003 land.
-- Calls are CFG facts rather than first-class IR effects. Call-dependent IR/symbolic conclusions are incomplete until IR-004 and CFG-002 land.
-- The symbolic Z3 translation does not yet implement every flag extractor and does not distinguish every timeout/cancellation outcome. Those paths are explicit unsupported/solver errors until SYM-001 and SYM-003 land.
-- Concrete execution is not complete for all public 65–128-bit types. Such execution returns unsupported; it may not truncate to 64 bits. IR-006 owns closure.
 
 ## Change and test gate
 
 `tools/check_semantic_contract.py` is a required CTest. It verifies that every public opcode and terminator is named here, that every pinned Zydis mnemonic has one matrix row, and that any matrix row claiming an implemented exact/opaque behavior names semantic tests. A change that adds an instruction implementation must update the generated matrix inputs and add those tests in the same commit.
-

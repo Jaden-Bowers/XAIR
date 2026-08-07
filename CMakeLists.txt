@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(xair VERSION 0.2.0 LANGUAGES C CXX)
+project(xair VERSION 0.3.0 LANGUAGES C CXX)
 
 include(cmake/XAIRCommon.cmake)
 include(GNUInstallDirs)

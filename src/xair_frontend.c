@@ -646,14 +646,69 @@ static xair_status x86_finish_block(x86_lift_state *state) {
         state->result->return_count);
 }
 
-static xair_status x86_finish_unsupported(
-    x86_lift_state *state,
-    uint64_t address,
-    uint8_t opcode) {
-    state->result->end_kind = XAIR_LIFT_END_UNSUPPORTED;
-    state->result->unsupported_address = address;
-    state->result->unsupported_opcode = opcode;
-    return x86_finish_block(state);
+static xair_status x86_emit_opaque_instruction(
+    x86_lift_state *state, const xair_x86_decoded_inst *inst) {
+    xair_op_attributes attributes;
+    char semantic[48];
+    memset(&attributes, 0, sizeof(attributes));
+    (void)snprintf(semantic, sizeof(semantic), "x86.opaque.0x%02x", (unsigned)inst->raw_opcode);
+    attributes.kind = XAIR_ATTR_OPAQUE;
+    attributes.effects = XAIR_EFFECT_READ_MEMORY | XAIR_EFFECT_WRITE_MEMORY |
+        XAIR_EFFECT_WRITE_FLAGS | XAIR_EFFECT_MAY_FAULT;
+    attributes.semantic_id = semantic;
+    attributes.confidence = XAIR_CONFIDENCE_EXACT;
+    return xair_build_opaque(state->module, state->block, 1, NULL, 0,
+        NULL, NULL, 0, &attributes, NULL);
+}
+
+static xair_status x86_lift_direct_call(
+    x86_lift_state *state, uint64_t target) {
+    static const xair_x86_reg caller_saved[] = {
+        XAIR_X86_RAX, XAIR_X86_RCX, XAIR_X86_RDX, XAIR_X86_R8,
+        XAIR_X86_R9, XAIR_X86_R10, XAIR_X86_R11
+    };
+    xair_value_id inputs[5];
+    xair_value_id results[8];
+    xair_type result_types[8];
+    const char *result_names[8] = {
+        "call_rax", "call_rcx", "call_rdx", "call_r8", "call_r9",
+        "call_r10", "call_r11", "call_memory"
+    };
+    xair_op_attributes attributes;
+    xair_status status;
+    size_t i;
+    for (i = 0; i < 4u; ++i) {
+        status = x86_ensure_reg(state, (xair_x86_reg[]){XAIR_X86_RCX, XAIR_X86_RDX,
+            XAIR_X86_R8, XAIR_X86_R9}[i], &inputs[i]);
+        if (status != XAIR_OK) return status;
+    }
+    status = x86_ensure_memory(state, &inputs[4]);
+    if (status != XAIR_OK) return status;
+    for (i = 0; i < 7u; ++i) result_types[i] = x86_reg_type(state);
+    result_types[7] = xair_type_mem(state->memory_space, state->addr_bits);
+    memset(&attributes, 0, sizeof(attributes));
+    attributes.kind = XAIR_ATTR_CALL;
+    attributes.effects = XAIR_EFFECT_READ_MEMORY | XAIR_EFFECT_WRITE_MEMORY |
+        XAIR_EFFECT_WRITE_FLAGS | XAIR_EFFECT_MAY_FAULT;
+    attributes.call_kind = XAIR_CALL_DIRECT_INTERNAL;
+    attributes.calling_convention = XAIR_CC_WIN64;
+    attributes.direct_target = target;
+    attributes.register_reads = (UINT64_C(1) << XAIR_X86_RCX) |
+        (UINT64_C(1) << XAIR_X86_RDX) | (UINT64_C(1) << XAIR_X86_R8) |
+        (UINT64_C(1) << XAIR_X86_R9);
+    attributes.register_writes = (UINT64_C(1) << XAIR_X86_RAX) |
+        (UINT64_C(1) << XAIR_X86_RCX) | (UINT64_C(1) << XAIR_X86_RDX) |
+        (UINT64_C(1) << XAIR_X86_R8) | (UINT64_C(1) << XAIR_X86_R9) |
+        (UINT64_C(1) << XAIR_X86_R10) | (UINT64_C(1) << XAIR_X86_R11);
+    attributes.confidence = XAIR_CONFIDENCE_HIGH;
+    status = xair_build_call(state->module, state->block, inputs, 5u,
+        result_types, result_names, 8u, &attributes, results);
+    if (status != XAIR_OK) return status;
+    for (i = 0; i < 7u; ++i) x86_write_reg(state, caller_saved[i], results[i]);
+    state->memory = results[7];
+    state->result->memory_out = results[7];
+    state->has_memory = 1;
+    return XAIR_OK;
 }
 
 static xair_status x86_finish_fallthrough(x86_lift_state *state) {
@@ -1000,21 +1055,50 @@ static xair_status x86_lift_one(x86_lift_state *state, int *out_done) {
     size_t offset;
     xair_x86_decoded_inst inst;
     xair_status status;
+    xair_source_record source;
+    xair_source_id source_id;
+    char semantic_id[40];
 
     *out_done = 0;
     if (!image_offset(state->image, inst_start, &offset)) {
+        if (inst_start == state->image->base + state->image->size) {
+            *out_done = 1;
+            return x86_finish_fallthrough(state);
+        }
         return XAIR_ERR_RANGE;
     }
     status = state->arch == XAIR_ARCH_X86_64 ?
         state->decoder->decode64(state->image->bytes + offset, state->image->size - offset, &inst) :
         state->decoder->decode32(state->image->bytes + offset, state->image->size - offset, &inst);
-    if (status == XAIR_ERR_UNSUPPORTED) {
-        return x86_finish_unsupported(state, inst_start, inst.raw_opcode);
-    }
+    if (status == XAIR_ERR_UNSUPPORTED && inst.length == 0) inst.length = 1;
     if (status != XAIR_OK) {
-        return status;
+        if (status != XAIR_ERR_UNSUPPORTED) return status;
     }
+    memset(&source, 0, sizeof(source));
+    (void)snprintf(semantic_id, sizeof(semantic_id), "x86.mnemonic.%u", (unsigned)inst.mnemonic);
+    source.location.instruction_va = inst_start;
+    source.location.instruction_length = inst.length;
+    source.location.instruction_index = (uint16_t)(state->instructions > UINT16_MAX ? UINT16_MAX : state->instructions);
+    source.location.section_id = UINT32_MAX;
+    source.kind = XAIR_SOURCE_MACHINE;
+    source.confidence = XAIR_CONFIDENCE_EXACT;
+    source.decoder_instruction_id = inst.raw_opcode;
+    source.decoder_name = state->decoder->name;
+    source.decoder_version = strcmp(state->decoder->name, "zydis") == 0 ? "5.0.0" : "xair-bootstrap-1";
+    source.semantic_id = semantic_id;
+    status = xair_module_add_source(state->module, &source, &source_id);
+    if (status != XAIR_OK) return status;
+    status = xair_module_set_current_source(state->module, source_id);
+    if (status != XAIR_OK) return status;
     next_pc = inst_start + inst.length;
+
+    if (inst.mnemonic == XAIR_X86_MNEMONIC_INVALID) {
+        status = x86_emit_opaque_instruction(state, &inst);
+        if (status != XAIR_OK) return status;
+        state->pc = next_pc;
+        ++state->instructions;
+        return XAIR_OK;
+    }
 
     switch (inst.mnemonic) {
     case XAIR_X86_MNEMONIC_NOP:
@@ -1041,11 +1125,21 @@ static xair_status x86_lift_one(x86_lift_state *state, int *out_done) {
     case XAIR_X86_MNEMONIC_POP:
         status = x86_lift_pop_decoded(state, &inst);
         break;
+    case XAIR_X86_MNEMONIC_CALL: {
+        int64_t rel;
+        if (!x86_get_imm_operand(&inst, 0, &rel)) {
+            status = x86_emit_opaque_instruction(state, &inst);
+            break;
+        }
+        status = x86_lift_direct_call(state, x86_add_i64(next_pc, rel));
+        break;
+    }
     case XAIR_X86_MNEMONIC_JMP: {
         int64_t rel;
 
         if (!x86_get_imm_operand(&inst, 0, &rel)) {
-            return x86_finish_unsupported(state, inst_start, inst.raw_opcode);
+            status = x86_emit_opaque_instruction(state, &inst);
+            break;
         }
         state->pc = next_pc;
         ++state->instructions;
@@ -1058,11 +1152,13 @@ static xair_status x86_lift_one(x86_lift_state *state, int *out_done) {
         xair_value_id condition;
 
         if (!x86_get_imm_operand(&inst, 0, &rel)) {
-            return x86_finish_unsupported(state, inst_start, inst.raw_opcode);
+            status = x86_emit_opaque_instruction(state, &inst);
+            break;
         }
         status = x86_condition_from_zf(state, inst.mnemonic == XAIR_X86_MNEMONIC_JZ, &condition);
         if (status == XAIR_ERR_UNSUPPORTED) {
-            return x86_finish_unsupported(state, inst_start, inst.raw_opcode);
+            status = xair_build_unknown(state->module, state->block, xair_type_i(1),
+                "undefined_zf", "unknown_branch", &condition);
         }
         if (status != XAIR_OK) {
             return status;
@@ -1078,12 +1174,11 @@ static xair_status x86_lift_one(x86_lift_state *state, int *out_done) {
         *out_done = 1;
         return x86_finish_return(state);
     default:
-        return x86_finish_unsupported(state, inst_start, inst.raw_opcode);
+        status = x86_emit_opaque_instruction(state, &inst);
+        break;
     }
 
-    if (status == XAIR_ERR_UNSUPPORTED) {
-        return x86_finish_unsupported(state, inst_start, inst.raw_opcode);
-    }
+    if (status == XAIR_ERR_UNSUPPORTED) status = x86_emit_opaque_instruction(state, &inst);
     if (status != XAIR_OK) {
         return status;
     }

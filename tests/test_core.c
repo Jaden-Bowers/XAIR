@@ -19,10 +19,10 @@ static void require_text_equal(const char *actual, const char *expected) {
     }
 }
 
-static void test_ir_version_is_v02(void) {
+static void test_ir_version_is_v03(void) {
     assert(XAIR_IR_VERSION_MAJOR == 0u);
-    assert(strcmp(xair_ir_version_string(), "0.2.0") == 0);
-    assert(xair_ir_version_u32() == 0x00000200u);
+    assert(strcmp(xair_ir_version_string(), "0.3.0") == 0);
+    assert(xair_ir_version_u32() == 0x00000300u);
 }
 
 static void test_analysis_names_are_not_truncated(void) {
@@ -421,13 +421,13 @@ static void test_structural_value_numbering_reuses_nodes(void) {
     assert(c0 == c1);
     assert(flags0 == flags1);
     assert(sum0 == sum1);
-    assert(load0 == load1);
-    assert(store0 == store1);
-    assert(xair_module_op_count(module) == 5);
+    assert(load0 != load1);
+    assert(store0 != store1);
+    assert(xair_module_op_count(module) == 7);
     require_ok(xair_get_value_numbering_stats(module, &stats));
-    assert(stats.entries == 5);
-    assert(stats.created == 5);
-    assert(stats.reused == 5);
+    assert(stats.entries == 3);
+    assert(stats.created == 3);
+    assert(stats.reused == 3);
 
     returns[0] = store0;
     returns[1] = sum0;
@@ -437,8 +437,8 @@ static void test_structural_value_numbering_reuses_nodes(void) {
     require_ok(xair_canonicalize_module(module, &canon_stats, &error));
     require_ok(xair_get_value_numbering_stats(module, &stats));
     assert(stats.entries == 0);
-    assert(stats.reused == 5);
-    assert(canon_stats.value_number_entries_before == 5);
+    assert(stats.reused == 3);
+    assert(canon_stats.value_number_entries_before == 3);
     assert(canon_stats.value_number_entries_after == 0);
     xair_module_destroy(module);
 }
@@ -663,15 +663,165 @@ static void test_canonicalize_removes_unused_store_and_measures_inflation(void) 
 
     require_ok(xair_canonicalize_module(module, &stats, &error));
     require_ok(xair_format_module(module, text, sizeof(text)));
-    assert(strstr(text, "store") == NULL);
-    assert(stats.dead_operations_removed == 1);
+    assert(strstr(text, "store") != NULL);
+    assert(stats.dead_operations_removed == 0);
 
     require_ok(xair_get_module_metrics(module, &metrics));
-    assert(metrics.operations == 0);
+    assert(metrics.operations == 1);
     require_ok(xair_ops_per_instruction(module, 2, &ratio));
-    assert(ratio == 0.0);
+    assert(ratio == 0.5);
     (void)mem1;
     xair_module_destroy(module);
+}
+
+
+static xair_source_id add_test_source(xair_module *module, uint64_t va, uint16_t index) {
+    xair_source_record source;
+    xair_source_id id;
+    memset(&source, 0, sizeof(source));
+    source.location.instruction_va = va;
+    source.location.instruction_length = 3;
+    source.location.instruction_index = index;
+    source.location.section_id = 2;
+    source.kind = XAIR_SOURCE_MACHINE;
+    source.confidence = XAIR_CONFIDENCE_EXACT;
+    source.decoder_instruction_id = 17;
+    source.decoder_name = "test-decoder";
+    source.decoder_version = "1.0";
+    source.semantic_id = "test.mov";
+    require_ok(xair_module_add_source(module, &source, &id));
+    return id;
+}
+
+static void test_v03_provenance_unknown_and_json(void) {
+    xair_module *module = NULL;
+    xair_block_id entry;
+    xair_value_id constant_a, constant_b, unknown_a, unknown_b;
+    xair_value_id returns[3];
+    const xair_source_id *sources;
+    size_t source_count;
+    xair_op_id source_ops[4];
+    size_t source_op_count;
+    xair_exec_state *state = NULL;
+    xair_exec_result result;
+    char json[8192];
+
+    require_ok(xair_module_create(&module));
+    require_ok(xair_module_set_target(module, "x86_64", "win64"));
+    require_ok(xair_block_create(module, "entry", &entry));
+    require_ok(xair_module_set_current_source(module, add_test_source(module, 0x140001000, 0)));
+    require_ok(xair_build_const_u64(module, entry, xair_type_i(64), 7, "seven", &constant_a));
+    require_ok(xair_module_set_current_source(module, add_test_source(module, 0x140001003, 1)));
+    require_ok(xair_build_const_u64(module, entry, xair_type_i(64), 7, "seven_again", &constant_b));
+    assert(constant_a == constant_b);
+    require_ok(xair_op_sources(module, 0, &sources, &source_count));
+    assert(source_count == 2 && sources[0] != sources[1]);
+    require_ok(xair_source_operations(module, sources[0], source_ops, 4, &source_op_count));
+    assert(source_op_count == 1 && source_ops[0] == 0);
+    require_ok(xair_build_unknown(module, entry, xair_type_i(1), "initial.zf", "zf_a", &unknown_a));
+    require_ok(xair_build_unknown(module, entry, xair_type_i(1), "initial.cf", "cf_b", &unknown_b));
+    assert(unknown_a != unknown_b);
+    returns[0] = constant_a; returns[1] = unknown_a; returns[2] = unknown_b;
+    require_ok(xair_set_return(module, entry, returns, 3));
+    require_ok(xair_verify_module(module, NULL));
+    require_ok(xair_format_module_json(module, json, sizeof(json)));
+    assert(strstr(json, "140001000") == NULL); /* addresses are emitted deterministically as decimal */
+    assert(strstr(json, "5368713216") != NULL);
+    assert(strstr(json, "test-decoder") != NULL);
+    require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_run(module, entry, state, 4, &result));
+    assert(result.kind == XAIR_EXEC_HALTED_UNKNOWN_VALUE_REQUIRED);
+    xair_exec_state_destroy(state);
+    xair_module_destroy(module);
+}
+
+static void test_v03_multi_result_call_effects_and_introspection(void) {
+    xair_module *module = NULL;
+    xair_block_id entry;
+    xair_value_id inputs[2], results[2];
+    xair_type result_types[2];
+    const char *names[2] = {"rax", "memory_after_call"};
+    xair_op_attributes attributes;
+    xair_op_view_v3 view;
+    const xair_value_id *span;
+    size_t count, uses;
+    xair_canonicalize_stats stats;
+
+    require_ok(xair_module_create(&module));
+    require_ok(xair_block_create(module, "entry", &entry));
+    require_ok(xair_block_add_param(module, entry, xair_type_i(64), "rcx", &inputs[0]));
+    require_ok(xair_block_add_param(module, entry, xair_type_mem(0, 64), "memory", &inputs[1]));
+    memset(&attributes, 0, sizeof(attributes));
+    attributes.kind = XAIR_ATTR_CALL;
+    attributes.effects = XAIR_EFFECT_READ_MEMORY | XAIR_EFFECT_WRITE_MEMORY;
+    attributes.call_kind = XAIR_CALL_DIRECT_EXTERNAL;
+    attributes.calling_convention = XAIR_CC_WIN64;
+    attributes.direct_target = 0x180001000;
+    attributes.import_module = "KERNEL32.dll";
+    attributes.import_name = "GetTickCount64";
+    attributes.confidence = XAIR_CONFIDENCE_EXACT;
+    result_types[0] = xair_type_i(64); result_types[1] = xair_type_mem(0, 64);
+    require_ok(xair_build_call(module, entry, inputs, 2, result_types, names, 2, &attributes, results));
+    require_ok(xair_set_return(module, entry, &results[0], 1));
+    require_ok(xair_verify_module(module, NULL));
+    require_ok(xair_module_get_op_v3(module, 0, &view));
+    assert(view.input_count == 2 && view.result_count == 2);
+    require_ok(xair_op_results(module, 0, &span, &count));
+    assert(count == 2 && span[0] == results[0] && span[1] == results[1]);
+    assert(xair_value_uses(module, inputs[0], NULL, 0, &uses) == XAIR_ERR_RANGE && uses == 1);
+    require_ok(xair_canonicalize_module(module, &stats, NULL));
+    assert(xair_module_op_count(module) == 1);
+    xair_module_destroy(module);
+}
+
+static void test_v03_wide_values_serialization_and_passes(void) {
+    static const uint8_t left_bytes[16] = {
+        0x88,0x77,0x66,0x55,0x44,0x33,0x22,0x11,0x00,0xff,0xee,0xdd,0xcc,0xbb,0xaa,0x99};
+    static const uint8_t right_bytes[16] = {
+        0xff,0x00,0xff,0x00,0xff,0x00,0xff,0x00,0xff,0x00,0xff,0x00,0xff,0x00,0xff,0x00};
+    xair_module *module = NULL, *copy = NULL;
+    xair_block_id entry;
+    xair_value_id left, right, value;
+    xair_exec_state *state = NULL;
+    xair_exec_result result;
+    xair_blob first = {0}, second = {0};
+    xair_pass_options passes[2];
+    xair_pass_statistics pass_stats;
+    uint64_t fingerprint_a, fingerprint_b;
+    size_t cutoff;
+
+    require_ok(xair_module_create(&module));
+    require_ok(xair_module_set_target(module, "x86_64", "win64"));
+    require_ok(xair_module_set_analysis_fingerprint(module, "sha256:test;zydis=5.0.0;cfg=v1;models=v1"));
+    require_ok(xair_block_create(module, "entry", &entry));
+    require_ok(xair_build_const_wide(module, entry, xair_type_i(128), left_bytes, 16, "left", &left));
+    require_ok(xair_build_const_wide(module, entry, xair_type_i(128), right_bytes, 16, "right", &right));
+    require_ok(xair_build_binary(module, entry, XAIR_OP_XOR, xair_type_i(128), left, right, "xor", &value));
+    require_ok(xair_set_return(module, entry, &value, 1));
+    require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_run(module, entry, state, 4, &result));
+    assert(result.kind == XAIR_EXEC_HALTED_RETURN);
+    assert(result.returns[0].lo == UINT64_C(0x11dd33bb55997777));
+    assert(result.returns[0].hi == UINT64_C(0x9955bb33dd11ffff));
+    xair_exec_state_destroy(state);
+    memset(passes, 0, sizeof(passes));
+    passes[0].name = "canonicalize"; passes[0].verify_before = 1; passes[0].verify_after = 1; passes[0].collect_statistics = 1;
+    passes[1].name = "verify"; passes[1].verify_before = 1; passes[1].verify_after = 1;
+    require_ok(xair_run_passes(module, passes, 2, &pass_stats, NULL));
+    assert(pass_stats.passes_run == 2);
+    require_ok(xair_module_fingerprint(module, &fingerprint_a));
+    require_ok(xair_module_serialize(module, &first));
+    require_ok(xair_module_serialize(module, &second));
+    assert(first.size == second.size && memcmp(first.data, second.data, first.size) == 0);
+    require_ok(xair_module_deserialize(first.data, first.size, &copy, NULL));
+    require_ok(xair_module_fingerprint(copy, &fingerprint_b));
+    assert(fingerprint_a == fingerprint_b);
+    xair_module_destroy(copy); copy = NULL;
+    for (cutoff = 0; cutoff < first.size; ++cutoff) {
+        assert(xair_module_deserialize(first.data, cutoff, &copy, NULL) != XAIR_OK);
+        assert(copy == NULL);
+    }
+    xair_blob_destroy(&first); xair_blob_destroy(&second); xair_module_destroy(module);
 }
 
 static void test_exec_flags_branch(void) {
@@ -744,6 +894,44 @@ static void test_exec_memory_roundtrip(void) {
     assert(result.kind == XAIR_EXEC_HALTED_RETURN);
     assert(result.return_count == 1);
     assert(result.returns[0].lo == 0x11223344);
+
+    xair_exec_state_destroy(state);
+    xair_module_destroy(module);
+}
+
+static void test_exec_wide_memory_endianness(void) {
+    static const uint8_t value_bytes[16] = {
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+    uint8_t little_bytes[16];
+    uint8_t big_bytes[16];
+    xair_module *module = NULL;
+    xair_exec_state *state = NULL;
+    xair_exec_result result;
+    xair_block_id entry;
+    xair_value_id mem0, little_addr, big_addr, value, mem1, mem2;
+    size_t i;
+
+    require_ok(xair_module_create(&module));
+    require_ok(xair_block_create(module, "entry", &entry));
+    require_ok(xair_block_add_param(module, entry, xair_type_mem(0, 64), "m0", &mem0));
+    require_ok(xair_build_const_u64(module, entry, xair_type_addr(64), 0x2000, "little_addr", &little_addr));
+    require_ok(xair_build_const_u64(module, entry, xair_type_addr(64), 0x2010, "big_addr", &big_addr));
+    require_ok(xair_build_const_wide(module, entry, xair_type_i(128), value_bytes, 16, "value", &value));
+    require_ok(xair_build_store(module, entry, mem0, little_addr, value, XAIR_ENDIAN_LE, "m1", &mem1));
+    require_ok(xair_build_store(module, entry, mem1, big_addr, value, XAIR_ENDIAN_BE, "m2", &mem2));
+    require_ok(xair_set_return(module, entry, &mem2, 1));
+
+    require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_set_param(state, mem0, xair_exec_mem(0, 64)));
+    require_ok(xair_exec_run(module, entry, state, 8, &result));
+    assert(result.kind == XAIR_EXEC_HALTED_RETURN);
+    require_ok(xair_exec_load_bytes(state, 0, 0x2000, little_bytes, sizeof(little_bytes)));
+    require_ok(xair_exec_load_bytes(state, 0, 0x2010, big_bytes, sizeof(big_bytes)));
+    assert(memcmp(little_bytes, value_bytes, sizeof(value_bytes)) == 0);
+    for (i = 0; i < sizeof(value_bytes); ++i) {
+        assert(big_bytes[i] == value_bytes[sizeof(value_bytes) - 1u - i]);
+    }
 
     xair_exec_state_destroy(state);
     xair_module_destroy(module);
@@ -1004,7 +1192,7 @@ static void test_v02_verifier_rejects_invalid_select_and_extract(void) {
 }
 
 int main(void) {
-    test_ir_version_is_v02();
+    test_ir_version_is_v03();
     test_analysis_names_are_not_truncated();
     test_module_fingerprint_is_stable_and_structural();
     test_v0_golden_addr_and_flags_text();
@@ -1027,11 +1215,15 @@ int main(void) {
     test_canonicalize_removes_unused_store_and_measures_inflation();
     test_exec_flags_branch();
     test_exec_memory_roundtrip();
+    test_exec_wide_memory_endianness();
     test_exec_step_limit();
     test_vex_adapter_register_memory_sequence();
     test_vex_adapter_exit_continuation_carries_state();
     test_v02_total_division_semantics();
     test_v02_bitvector_and_select_semantics();
     test_v02_verifier_rejects_invalid_select_and_extract();
+    test_v03_provenance_unknown_and_json();
+    test_v03_multi_result_call_effects_and_introspection();
+    test_v03_wide_values_serialization_and_passes();
     return 0;
 }

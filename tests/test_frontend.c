@@ -515,6 +515,10 @@ static void test_lift_unsupported_is_explicit(void) {
     xair_lift_result lift;
     xair_error error;
     xair_module *module = NULL;
+    xair_op_view_v3 op;
+    const xair_source_id *sources;
+    size_t source_count;
+    xair_source_record source;
 
     require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x3000));
     memset(&options, 0, sizeof(options));
@@ -523,9 +527,15 @@ static void test_lift_unsupported_is_explicit(void) {
 
     require_ok(xair_module_create(&module));
     require_ok(xair_lift_basic_block(module, &image, &options, &lift));
-    assert(lift.end_kind == XAIR_LIFT_END_UNSUPPORTED);
-    assert(lift.unsupported_address == 0x3000);
-    assert(lift.unsupported_opcode == 0x0f);
+    assert(lift.end_kind == XAIR_LIFT_END_FALLTHROUGH);
+    assert(lift.instructions == 1);
+    assert(xair_module_op_count(module) == 1);
+    require_ok(xair_module_get_op_v3(module, 0, &op));
+    assert(op.opcode == XAIR_OP_OPAQUE_EFFECT);
+    require_ok(xair_op_sources(module, 0, &sources, &source_count));
+    assert(source_count == 1);
+    require_ok(xair_module_get_source(module, sources[0], &source));
+    assert(source.location.instruction_va == 0x3000);
     require_ok(xair_verify_module(module, &error));
 
     xair_module_destroy(module);
@@ -546,9 +556,8 @@ static void test_lift_non_rex64_form_is_unsupported(void) {
 
     require_ok(xair_module_create(&module));
     require_ok(xair_lift_basic_block(module, &image, &options, &lift));
-    assert(lift.end_kind == XAIR_LIFT_END_UNSUPPORTED);
-    assert(lift.unsupported_address == 0x5000);
-    assert(lift.unsupported_opcode == 0xb8);
+    assert(lift.end_kind == XAIR_LIFT_END_FALLTHROUGH);
+    assert(xair_module_op_count(module) == 1);
     require_ok(xair_verify_module(module, &error));
 
     xair_module_destroy(module);
@@ -724,6 +733,43 @@ static void test_binary_loader_reads_elf_dynamic_init_metadata(void) {
     xair_binary_view_destroy(&view);
 }
 
+static void test_lift_win64_call_is_first_class_and_provenanced(void) {
+    static const uint8_t bytes[] = {0xe8, 0x10, 0x00, 0x00, 0x00, 0xc3};
+    xair_image image;
+    xair_lift_options options;
+    xair_lift_result lift;
+    xair_module *module = NULL;
+    xair_op_view_v3 call;
+    xair_op_attributes attributes;
+    const xair_source_id *sources;
+    size_t source_count;
+    xair_source_record source;
+
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x140001000));
+    memset(&options, 0, sizeof(options));
+    options.arch = XAIR_ARCH_X86_64;
+    options.address = image.base;
+    require_ok(xair_module_create(&module));
+    require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    assert(lift.end_kind == XAIR_LIFT_END_RETURN);
+    assert(xair_module_op_count(module) == 1);
+    require_ok(xair_module_get_op_v3(module, 0, &call));
+    assert(call.opcode == XAIR_OP_CALL);
+    assert(call.input_count == 5 && call.result_count == 8);
+    require_ok(xair_op_attributes_get(module, 0, &attributes));
+    assert(attributes.kind == XAIR_ATTR_CALL);
+    assert(attributes.calling_convention == XAIR_CC_WIN64);
+    assert(attributes.direct_target == 0x140001015);
+    assert((attributes.effects & XAIR_EFFECT_WRITE_MEMORY) != 0);
+    require_ok(xair_op_sources(module, 0, &sources, &source_count));
+    assert(source_count == 1);
+    require_ok(xair_module_get_source(module, sources[0], &source));
+    assert(source.location.instruction_va == image.base);
+    assert(source.location.instruction_length == 5);
+    require_ok(xair_verify_module(module, NULL));
+    xair_module_destroy(module);
+}
+
 int main(void) {
     test_concurrent_decoder_initialization_and_diagnostics();
     test_lift_mov_add_ret_executes();
@@ -738,6 +784,7 @@ int main(void) {
     test_lift_non_rex64_form_is_unsupported();
     test_lift_x86_32_mov_add_ret_executes();
     test_lift_block_body_into_existing_block();
+    test_lift_win64_call_is_first_class_and_provenanced();
     test_binary_loader_reads_elf_dynamic_init_metadata();
     return 0;
 }

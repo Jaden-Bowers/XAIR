@@ -14,7 +14,15 @@ This file is the shared implementation plan for `xair`, `xair_cfg`, and `xair_sy
 - [x] BUILD-002: provide portable atomic/threading/cancellation wrappers, once-only decoder initialization, ownership documentation, and a concurrent decoder stress test.
 - [x] API-001: remove analysis-name truncation and add structured, staged diagnostics with explicit failure statuses.
 - [x] API-002: add common budgets, progress, cancellation, and explicit completion states across loading, lifting, CFG construction, solving, and exploration.
-- [ ] Phase 2 and later work remains governed by the source requirements below.
+- [x] IR-001: attach merge-preserving address-level source records to operations and terminators, with text/JSON introspection.
+- [x] IR-002: add origin-distinct Unknown/Undef and pure/effectful Opaque semantics in concrete, symbolic, canonicalization, and frontend paths.
+- [x] IR-003: add verified variable input/result spans and multi-result builders while retaining v0.2 compatibility APIs.
+- [x] IR-004: add first-class attributed calls, Win64 argument/clobber/memory results, CFG continuation, and symbolic call interception.
+- [x] IR-005: add complete memory attributes, conservative effect retention, memory-token typing, and 128-bit endian-aware execution.
+- [x] IR-006: make 1–128-bit construction explicit and add exact wide constants and concrete wide bit-vector operations.
+- [x] IR-007: harden canonicalization/DCE for provenance, uncertainty, multi-results and effects, with a verified deterministic pass manager.
+- [x] IR-008: add deterministic bounded binary serialization, verified deserialization, JSON, target/ABI fingerprints, and graph/value/source introspection.
+- [ ] Phase 3 and later work remains governed by the source requirements below.
 
 ## Source requirements (verbatim)
 
