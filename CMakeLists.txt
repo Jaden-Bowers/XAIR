@@ -83,6 +83,35 @@ endif()
 xair_apply_warnings(xair)
 
 enable_testing()
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+set(XAIR_SEMANTIC_CONTRACT_ARGS
+    --xair-header ${CMAKE_CURRENT_SOURCE_DIR}/include/xair/xair.h
+    --semantics ${CMAKE_CURRENT_SOURCE_DIR}/docs/semantics.md
+    --matrix ${CMAKE_CURRENT_SOURCE_DIR}/docs/x86-instruction-support.csv
+    --source-root ${CMAKE_CURRENT_SOURCE_DIR}
+    --report ${CMAKE_CURRENT_BINARY_DIR}/xair-semantic-coverage.json
+)
+if(EXISTS "${XAIR_ZYDIS_ROOT}/include/Zydis/Generated/EnumMnemonic.h")
+    list(APPEND XAIR_SEMANTIC_CONTRACT_ARGS
+        --zydis-header ${XAIR_ZYDIS_ROOT}/include/Zydis/Generated/EnumMnemonic.h)
+endif()
+
+add_custom_target(xair_semantic_coverage ALL
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_semantic_contract.py
+        ${XAIR_SEMANTIC_CONTRACT_ARGS}
+    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/xair-semantic-coverage.json
+    COMMENT "Validating XA IR semantic contract and generating coverage report"
+    VERBATIM
+)
+
+add_test(
+    NAME xair_semantic_contract
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_semantic_contract.py
+        ${XAIR_SEMANTIC_CONTRACT_ARGS}
+)
 
 add_executable(xair_core_tests
     tests/test_core.c

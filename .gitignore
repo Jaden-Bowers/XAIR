@@ -13,4 +13,8 @@ out/
 .vs/
 .vscode/
 CMakeUserPresets.json
-docs/
+docs/*
+!docs/AIRECE_READINESS_PLAN.md
+!docs/semantics.md
+!docs/x86-instruction-support.csv
+!docs/x86-instruction-support.md

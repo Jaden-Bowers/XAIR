@@ -50,6 +50,12 @@ type rules, or printed IR should be treated as versioned changes.
 
 ## Semantic Contract
 
+The normative, versioned AIRECE contract is [`docs/semantics.md`](docs/semantics.md).
+The Zydis-wide release classification is [`docs/x86-instruction-support.csv`](docs/x86-instruction-support.csv),
+with schema and workflow documented in [`docs/x86-instruction-support.md`](docs/x86-instruction-support.md).
+The summary below describes the v0.2 implementation; where it differs, the
+normative contract and its explicit non-conformity list control readiness claims.
+
 XAIR integer operations use fixed-width bit-vector semantics. Results are
 truncated to their declared width. Shifts are total: logical shifts at or above
 the value width produce zero, while arithmetic right shift produces all sign

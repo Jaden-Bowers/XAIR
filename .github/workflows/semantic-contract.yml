@@ -1,0 +1,28 @@
+name: Semantic contract
+
+on:
+  pull_request:
+  push:
+
+jobs:
+  semantic-coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Validate contract and generate coverage
+        run: |
+          python tools/check_semantic_contract.py \
+            --xair-header include/xair/xair.h \
+            --semantics docs/semantics.md \
+            --matrix docs/x86-instruction-support.csv \
+            --source-root . \
+            --report build/xair-semantic-coverage.json
+      - name: Upload semantic coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: xair-semantic-coverage
+          path: build/xair-semantic-coverage.json
+
