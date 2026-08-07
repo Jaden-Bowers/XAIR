@@ -39,7 +39,8 @@ typedef enum {
     XAIR_ERR_CANCELED,
     XAIR_ERR_INTERNAL,
     XAIR_ERR_UNKNOWN_VALUE_REQUIRED,
-    XAIR_ERR_SCHEMA_MISMATCH
+    XAIR_ERR_SCHEMA_MISMATCH,
+    XAIR_ERR_EXEC_FAULT
 } xair_status;
 
 typedef enum {
@@ -386,7 +387,7 @@ typedef struct {
     xair_source_id source;
 } xair_term_view;
 
-#define XAIR_EXEC_MAX_RETURNS 8
+#define XAIR_EXEC_MAX_RETURNS 64
 
 typedef enum {
     XAIR_EXEC_HALTED_RETURN = 0,

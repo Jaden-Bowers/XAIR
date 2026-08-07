@@ -158,6 +158,7 @@ ctest --test-dir build-wsl-release --output-on-failure
 build/Debug/xair_lift_raw.exe [--json] [--arch x86_64|x86_32] <raw-binary> <base> <entry> [max-instructions]
 build/Debug/xair_lift_bin.exe [--json] <pe-or-elf> [entry-va] [max-instructions]
 build/Debug/xair_case_run.exe <case-file>
+build/Debug/xair_corpus_measure.exe <pe64> <code-size>
 ```
 
 `xair_lift_raw` expects a raw byte blob and explicit base and entry addresses.
@@ -169,6 +170,11 @@ consumes this frontend.
 The frontend reports block input registers, output registers, memory tokens,
 branch metadata, and generated XAIR so lift speed and IR inflation can be
 measured separately from CFG recovery by the sibling benchmark repository.
+It also reports opaque-instruction counts and their source addresses. The
+approved deterministic Phase 3 PE64 corpus and SHA-256 manifest are under
+`tests/corpus/phase3`; CTest enforces its 97% exact-lift and 100% control-flow
+gate. The native differential test runs 90,000 isolated hardware cases on
+x86-64 Windows and Linux.
 
 ## Attribution
 

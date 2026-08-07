@@ -651,6 +651,11 @@ model-library version
 
 # Phase 3: Rebuild the x86 frontend around complete semantics
 
+**Completed on `AIRCE-prep`.** FE-001 through FE-005 are enforced by the canonical
+decoder parity/fuzz tests, exact Tier 0/Tier 1 matrix gate, explicit GPR/flag/XMM/FS/GS
+state, the pinned deterministic PE64 corpus (64/64 exact and 10/10 control flow), and
+90,000 isolated native differential cases across nine scalar families on Windows/Linux.
+
 Implementation status and the exact/partial boundary are recorded in
 [x86-frontend-v1.md](x86-frontend-v1.md) and generated from
 [x86-instruction-support.csv](x86-instruction-support.csv). A checked ticket means its exit conditions are met;

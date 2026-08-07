@@ -23,12 +23,16 @@ typedef struct {
     size_t instructions;
     xair_value_id regs[XAIR_X86_REG_COUNT];
     uint8_t written_regs[XAIR_X86_REG_COUNT];
+    xair_value_id vectors[XAIR_LIFT_MAX_VECTOR_OUTPUTS];
+    uint16_t vector_widths[XAIR_LIFT_MAX_VECTOR_OUTPUTS];
+    uint8_t written_vectors[XAIR_LIFT_MAX_VECTOR_OUTPUTS];
     xair_value_id memory;
     int has_memory;
     xair_value_id zf;
     int has_zf;
     xair_value_id flag_values[6];
     uint8_t have_flag[6];
+    uint8_t flag_undefined[6];
     xair_value_id segment_bases[2];
     uint8_t have_segment_base[2];
 } x86_lift_state;
@@ -56,6 +60,14 @@ static void lift_result_init(xair_lift_result *result) {
     for (i = 0; i < XAIR_LIFT_MAX_REG_OUTPUTS; ++i) {
         result->input_regs[i].value = XAIR_INVALID_ID;
         result->output_regs[i].value = XAIR_INVALID_ID;
+    }
+    for (i = 0; i < XAIR_LIFT_MAX_VECTOR_OUTPUTS; ++i) {
+        result->input_vectors[i].value = XAIR_INVALID_ID;
+        result->output_vectors[i].value = XAIR_INVALID_ID;
+    }
+    for (i = 0; i < 6; ++i) {
+        result->input_flags[i].value = XAIR_INVALID_ID;
+        result->output_flags[i].value = XAIR_INVALID_ID;
     }
     for (i = 0; i < XAIR_LIFT_MAX_RETURNS; ++i) {
         result->return_values[i] = XAIR_INVALID_ID;
@@ -121,9 +133,10 @@ const char *xair_x86_mnemonic_name(xair_x86_mnemonic mnemonic) {
         "push", "pop", "pushf", "popf", "leave", "add", "sub", "adc", "sbb", "inc",
         "dec", "neg", "cmp", "and", "or", "xor", "not", "test", "shl", "shr", "sar",
         "rol", "ror", "mul", "imul", "div", "idiv", "bt", "bts", "btr", "btc", "bsf",
-        "bsr", "tzcnt", "lzcnt", "popcnt", "bswap", "cmpxchg", "call", "jmp", "jcc",
+        "bsr", "tzcnt", "lzcnt", "popcnt", "bswap", "cmpxchg", "xadd", "call", "jmp", "jcc",
         "loop", "loope", "loopne", "jcxz", "jecxz", "jrcxz", "setcc", "cmovcc", "ret", "ud2", "int", "int3", "syscall", "cpuid", "rdtsc",
-        "rdtscp", "xgetbv", "endbr64", "string", "vector"
+        "rdtscp", "xgetbv", "endbr64", "string", "vector_move", "vector_xor",
+        "vector_compare", "vector"
     };
     return (unsigned)mnemonic < sizeof(names) / sizeof(names[0]) ? names[mnemonic] : "invalid";
 }
@@ -240,6 +253,47 @@ static xair_status x86_ensure_reg(
     state->result->input_regs[state->result->input_reg_count].value = state->regs[reg];
     ++state->result->input_reg_count;
     *out_value = state->regs[reg];
+    return XAIR_OK;
+}
+
+static xair_status x86_ensure_vector(
+    x86_lift_state *state, const xair_x86_register *reg, xair_value_id *out_value) {
+    char name[16];
+    xair_status status;
+    if (state == NULL || reg == NULL || out_value == NULL ||
+        reg->reg_class != XAIR_X86_REG_CLASS_VECTOR || reg->index >= XAIR_LIFT_MAX_VECTOR_OUTPUTS ||
+        reg->width != 128) return XAIR_ERR_UNSUPPORTED;
+    if (state->vectors[reg->index] != XAIR_INVALID_ID) {
+        if (state->vector_widths[reg->index] != reg->width) return XAIR_ERR_UNSUPPORTED;
+        *out_value = state->vectors[reg->index];
+        return XAIR_OK;
+    }
+    (void)snprintf(name, sizeof(name), "xmm%u", (unsigned)reg->index);
+    status = xair_block_add_param(state->module, state->block, xair_type_i(reg->width), name,
+        &state->vectors[reg->index]);
+    if (status != XAIR_OK) return status;
+    if (state->result->input_vector_count >= XAIR_LIFT_MAX_VECTOR_OUTPUTS) return XAIR_ERR_RANGE;
+    state->vector_widths[reg->index] = reg->width;
+    state->result->input_vectors[state->result->input_vector_count].index = reg->index;
+    state->result->input_vectors[state->result->input_vector_count].width = reg->width;
+    state->result->input_vectors[state->result->input_vector_count].value = state->vectors[reg->index];
+    ++state->result->input_vector_count;
+    *out_value = state->vectors[reg->index];
+    return XAIR_OK;
+}
+
+static xair_status x86_read_vector(
+    x86_lift_state *state, const xair_x86_register *reg, xair_value_id *out_value) {
+    return x86_ensure_vector(state, reg, out_value);
+}
+
+static xair_status x86_write_vector(
+    x86_lift_state *state, const xair_x86_register *reg, xair_value_id value) {
+    if (state == NULL || reg == NULL || reg->reg_class != XAIR_X86_REG_CLASS_VECTOR ||
+        reg->index >= XAIR_LIFT_MAX_VECTOR_OUTPUTS || reg->width != 128) return XAIR_ERR_UNSUPPORTED;
+    state->vectors[reg->index] = value;
+    state->vector_widths[reg->index] = reg->width;
+    state->written_vectors[reg->index] = 1;
     return XAIR_OK;
 }
 
@@ -369,6 +423,7 @@ static xair_status x86_set_zf_from_flags(x86_lift_state *state, xair_value_id fl
             flags, names[i], &state->flag_values[i]);
         if (status != XAIR_OK) return status;
         state->have_flag[i] = 1;
+        state->flag_undefined[i] = 0;
     }
     state->zf = state->flag_values[X86_FLAG_ZF];
     state->has_zf = 1;
@@ -450,6 +505,10 @@ static xair_status x86_build_linear_address(
             x86_add_i64(next_pc, mem->displacement),
             "rip_addr",
             out_addr);
+    }
+    if (mem->kind == XAIR_X86_MEM_ABSOLUTE) {
+        return x86_build_const_u64(state, x86_addr_type(state), (uint64_t)mem->displacement,
+            "absolute_addr", out_addr);
     }
     if (mem->kind != XAIR_X86_MEM_BASE_INDEX) {
         return XAIR_ERR_UNSUPPORTED;
@@ -592,6 +651,28 @@ static xair_status x86_finish_block(x86_lift_state *state) {
             }
         }
     }
+    for (i = 0; i < XAIR_LIFT_MAX_VECTOR_OUTPUTS; ++i) {
+        if (state->written_vectors[i]) {
+            if (state->result->output_vector_count >= XAIR_LIFT_MAX_VECTOR_OUTPUTS) return XAIR_ERR_RANGE;
+            state->result->output_vectors[state->result->output_vector_count].index = (uint16_t)i;
+            state->result->output_vectors[state->result->output_vector_count].width = state->vector_widths[i];
+            state->result->output_vectors[state->result->output_vector_count].value = state->vectors[i];
+            ++state->result->output_vector_count;
+            status = x86_append_return(state, state->vectors[i]);
+            if (status != XAIR_OK) return status;
+        }
+    }
+    for (i = 0; i < 6; ++i) {
+        if (state->have_flag[i]) {
+            state->result->output_flags[state->result->output_flag_count].bit = (uint8_t)i;
+            state->result->output_flags[state->result->output_flag_count].value = state->flag_values[i];
+            ++state->result->output_flag_count;
+            if (!state->flag_undefined[i]) {
+                status = x86_append_return(state, state->flag_values[i]);
+                if (status != XAIR_OK) return status;
+            }
+        }
+    }
     if (state->result->end_kind == XAIR_LIFT_END_DIRECT_CBRANCH &&
         state->result->branch_condition != XAIR_INVALID_ID) {
         status = x86_append_return(state, state->result->branch_condition);
@@ -621,7 +702,7 @@ static xair_status x86_emit_modeled_instruction(
     xair_type result_types[XAIR_X86_MAX_OPERANDS + 1];
     const char *result_names[XAIR_X86_MAX_OPERANDS + 1];
     xair_value_id results[XAIR_X86_MAX_OPERANDS + 1];
-    const xair_x86_register *written_regs[XAIR_X86_MAX_OPERANDS];
+    xair_x86_register written_regs[XAIR_X86_MAX_OPERANDS];
     size_t written_result_indices[XAIR_X86_MAX_OPERANDS];
     size_t input_count = 0, result_count = 0, written_count = 0, i;
     size_t memory_result_index = SIZE_MAX;
@@ -636,23 +717,36 @@ static xair_status x86_emit_modeled_instruction(
     if (inst->flags_read != 0) attributes.effects |= XAIR_EFFECT_READ_FLAGS;
     if ((inst->flags_written | inst->flags_undefined) != 0) attributes.effects |= XAIR_EFFECT_WRITE_FLAGS;
     if ((inst->attributes & XAIR_X86_ATTR_LOCK) != 0) attributes.effects |= XAIR_EFFECT_ATOMIC | XAIR_EFFECT_BARRIER;
+    if (inst->mnemonic == XAIR_X86_MNEMONIC_DIV || inst->mnemonic == XAIR_X86_MNEMONIC_IDIV ||
+        inst->mnemonic == XAIR_X86_MNEMONIC_SYSCALL) attributes.effects |= XAIR_EFFECT_MAY_FAULT;
     for (i = 0; i < inst->operand_count && i < XAIR_X86_MAX_OPERANDS; ++i) {
         const xair_x86_operand *operand = &inst->operands[i];
         if (operand->kind == XAIR_X86_OPERAND_REGISTER &&
-            operand->value.reg.reg_class == XAIR_X86_REG_CLASS_GPR) {
+            (operand->value.reg.reg_class == XAIR_X86_REG_CLASS_GPR ||
+             operand->value.reg.reg_class == XAIR_X86_REG_CLASS_VECTOR)) {
+            xair_x86_register modeled_reg = operand->value.reg;
+            /* The Phase 3 architectural vector state is XMM-only.  Preserve the
+             * low 128 bits conservatively when an opaque AVX instruction names
+             * the corresponding YMM/ZMM register. */
+            if (modeled_reg.reg_class == XAIR_X86_REG_CLASS_VECTOR && modeled_reg.width > 128)
+                modeled_reg.width = 128;
             if ((operand->actions & (XAIR_X86_ACTION_READ | XAIR_X86_ACTION_COND_READ)) != 0) {
-                status = x86_read_register(state, &operand->value.reg, &inputs[input_count]);
+                status = modeled_reg.reg_class == XAIR_X86_REG_CLASS_VECTOR ?
+                    x86_read_vector(state, &modeled_reg, &inputs[input_count]) :
+                    x86_read_register(state, &modeled_reg, &inputs[input_count]);
                 if (status != XAIR_OK) return status;
                 ++input_count;
-                attributes.register_reads |= UINT64_C(1) << operand->value.reg.parent;
+                if (operand->value.reg.reg_class == XAIR_X86_REG_CLASS_GPR)
+                    attributes.register_reads |= UINT64_C(1) << operand->value.reg.parent;
             }
             if ((operand->actions & (XAIR_X86_ACTION_WRITE | XAIR_X86_ACTION_COND_WRITE)) != 0) {
-                result_types[result_count] = xair_type_i(operand->value.reg.width);
+                result_types[result_count] = xair_type_i(modeled_reg.width);
                 result_names[result_count] = "opaque_register";
-                written_regs[written_count] = &operand->value.reg;
+                written_regs[written_count] = modeled_reg;
                 written_result_indices[written_count++] = result_count;
                 ++result_count;
-                attributes.register_writes |= UINT64_C(1) << operand->value.reg.parent;
+                if (operand->value.reg.reg_class == XAIR_X86_REG_CLASS_GPR)
+                    attributes.register_writes |= UINT64_C(1) << operand->value.reg.parent;
             }
         } else if (operand->kind == XAIR_X86_OPERAND_MEMORY) {
             xair_value_id memory;
@@ -684,7 +778,9 @@ static xair_status x86_emit_modeled_instruction(
     }
     if (status != XAIR_OK) return status;
     for (i = 0; i < written_count; ++i) {
-        status = x86_write_register(state, written_regs[i], results[written_result_indices[i]]);
+        status = written_regs[i].reg_class == XAIR_X86_REG_CLASS_VECTOR ?
+            x86_write_vector(state, &written_regs[i], results[written_result_indices[i]]) :
+            x86_write_register(state, &written_regs[i], results[written_result_indices[i]]);
         if (status != XAIR_OK) return status;
     }
     if (memory_result_index != SIZE_MAX) {
@@ -695,16 +791,32 @@ static xair_status x86_emit_modeled_instruction(
 
 static xair_status x86_emit_opaque_instruction(
     x86_lift_state *state, const xair_x86_decoded_inst *inst) {
+    ++state->result->opaque_instruction_count;
+    if (state->result->opaque_address_count < XAIR_LIFT_MAX_OPAQUE_ADDRESSES)
+        state->result->opaque_addresses[state->result->opaque_address_count++] = state->pc;
+    else state->result->opaque_addresses_truncated = 1;
     return x86_emit_modeled_instruction(state, inst, 0);
 }
 
-static xair_status x86_lift_direct_call(
-    x86_lift_state *state, uint64_t target) {
+static int x86_has_wide_vector_operand(const xair_x86_decoded_inst *inst) {
+    size_t i;
+    for (i = 0; i < inst->operand_count; ++i) {
+        const xair_x86_operand *operand = &inst->operands[i];
+        if (operand->size_bits > 128 ||
+            (operand->kind == XAIR_X86_OPERAND_REGISTER &&
+             operand->value.reg.reg_class == XAIR_X86_REG_CLASS_VECTOR &&
+             operand->value.reg.width > 128)) return 1;
+    }
+    return 0;
+}
+
+static xair_status x86_lift_call(
+    x86_lift_state *state, uint64_t target, xair_value_id indirect_target) {
     static const xair_x86_reg caller_saved[] = {
         XAIR_X86_RAX, XAIR_X86_RCX, XAIR_X86_RDX, XAIR_X86_R8,
         XAIR_X86_R9, XAIR_X86_R10, XAIR_X86_R11
     };
-    xair_value_id inputs[5];
+    xair_value_id inputs[6];
     xair_value_id results[8];
     xair_type result_types[8];
     const char *result_names[8] = {
@@ -721,15 +833,16 @@ static xair_status x86_lift_direct_call(
     }
     status = x86_ensure_memory(state, &inputs[4]);
     if (status != XAIR_OK) return status;
+    if (indirect_target != XAIR_INVALID_ID) inputs[5] = indirect_target;
     for (i = 0; i < 7u; ++i) result_types[i] = x86_reg_type(state);
     result_types[7] = xair_type_mem(state->memory_space, state->addr_bits);
     memset(&attributes, 0, sizeof(attributes));
     attributes.kind = XAIR_ATTR_CALL;
     attributes.effects = XAIR_EFFECT_READ_MEMORY | XAIR_EFFECT_WRITE_MEMORY |
         XAIR_EFFECT_WRITE_FLAGS | XAIR_EFFECT_MAY_FAULT;
-    attributes.call_kind = XAIR_CALL_DIRECT_INTERNAL;
+    attributes.call_kind = indirect_target == XAIR_INVALID_ID ? XAIR_CALL_DIRECT_INTERNAL : XAIR_CALL_INDIRECT;
     attributes.calling_convention = XAIR_CC_WIN64;
-    attributes.direct_target = target;
+    attributes.direct_target = indirect_target == XAIR_INVALID_ID ? target : 0;
     attributes.register_reads = (UINT64_C(1) << XAIR_X86_RCX) |
         (UINT64_C(1) << XAIR_X86_RDX) | (UINT64_C(1) << XAIR_X86_R8) |
         (UINT64_C(1) << XAIR_X86_R9);
@@ -738,7 +851,8 @@ static xair_status x86_lift_direct_call(
         (UINT64_C(1) << XAIR_X86_R8) | (UINT64_C(1) << XAIR_X86_R9) |
         (UINT64_C(1) << XAIR_X86_R10) | (UINT64_C(1) << XAIR_X86_R11);
     attributes.confidence = XAIR_CONFIDENCE_HIGH;
-    status = xair_build_call(state->module, state->block, inputs, 5u,
+    status = xair_build_call(state->module, state->block, inputs,
+        indirect_target == XAIR_INVALID_ID ? 5u : 6u,
         result_types, result_names, 8u, &attributes, results);
     if (status != XAIR_OK) return status;
     for (i = 0; i < 7u; ++i) x86_write_reg(state, caller_saved[i], results[i]);
@@ -746,6 +860,14 @@ static xair_status x86_lift_direct_call(
     state->result->memory_out = results[7];
     state->has_memory = 1;
     return XAIR_OK;
+}
+
+static xair_status x86_lift_direct_call(x86_lift_state *state, uint64_t target) {
+    return x86_lift_call(state, target, XAIR_INVALID_ID);
+}
+
+static xair_status x86_lift_indirect_call(x86_lift_state *state, xair_value_id target) {
+    return x86_lift_call(state, 0, target);
 }
 
 static xair_status x86_finish_fallthrough(x86_lift_state *state) {
@@ -798,10 +920,13 @@ static xair_status x86_get_flag(x86_lift_state *state, int flag, xair_value_id *
     static const char *const names[6] = { "initial_cf", "initial_pf", "initial_af", "initial_zf", "initial_sf", "initial_of" };
     if (flag < 0 || flag >= 6 || out_value == NULL) return XAIR_ERR_BAD_ARG;
     if (!state->have_flag[flag]) {
-        xair_status status = xair_build_unknown(state->module, state->block, xair_type_i(1), names[flag],
-            "uninitialized_rflags", &state->flag_values[flag]);
+        xair_status status = xair_block_add_param(state->module, state->block, xair_type_i(1), names[flag],
+            &state->flag_values[flag]);
         if (status != XAIR_OK) return status;
         state->have_flag[flag] = 1;
+        state->result->input_flags[state->result->input_flag_count].bit = (uint8_t)flag;
+        state->result->input_flags[state->result->input_flag_count].value = state->flag_values[flag];
+        ++state->result->input_flag_count;
         if (flag == X86_FLAG_ZF) { state->zf = state->flag_values[flag]; state->has_zf = 1; }
     }
     *out_value = state->flag_values[flag];
@@ -913,6 +1038,7 @@ static xair_status x86_mark_undefined_flags(x86_lift_state *state, uint32_t unde
                 "undefined_x86_flag", "undefined_flag", &state->flag_values[i]);
             if (status != XAIR_OK) return status;
             state->have_flag[i] = 1;
+            state->flag_undefined[i] = 1;
         }
     }
     if (state->have_flag[X86_FLAG_ZF]) { state->zf = state->flag_values[X86_FLAG_ZF]; state->has_zf = 1; }
@@ -961,7 +1087,11 @@ static xair_status x86_read_operand(
     xair_value_id *out_value) {
     if (operand == NULL || out_value == NULL || operand->size_bits == 0 || operand->size_bits > 128)
         return XAIR_ERR_UNSUPPORTED;
-    if (operand->kind == XAIR_X86_OPERAND_REGISTER) return x86_read_register(state, &operand->value.reg, out_value);
+    if (operand->kind == XAIR_X86_OPERAND_REGISTER) {
+        if (operand->value.reg.reg_class == XAIR_X86_REG_CLASS_VECTOR)
+            return x86_read_vector(state, &operand->value.reg, out_value);
+        return x86_read_register(state, &operand->value.reg, out_value);
+    }
     if (operand->kind == XAIR_X86_OPERAND_IMMEDIATE) return xair_build_const_u64(state->module, state->block,
         xair_type_i(operand->size_bits), operand->value.imm, "imm", out_value);
     if (operand->kind == XAIR_X86_OPERAND_MEMORY) {
@@ -982,7 +1112,11 @@ static xair_status x86_write_operand(
     uint64_t next_pc,
     xair_value_id value) {
     if (operand == NULL) return XAIR_ERR_BAD_ARG;
-    if (operand->kind == XAIR_X86_OPERAND_REGISTER) return x86_write_register(state, &operand->value.reg, value);
+    if (operand->kind == XAIR_X86_OPERAND_REGISTER) {
+        if (operand->value.reg.reg_class == XAIR_X86_REG_CLASS_VECTOR)
+            return x86_write_vector(state, &operand->value.reg, value);
+        return x86_write_register(state, &operand->value.reg, value);
+    }
     if (operand->kind == XAIR_X86_OPERAND_MEMORY) {
         xair_value_id memory, address, next_memory;
         xair_status status = x86_ensure_memory(state, &memory);
@@ -1083,7 +1217,7 @@ static xair_status x86_lift_lea_decoded(
 static xair_status x86_lift_alu_decoded(x86_lift_state *state, const xair_x86_decoded_inst *inst) {
     const xair_x86_operand *dst;
     xair_value_id lhs, rhs = XAIR_INVALID_ID, value = XAIR_INVALID_ID, flags, zero;
-    xair_value_id carry = XAIR_INVALID_ID, widened;
+    xair_value_id carry = XAIR_INVALID_ID, widened = XAIR_INVALID_ID, original_rhs = XAIR_INVALID_ID;
     xair_value_id old_flags[6] = { XAIR_INVALID_ID, XAIR_INVALID_ID, XAIR_INVALID_ID,
         XAIR_INVALID_ID, XAIR_INVALID_ID, XAIR_INVALID_ID };
     xair_opcode value_opcode = XAIR_OP_ADD;
@@ -1110,8 +1244,7 @@ static xair_status x86_lift_alu_decoded(x86_lift_state *state, const xair_x86_de
     case XAIR_X86_MNEMONIC_ADC: case XAIR_X86_MNEMONIC_SBB:
         status = x86_get_flag(state, X86_FLAG_CF, &carry); if (status != XAIR_OK) return status;
         status = x86_resize_value(state, carry, 1, bits, 0, &widened); if (status != XAIR_OK) return status;
-        status = xair_build_binary(state->module, state->block, XAIR_OP_ADD, xair_type_i(bits), rhs, widened,
-            "rhs_with_carry", &rhs); if (status != XAIR_OK) return status;
+        original_rhs = rhs;
         value_opcode = inst->mnemonic == XAIR_X86_MNEMONIC_ADC ? XAIR_OP_ADD : XAIR_OP_SUB;
         flags_opcode = inst->mnemonic == XAIR_X86_MNEMONIC_ADC ? XAIR_OP_FLAGS_ADD : XAIR_OP_FLAGS_SUB;
         break;
@@ -1155,6 +1288,34 @@ static xair_status x86_lift_alu_decoded(x86_lift_state *state, const xair_x86_de
             "x86_shift_mask", &mask); if (status != XAIR_OK) return status;
         status = xair_build_binary(state->module, state->block, XAIR_OP_AND, xair_type_i(bits), rhs, mask,
             "masked_count", &rhs); if (status != XAIR_OK) return status;
+    }
+    if (inst->mnemonic == XAIR_X86_MNEMONIC_ADC || inst->mnemonic == XAIR_X86_MNEMONIC_SBB) {
+        xair_value_id first, first_flags, carry_flags, logic_flags;
+        xair_value_id first_cf, second_cf, first_of, second_of, first_af, second_af;
+        status = xair_build_binary(state->module, state->block, value_opcode, xair_type_i(bits), lhs,
+            original_rhs, "carry_stage0", &first); if (status != XAIR_OK) return status;
+        status = xair_build_binary(state->module, state->block, value_opcode, xair_type_i(bits), first,
+            widened, xair_x86_mnemonic_name(inst->mnemonic), &value); if (status != XAIR_OK) return status;
+        status = xair_build_binary(state->module, state->block, flags_opcode, xair_type_flags(6), lhs,
+            original_rhs, "carry_flags0", &first_flags); if (status != XAIR_OK) return status;
+        status = xair_build_binary(state->module, state->block, flags_opcode, xair_type_flags(6), first,
+            widened, "carry_flags1", &carry_flags); if (status != XAIR_OK) return status;
+        status = xair_build_unary(state->module, state->block, XAIR_OP_FLAGS_LOGIC, xair_type_flags(6), value,
+            "carry_result_flags", &logic_flags); if (status != XAIR_OK) return status;
+        status = x86_set_zf_from_flags(state, logic_flags); if (status != XAIR_OK) return status;
+#define MERGE_CARRY_FLAG(flag_index, extract_opcode, label) do { \
+        status = xair_build_unary(state->module, state->block, (extract_opcode), xair_type_i(1), first_flags, #label "0", &first_##label); \
+        if (status != XAIR_OK) return status; \
+        status = xair_build_unary(state->module, state->block, (extract_opcode), xair_type_i(1), carry_flags, #label "1", &second_##label); \
+        if (status != XAIR_OK) return status; \
+        status = xair_build_binary(state->module, state->block, XAIR_OP_OR, xair_type_i(1), first_##label, second_##label, #label, &state->flag_values[(flag_index)]); \
+        if (status != XAIR_OK) return status; \
+    } while (0)
+        MERGE_CARRY_FLAG(X86_FLAG_CF, XAIR_OP_FLAG_CF, cf);
+        MERGE_CARRY_FLAG(X86_FLAG_OF, XAIR_OP_FLAG_OF, of);
+        MERGE_CARRY_FLAG(X86_FLAG_AF, XAIR_OP_FLAG_AF, af);
+#undef MERGE_CARRY_FLAG
+        return x86_write_operand(state, dst, state->pc + inst->length, value);
     }
     status = xair_build_binary(state->module, state->block, value_opcode, xair_type_i(bits), lhs, rhs,
         xair_x86_mnemonic_name(inst->mnemonic), &value);
@@ -1245,7 +1406,9 @@ static xair_status x86_lift_alu_decoded(x86_lift_state *state, const xair_x86_de
                 status = xair_build_unknown(state->module, state->block, xair_type_i(1), "undefined_x86_flag",
                     "undefined_flag", &unknown); if (status != XAIR_OK) return status;
                 state->flag_values[flag_i] = unknown;
+                state->flag_undefined[flag_i] = 1;
             }
+            else if (written) state->flag_undefined[flag_i] = 0;
             if (shift_or_rotate && !effective_undefined) {
                 xair_value_id selected;
                 status = xair_build_select(state->module, state->block, count_zero, old_flags[flag_i],
@@ -1256,6 +1419,11 @@ static xair_status x86_lift_alu_decoded(x86_lift_state *state, const xair_x86_de
             state->have_flag[flag_i] = 1;
         }
         state->zf = state->flag_values[X86_FLAG_ZF]; state->has_zf = 1;
+        if (shift_or_rotate) {
+            state->flag_undefined[X86_FLAG_OF] = 1;
+            if (inst->mnemonic != XAIR_X86_MNEMONIC_ROL && inst->mnemonic != XAIR_X86_MNEMONIC_ROR)
+                state->flag_undefined[X86_FLAG_AF] = 1;
+        }
     }
     if (inst->mnemonic == XAIR_X86_MNEMONIC_INC || inst->mnemonic == XAIR_X86_MNEMONIC_DEC) {
         state->flag_values[X86_FLAG_CF] = carry; state->have_flag[X86_FLAG_CF] = 1;
@@ -1267,18 +1435,41 @@ static xair_status x86_lift_alu_decoded(x86_lift_state *state, const xair_x86_de
 static xair_status x86_lift_bit_test(
     x86_lift_state *state, const xair_x86_decoded_inst *inst, uint64_t next_pc) {
     xair_value_id value, count, mask_const, masked, shifted, bit, one, bit_mask, result;
+    xair_value_id memory = XAIR_INVALID_ID, address = XAIR_INVALID_ID;
     uint16_t bits;
     xair_status status;
     if (inst->visible_operand_count < 2) return XAIR_ERR_UNSUPPORTED;
     bits = inst->operands[0].size_bits;
     if (bits == 0 || bits > 64) return XAIR_ERR_UNSUPPORTED;
-    status = x86_read_operand(state, &inst->operands[0], next_pc, &value); if (status != XAIR_OK) return status;
     status = x86_read_operand(state, &inst->operands[1], next_pc, &count); if (status != XAIR_OK) return status;
     status = x86_resize_value(state, count, inst->operands[1].size_bits, bits, 0, &count); if (status != XAIR_OK) return status;
     status = xair_build_const_u64(state->module, state->block, xair_type_i(bits), bits - 1u, "bit_index_mask", &mask_const);
     if (status != XAIR_OK) return status;
     status = xair_build_binary(state->module, state->block, XAIR_OP_AND, xair_type_i(bits), count, mask_const,
         "bit_index", &masked); if (status != XAIR_OK) return status;
+    if (inst->operands[0].kind == XAIR_X86_OPERAND_MEMORY) {
+        xair_value_id shift_amount, unit_offset, byte_count;
+        unsigned log2_bits = bits == 64 ? 6u : bits == 32 ? 5u : bits == 16 ? 4u : 3u;
+        status = x86_ensure_memory(state, &memory); if (status != XAIR_OK) return status;
+        status = x86_build_memory_address(state, &inst->operands[0].value.mem, next_pc, &address);
+        if (status != XAIR_OK) return status;
+        status = xair_build_const_u64(state->module, state->block, xair_type_i(bits), log2_bits,
+            "bit_unit_shift", &shift_amount); if (status != XAIR_OK) return status;
+        status = xair_build_binary(state->module, state->block, XAIR_OP_ASHR, xair_type_i(bits), count,
+            shift_amount, "bit_unit_offset", &unit_offset); if (status != XAIR_OK) return status;
+        status = x86_resize_value(state, unit_offset, bits, state->reg_bits, 1, &unit_offset);
+        if (status != XAIR_OK) return status;
+        status = xair_build_const_u64(state->module, state->block, x86_reg_type(state), bits / 8u,
+            "bit_unit_bytes", &byte_count); if (status != XAIR_OK) return status;
+        status = xair_build_binary(state->module, state->block, XAIR_OP_MUL, x86_reg_type(state), unit_offset,
+            byte_count, "bit_byte_offset", &unit_offset); if (status != XAIR_OK) return status;
+        status = xair_build_binary(state->module, state->block, XAIR_OP_ADDR_ADD, x86_addr_type(state), address,
+            unit_offset, "bit_address", &address); if (status != XAIR_OK) return status;
+        status = xair_build_load(state->module, state->block, xair_type_i(bits), memory, address,
+            XAIR_ENDIAN_LE, "bit_load", &value); if (status != XAIR_OK) return status;
+    } else {
+        status = x86_read_operand(state, &inst->operands[0], next_pc, &value); if (status != XAIR_OK) return status;
+    }
     status = xair_build_binary(state->module, state->block, XAIR_OP_LSHR, xair_type_i(bits), value, masked,
         "bit_shift", &shifted); if (status != XAIR_OK) return status;
     status = xair_build_unary(state->module, state->block, XAIR_OP_TRUNC, xair_type_i(1), shifted, "cf", &bit);
@@ -1303,6 +1494,242 @@ static xair_status x86_lift_bit_test(
         status = xair_build_binary(state->module, state->block, XAIR_OP_AND, xair_type_i(bits), value, bit_mask, "btr", &result);
     }
     if (status != XAIR_OK) return status;
+    if (inst->operands[0].kind == XAIR_X86_OPERAND_MEMORY) {
+        xair_value_id next_memory;
+        status = xair_build_store(state->module, state->block, memory, address, result, XAIR_ENDIAN_LE,
+            "bit_store", &next_memory);
+        if (status == XAIR_OK) { state->memory = next_memory; state->result->memory_out = next_memory; state->has_memory = 1; }
+        return status;
+    }
+    return x86_write_operand(state, &inst->operands[0], next_pc, result);
+}
+
+static xair_x86_register x86_gpr_alias(xair_x86_reg parent, uint16_t width, uint16_t bit_offset) {
+    xair_x86_register reg;
+    memset(&reg, 0, sizeof(reg));
+    reg.reg_class = XAIR_X86_REG_CLASS_GPR;
+    reg.parent = parent;
+    reg.width = width;
+    reg.bit_offset = bit_offset;
+    return reg;
+}
+
+static xair_status x86_set_multiply_flags(
+    x86_lift_state *state, xair_value_id overflow, uint32_t undefined_mask) {
+    xair_status status;
+    state->flag_values[X86_FLAG_CF] = overflow;
+    state->flag_values[X86_FLAG_OF] = overflow;
+    state->have_flag[X86_FLAG_CF] = 1;
+    state->have_flag[X86_FLAG_OF] = 1;
+    status = x86_mark_undefined_flags(state, undefined_mask & ~((1u << 0) | (1u << 11)));
+    return status;
+}
+
+static xair_status x86_emit_atomic_barrier(x86_lift_state *state, const char *semantic_id);
+
+static xair_status x86_lift_multiply(
+    x86_lift_state *state, const xair_x86_decoded_inst *inst, uint64_t next_pc) {
+    const int is_signed = inst->mnemonic == XAIR_X86_MNEMONIC_IMUL;
+    const xair_x86_operand *left_operand = NULL;
+    const xair_x86_operand *right_operand = NULL;
+    xair_value_id left, right, wide_left, wide_right, product, low, reconstructed, overflow;
+    xair_value_id high = XAIR_INVALID_ID, zero = XAIR_INVALID_ID;
+    uint16_t bits, wide_bits;
+    xair_status status;
+
+    if (inst->visible_operand_count == 0) return XAIR_ERR_UNSUPPORTED;
+    /* IMUL's immediate may be encoded as imm8 while the arithmetic width is
+     * defined by the destination. */
+    bits = inst->operands[0].size_bits;
+    if (bits == 0 || bits > 64) return XAIR_ERR_UNSUPPORTED;
+    wide_bits = (uint16_t)(bits * 2u);
+
+    if (inst->visible_operand_count == 1) {
+        xair_x86_register accumulator = x86_gpr_alias(XAIR_X86_RAX, bits, 0);
+        left_operand = &inst->operands[0];
+        status = x86_read_register(state, &accumulator, &left); if (status != XAIR_OK) return status;
+        status = x86_read_operand(state, left_operand, next_pc, &right); if (status != XAIR_OK) return status;
+    } else {
+        left_operand = inst->visible_operand_count == 2 ? &inst->operands[0] : &inst->operands[1];
+        right_operand = inst->visible_operand_count == 2 ? &inst->operands[1] : &inst->operands[2];
+        status = x86_read_operand(state, left_operand, next_pc, &left); if (status != XAIR_OK) return status;
+        status = x86_read_operand(state, right_operand, next_pc, &right); if (status != XAIR_OK) return status;
+    }
+    if (inst->visible_operand_count > 1) {
+        status = x86_resize_value(state, left, left_operand->size_bits, bits, is_signed, &left);
+        if (status != XAIR_OK) return status;
+        status = x86_resize_value(state, right, right_operand->size_bits, bits, is_signed, &right);
+        if (status != XAIR_OK) return status;
+    }
+    status = x86_resize_value(state, left, bits, wide_bits, is_signed, &wide_left); if (status != XAIR_OK) return status;
+    status = x86_resize_value(state, right, bits, wide_bits, is_signed, &wide_right); if (status != XAIR_OK) return status;
+    status = xair_build_binary(state->module, state->block, XAIR_OP_MUL, xair_type_i(wide_bits),
+        wide_left, wide_right, is_signed ? "imul_wide" : "mul_wide", &product); if (status != XAIR_OK) return status;
+    status = x86_resize_value(state, product, wide_bits, bits, 0, &low); if (status != XAIR_OK) return status;
+    if (is_signed) {
+        status = x86_resize_value(state, low, bits, wide_bits, 1, &reconstructed); if (status != XAIR_OK) return status;
+        status = xair_build_binary(state->module, state->block, XAIR_OP_NE, xair_type_i(1), product,
+            reconstructed, "imul_overflow", &overflow); if (status != XAIR_OK) return status;
+    } else {
+        status = xair_build_extract(state->module, state->block, xair_type_i(bits), product, bits,
+            "mul_high", &high); if (status != XAIR_OK) return status;
+        status = xair_build_const_u64(state->module, state->block, xair_type_i(bits), 0, "zero", &zero);
+        if (status != XAIR_OK) return status;
+        status = xair_build_binary(state->module, state->block, XAIR_OP_NE, xair_type_i(1), high, zero,
+            "mul_overflow", &overflow); if (status != XAIR_OK) return status;
+    }
+    status = x86_set_multiply_flags(state, overflow, inst->flags_undefined); if (status != XAIR_OK) return status;
+
+    if (inst->visible_operand_count > 1) {
+        return x86_write_operand(state, &inst->operands[0], next_pc, low);
+    }
+    if (bits == 8) {
+        xair_x86_register ax = x86_gpr_alias(XAIR_X86_RAX, 16, 0);
+        return x86_write_register(state, &ax, product);
+    }
+    if (high == XAIR_INVALID_ID) {
+        status = xair_build_extract(state->module, state->block, xair_type_i(bits), product, bits,
+            "multiply_high", &high); if (status != XAIR_OK) return status;
+    }
+    {
+        xair_x86_register accumulator = x86_gpr_alias(XAIR_X86_RAX, bits, 0);
+        xair_x86_register extension = x86_gpr_alias(XAIR_X86_RDX, bits, 0);
+        status = x86_write_register(state, &accumulator, low); if (status != XAIR_OK) return status;
+        return x86_write_register(state, &extension, high);
+    }
+}
+
+static xair_status x86_lift_divide(
+    x86_lift_state *state, const xair_x86_decoded_inst *inst, uint64_t next_pc) {
+    const int is_signed = inst->mnemonic == XAIR_X86_MNEMONIC_IDIV;
+    xair_x86_register accumulator, extension;
+    xair_value_id low, high, dividend, divisor, results[2], inputs[2];
+    xair_type result_types[2];
+    const char *result_names[2] = { "quotient", "remainder" };
+    xair_op_attributes attributes;
+    xair_op_spec_v3 spec;
+    uint16_t bits;
+    xair_status status;
+    if (inst->visible_operand_count < 1) return XAIR_ERR_UNSUPPORTED;
+    bits = inst->operands[0].size_bits;
+    if (bits == 0 || bits > 64) return XAIR_ERR_UNSUPPORTED;
+    accumulator = x86_gpr_alias(XAIR_X86_RAX, bits, 0);
+    if (bits == 8) {
+        xair_x86_register ax = x86_gpr_alias(XAIR_X86_RAX, 16, 0);
+        status = x86_read_register(state, &ax, &dividend); if (status != XAIR_OK) return status;
+    } else {
+        extension = x86_gpr_alias(XAIR_X86_RDX, bits, 0);
+        status = x86_read_register(state, &accumulator, &low); if (status != XAIR_OK) return status;
+        status = x86_read_register(state, &extension, &high); if (status != XAIR_OK) return status;
+        status = xair_build_binary(state->module, state->block, XAIR_OP_CONCAT, xair_type_i((uint16_t)(bits * 2u)),
+            high, low, "dividend", &dividend); if (status != XAIR_OK) return status;
+    }
+    status = x86_read_operand(state, &inst->operands[0], next_pc, &divisor); if (status != XAIR_OK) return status;
+    inputs[0] = dividend; inputs[1] = divisor;
+    result_types[0] = xair_type_i(bits); result_types[1] = xair_type_i(bits);
+    memset(&attributes, 0, sizeof(attributes)); memset(&spec, 0, sizeof(spec));
+    attributes.kind = XAIR_ATTR_INTRINSIC;
+    attributes.effects = XAIR_EFFECT_MAY_FAULT;
+    attributes.width_bits = bits;
+    attributes.confidence = XAIR_CONFIDENCE_EXACT;
+    attributes.semantic_id = is_signed ? "x86.idiv" : "x86.div";
+    spec.opcode = XAIR_OP_INTRINSIC; spec.inputs = inputs; spec.input_count = 2;
+    spec.result_types = result_types; spec.result_names = result_names; spec.result_count = 2;
+    spec.attributes = &attributes; spec.source = XAIR_INVALID_SOURCE_ID;
+    status = xair_build_op_v3(state->module, state->block, &spec, results); if (status != XAIR_OK) return status;
+    if (bits == 8) {
+        xair_x86_register al = accumulator, ah = x86_gpr_alias(XAIR_X86_RAX, 8, 8);
+        status = x86_write_register(state, &al, results[0]); if (status != XAIR_OK) return status;
+        status = x86_write_register(state, &ah, results[1]); if (status != XAIR_OK) return status;
+    } else {
+        status = x86_write_register(state, &accumulator, results[0]); if (status != XAIR_OK) return status;
+        status = x86_write_register(state, &extension, results[1]); if (status != XAIR_OK) return status;
+    }
+    return x86_mark_undefined_flags(state, inst->flags_undefined);
+}
+
+static xair_status x86_lift_cmpxchg(
+    x86_lift_state *state, const xair_x86_decoded_inst *inst, uint64_t next_pc) {
+    xair_x86_register accumulator;
+    xair_value_id acc, destination, source, flags, equal, next_destination, next_accumulator;
+    uint16_t bits;
+    xair_status status;
+    if (inst->visible_operand_count < 2) return XAIR_ERR_UNSUPPORTED;
+    bits = inst->operands[0].size_bits;
+    if (bits == 0 || bits > 64 || inst->operands[1].size_bits != bits) return XAIR_ERR_UNSUPPORTED;
+    accumulator = x86_gpr_alias(XAIR_X86_RAX, bits, 0);
+    if ((inst->attributes & XAIR_X86_ATTR_LOCK) != 0) {
+        status = x86_emit_atomic_barrier(state, "x86.lock.begin"); if (status != XAIR_OK) return status;
+    }
+    status = x86_read_register(state, &accumulator, &acc); if (status != XAIR_OK) return status;
+    status = x86_read_operand(state, &inst->operands[0], next_pc, &destination); if (status != XAIR_OK) return status;
+    status = x86_read_operand(state, &inst->operands[1], next_pc, &source); if (status != XAIR_OK) return status;
+    status = xair_build_binary(state->module, state->block, XAIR_OP_FLAGS_SUB, xair_type_flags(6), acc,
+        destination, "cmpxchg_flags", &flags); if (status != XAIR_OK) return status;
+    status = x86_set_zf_from_flags(state, flags); if (status != XAIR_OK) return status;
+    status = xair_build_binary(state->module, state->block, XAIR_OP_EQ, xair_type_i(1), acc, destination,
+        "cmpxchg_equal", &equal); if (status != XAIR_OK) return status;
+    status = xair_build_select(state->module, state->block, equal, source, destination,
+        "cmpxchg_destination", &next_destination); if (status != XAIR_OK) return status;
+    status = xair_build_select(state->module, state->block, equal, acc, destination,
+        "cmpxchg_accumulator", &next_accumulator); if (status != XAIR_OK) return status;
+    status = x86_write_operand(state, &inst->operands[0], next_pc, next_destination); if (status != XAIR_OK) return status;
+    status = x86_write_register(state, &accumulator, next_accumulator); if (status != XAIR_OK) return status;
+    if ((inst->attributes & XAIR_X86_ATTR_LOCK) != 0)
+        return x86_emit_atomic_barrier(state, "x86.lock.end");
+    return XAIR_OK;
+}
+
+static xair_status x86_emit_atomic_barrier(x86_lift_state *state, const char *semantic_id) {
+    xair_op_attributes attributes;
+    xair_op_spec_v3 spec;
+    memset(&attributes, 0, sizeof(attributes));
+    memset(&spec, 0, sizeof(spec));
+    attributes.kind = XAIR_ATTR_INTRINSIC;
+    attributes.effects = XAIR_EFFECT_ATOMIC | XAIR_EFFECT_BARRIER;
+    attributes.confidence = XAIR_CONFIDENCE_EXACT;
+    attributes.semantic_id = semantic_id;
+    spec.opcode = XAIR_OP_MEMORY_BARRIER;
+    spec.attributes = &attributes;
+    spec.source = XAIR_INVALID_SOURCE_ID;
+    return xair_build_op_v3(state->module, state->block, &spec, NULL);
+}
+
+static xair_status x86_lift_xadd(
+    x86_lift_state *state, const xair_x86_decoded_inst *inst, uint64_t next_pc) {
+    xair_value_id destination, source, result, flags;
+    uint16_t bits;
+    xair_status status;
+    if (inst->visible_operand_count < 2) return XAIR_ERR_UNSUPPORTED;
+    bits = inst->operands[0].size_bits;
+    if (bits == 0 || bits > 64 || inst->operands[1].size_bits != bits) return XAIR_ERR_UNSUPPORTED;
+    if ((inst->attributes & XAIR_X86_ATTR_LOCK) != 0) {
+        status = x86_emit_atomic_barrier(state, "x86.lock.begin"); if (status != XAIR_OK) return status;
+    }
+    status = x86_read_operand(state, &inst->operands[0], next_pc, &destination); if (status != XAIR_OK) return status;
+    status = x86_read_operand(state, &inst->operands[1], next_pc, &source); if (status != XAIR_OK) return status;
+    status = xair_build_binary(state->module, state->block, XAIR_OP_ADD, xair_type_i(bits), destination,
+        source, "xadd", &result); if (status != XAIR_OK) return status;
+    status = xair_build_binary(state->module, state->block, XAIR_OP_FLAGS_ADD, xair_type_flags(6), destination,
+        source, "xadd_flags", &flags); if (status != XAIR_OK) return status;
+    status = x86_set_zf_from_flags(state, flags); if (status != XAIR_OK) return status;
+    status = x86_write_operand(state, &inst->operands[1], next_pc, destination); if (status != XAIR_OK) return status;
+    status = x86_write_operand(state, &inst->operands[0], next_pc, result); if (status != XAIR_OK) return status;
+    if ((inst->attributes & XAIR_X86_ATTR_LOCK) != 0)
+        return x86_emit_atomic_barrier(state, "x86.lock.end");
+    return XAIR_OK;
+}
+
+static xair_status x86_lift_vector_binary(
+    x86_lift_state *state, const xair_x86_decoded_inst *inst, uint64_t next_pc, xair_opcode opcode) {
+    xair_value_id left, right, result;
+    xair_status status;
+    if (inst->visible_operand_count < 2 || inst->operands[0].size_bits != 128 ||
+        inst->operands[1].size_bits != 128) return XAIR_ERR_UNSUPPORTED;
+    status = x86_read_operand(state, &inst->operands[0], next_pc, &left); if (status != XAIR_OK) return status;
+    status = x86_read_operand(state, &inst->operands[1], next_pc, &right); if (status != XAIR_OK) return status;
+    status = xair_build_binary(state->module, state->block, opcode, xair_type_i(128), left, right,
+        "vector_value", &result); if (status != XAIR_OK) return status;
     return x86_write_operand(state, &inst->operands[0], next_pc, result);
 }
 
@@ -1673,6 +2100,38 @@ static xair_status x86_lift_one(x86_lift_state *state, int *out_done) {
     case XAIR_X86_MNEMONIC_BSWAP:
         status = x86_lift_bswap(state, &inst, next_pc);
         break;
+    case XAIR_X86_MNEMONIC_MUL:
+    case XAIR_X86_MNEMONIC_IMUL:
+        status = x86_lift_multiply(state, &inst, next_pc);
+        break;
+    case XAIR_X86_MNEMONIC_DIV:
+    case XAIR_X86_MNEMONIC_IDIV:
+        status = x86_lift_divide(state, &inst, next_pc);
+        break;
+    case XAIR_X86_MNEMONIC_CMPXCHG:
+        status = x86_lift_cmpxchg(state, &inst, next_pc);
+        break;
+    case XAIR_X86_MNEMONIC_XADD:
+        status = x86_lift_xadd(state, &inst, next_pc);
+        break;
+    case XAIR_X86_MNEMONIC_VECTOR_MOVE:
+        if (x86_has_wide_vector_operand(&inst)) {
+            status = x86_emit_opaque_instruction(state, &inst);
+        } else status = inst.visible_operand_count >= 2 && inst.operands[0].size_bits == 128 &&
+            inst.operands[1].size_bits == 128 ? x86_lift_mov_decoded(state, &inst, next_pc) :
+            x86_emit_modeled_instruction(state, &inst, 1);
+        break;
+    case XAIR_X86_MNEMONIC_VECTOR_XOR:
+        if (x86_has_wide_vector_operand(&inst)) status = x86_emit_opaque_instruction(state, &inst);
+        else {
+            status = x86_lift_vector_binary(state, &inst, next_pc, XAIR_OP_XOR);
+            if (status == XAIR_ERR_UNSUPPORTED) status = x86_emit_modeled_instruction(state, &inst, 1);
+        }
+        break;
+    case XAIR_X86_MNEMONIC_VECTOR_COMPARE:
+        status = x86_has_wide_vector_operand(&inst) ? x86_emit_opaque_instruction(state, &inst) :
+            x86_emit_modeled_instruction(state, &inst, 1);
+        break;
     case XAIR_X86_MNEMONIC_PUSH:
         status = x86_lift_push_decoded(state, &inst);
         break;
@@ -1708,7 +2167,10 @@ static xair_status x86_lift_one(x86_lift_state *state, int *out_done) {
     case XAIR_X86_MNEMONIC_CALL: {
         int64_t rel;
         if (!x86_get_imm_operand(&inst, 0, &rel)) {
-            status = x86_emit_opaque_instruction(state, &inst);
+            xair_value_id target;
+            if (inst.visible_operand_count == 0) return XAIR_ERR_UNSUPPORTED;
+            status = x86_read_operand(state, &inst.operands[0], next_pc, &target);
+            if (status == XAIR_OK) status = x86_lift_indirect_call(state, target);
             break;
         }
         status = x86_lift_direct_call(state, x86_add_i64(next_pc, rel));
@@ -1810,6 +2272,7 @@ static xair_status lift_x86_basic_block(
     for (i = 0; i < XAIR_X86_REG_COUNT; ++i) {
         state.regs[i] = XAIR_INVALID_ID;
     }
+    for (i = 0; i < XAIR_LIFT_MAX_VECTOR_OUTPUTS; ++i) state.vectors[i] = XAIR_INVALID_ID;
     state.module = module;
     state.image = image;
     state.result = out_result;

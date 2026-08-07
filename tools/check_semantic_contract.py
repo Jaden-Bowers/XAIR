@@ -80,6 +80,8 @@ def main() -> int:
             fail(f"{row['mnemonic']}: invalid current status {row['current_status']!r}")
         if row["tier"] in {"0", "1"} and row["disposition"] != "exact":
             fail(f"{row['mnemonic']}: Tier {row['tier']} must target exact semantics")
+        if row["tier"] in {"0", "1"} and row["current_status"] != "exact":
+            fail(f"{row['mnemonic']}: Phase 3 requires completed exact Tier {row['tier']} semantics")
         if row["current_status"] != "unsupported" and not row["semantic_tests"]:
             fail(f"{row['mnemonic']}: implemented semantics require test references")
         for reference in filter(None, row["semantic_tests"].split(";")):

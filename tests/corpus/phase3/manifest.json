@@ -1,0 +1,42 @@
+{
+  "schema": "xair-phase3-corpus-v1",
+  "approved": true,
+  "generator": "generate_corpus.py",
+  "fixtures": [
+    {
+      "file": "compiler-prologue.pe64",
+      "sha256": "342018f170b3cc8da3f436ba7074b1d9228a52c1e6ce7097bd3b189ff6e57a18",
+      "code_size": 29,
+      "format": "PE32+",
+      "packed": false
+    },
+    {
+      "file": "scalar-arithmetic.pe64",
+      "sha256": "4159dff5a2994c21c44a841e81efab699735762936367466cae657df686b8747",
+      "code_size": 76,
+      "format": "PE32+",
+      "packed": false
+    },
+    {
+      "file": "control-flow.pe64",
+      "sha256": "e4ccd25419a365a2bf5dfb6de920c9c71757aa83291b32879d5387cb8272d5b3",
+      "code_size": 24,
+      "format": "PE32+",
+      "packed": false
+    },
+    {
+      "file": "memory-atomic.pe64",
+      "sha256": "c7bebbbfc930e0a270c8f2f7dbf9d0cb1b389a1efb217ca71507c70f704a3eca",
+      "code_size": 58,
+      "format": "PE32+",
+      "packed": false
+    },
+    {
+      "file": "sse-string.pe64",
+      "sha256": "3ee623cf50e14e8a475d0d80d6051abd36f2715afaf4d96d6219bbfdd15bdb98",
+      "code_size": 27,
+      "format": "PE32+",
+      "packed": false
+    }
+  ]
+}

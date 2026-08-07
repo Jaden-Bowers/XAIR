@@ -173,6 +173,22 @@ static xair_value_id input_reg_value(const xair_lift_result *result, xair_x86_re
     return XAIR_INVALID_ID;
 }
 
+static xair_value_id output_flag_value(const xair_lift_result *result, uint8_t bit) {
+    size_t i;
+    for (i = 0; i < result->output_flag_count; ++i)
+        if (result->output_flags[i].bit == bit) return result->output_flags[i].value;
+    assert(0 && "output flag not found");
+    return XAIR_INVALID_ID;
+}
+
+static xair_value_id input_vector_value(const xair_lift_result *result, uint16_t index) {
+    size_t i;
+    for (i = 0; i < result->input_vector_count; ++i)
+        if (result->input_vectors[i].index == index) return result->input_vectors[i].value;
+    assert(0 && "input vector not found");
+    return XAIR_INVALID_ID;
+}
+
 static const char *expected_default_decoder_name(void) {
 #if XAIR_HAVE_ZYDIS
     return "zydis";
@@ -1030,6 +1046,210 @@ static void test_decoder_fuzz_15_byte_sequences_do_not_crash(void) {
 #endif
 }
 
+static void test_multiply_forms_execute(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t bytes[] = {
+        0x48,0xb8,0x03,0,0,0,0,0,0,0, 0x48,0xbb,0x05,0,0,0,0,0,0,0,
+        0x48,0xf7,0xe3, 0xc3
+    };
+    static const uint8_t imm8_bytes[] = {0x48,0x6b,0xc0,0x28,0xc3};
+    xair_module *module = NULL; xair_exec_state *state = NULL; xair_exec_result exec;
+    xair_image image; xair_lift_options options; xair_lift_result lift;
+    size_t rax_index, rdx_index, cf_index;
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x7000));
+    memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+    require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    rax_index = return_index_for_value(&lift, output_reg_value(&lift, XAIR_X86_RAX));
+    rdx_index = return_index_for_value(&lift, output_reg_value(&lift, XAIR_X86_RDX));
+    cf_index = return_index_for_value(&lift, output_flag_value(&lift, 0));
+    require_ok(xair_exec_state_create(module, &state)); require_ok(xair_exec_run(module, lift.block, state, 64, &exec));
+    assert(exec.returns[rax_index].lo == 15 && exec.returns[rdx_index].lo == 0 && exec.returns[cf_index].lo == 0);
+    xair_exec_state_destroy(state); xair_module_destroy(module);
+
+    module = NULL; state = NULL;
+    require_ok(xair_image_init(&image, imm8_bytes, sizeof(imm8_bytes), 0x7020));
+    options.address = image.base;
+    require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_set_param(state, input_reg_value(&lift, XAIR_X86_RAX), xair_exec_i(64, 3)));
+    require_ok(xair_exec_run(module, lift.block, state, 64, &exec));
+    require_ok(xair_exec_get_value(state, output_reg_value(&lift, XAIR_X86_RAX), &exec.returns[0]));
+    assert(exec.returns[0].lo == 120);
+    xair_exec_state_destroy(state); xair_module_destroy(module);
+#endif
+}
+
+static void test_cmpxchg_value_and_flags(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t bytes[] = {
+        0xb8,5,0,0,0, 0xbb,5,0,0,0, 0xb9,9,0,0,0, 0x0f,0xb1,0xcb, 0xc3
+    };
+    xair_module *module = NULL; xair_exec_state *state = NULL; xair_exec_result exec;
+    xair_image image; xair_lift_options options; xair_lift_result lift;
+    size_t rax_index, rbx_index, zf_index;
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x7100));
+    memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+    require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    rax_index = return_index_for_value(&lift, output_reg_value(&lift, XAIR_X86_RAX));
+    rbx_index = return_index_for_value(&lift, output_reg_value(&lift, XAIR_X86_RBX));
+    zf_index = return_index_for_value(&lift, output_flag_value(&lift, 3));
+    require_ok(xair_exec_state_create(module, &state)); require_ok(xair_exec_run(module, lift.block, state, 64, &exec));
+    assert(exec.returns[rax_index].lo == 5 && exec.returns[rbx_index].lo == 9 && exec.returns[zf_index].lo == 1);
+    xair_exec_state_destroy(state); xair_module_destroy(module);
+#endif
+}
+
+static void test_memory_bit_address_crosses_units(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t bytes[] = {
+        0x48,0xb8,0,0x10,0,0,0,0,0,0, 0xb9,35,0,0,0, 0x0f,0xab,0x08, 0xc3
+    };
+    uint8_t memory[8] = {0}, observed[8] = {0};
+    xair_module *module = NULL; xair_exec_state *state = NULL; xair_exec_result exec;
+    xair_image image; xair_lift_options options; xair_lift_result lift;
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x7200));
+    memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+    require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_set_param(state, lift.memory_in, xair_exec_mem(0, 64)));
+    require_ok(xair_exec_store_bytes(state, 0, 0x1000, memory, sizeof(memory)));
+    require_ok(xair_exec_run(module, lift.block, state, 64, &exec));
+    require_ok(xair_exec_load_bytes(state, 0, 0x1000, observed, sizeof(observed)));
+    assert(observed[4] == 8);
+    xair_exec_state_destroy(state); xair_module_destroy(module);
+#endif
+}
+
+static void test_divide_intrinsics_capture_fault_and_outputs(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t bytes[] = {0x48,0xf7,0xf3,0xc3};
+    static const uint8_t signed_bytes[] = {0x48,0xf7,0xfb,0xc3};
+    xair_module *module = NULL; xair_image image; xair_lift_options options; xair_lift_result lift;
+    xair_exec_state *state = NULL; xair_exec_result exec; xair_exec_value quotient, remainder;
+    size_t i; int found = 0;
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x7300));
+    memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+    require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    for (i = 0; i < xair_module_op_count(module); ++i) {
+        xair_op_view op; xair_op_attributes attributes;
+        require_ok(xair_module_get_op(module, (xair_op_id)i, &op));
+        if (op.opcode != XAIR_OP_INTRINSIC) continue;
+        require_ok(xair_op_attributes_get(module, (xair_op_id)i, &attributes));
+        assert((attributes.effects & XAIR_EFFECT_MAY_FAULT) != 0);
+        assert(strcmp(attributes.semantic_id, "x86.div") == 0);
+        found = 1;
+    }
+    assert(found && lift.output_reg_count >= 2);
+    require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_set_param(state, input_reg_value(&lift, XAIR_X86_RAX), xair_exec_i(64, 10)));
+    require_ok(xair_exec_set_param(state, input_reg_value(&lift, XAIR_X86_RDX), xair_exec_i(64, 0)));
+    require_ok(xair_exec_set_param(state, input_reg_value(&lift, XAIR_X86_RBX), xair_exec_i(64, 2)));
+    require_ok(xair_exec_run(module, lift.block, state, 64, &exec));
+    if (exec.kind != XAIR_EXEC_HALTED_RETURN) fprintf(stderr, "divide-kind=%u code=%u\n", (unsigned)exec.kind, exec.code);
+    assert(exec.kind == XAIR_EXEC_HALTED_RETURN);
+    require_ok(xair_exec_get_value(state, output_reg_value(&lift, XAIR_X86_RAX), &quotient));
+    require_ok(xair_exec_get_value(state, output_reg_value(&lift, XAIR_X86_RDX), &remainder));
+    assert(quotient.lo == 5 && remainder.lo == 0); xair_exec_state_destroy(state);
+    require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_set_param(state, input_reg_value(&lift, XAIR_X86_RAX), xair_exec_i(64, 10)));
+    require_ok(xair_exec_set_param(state, input_reg_value(&lift, XAIR_X86_RDX), xair_exec_i(64, 0)));
+    require_ok(xair_exec_set_param(state, input_reg_value(&lift, XAIR_X86_RBX), xair_exec_i(64, 0)));
+    require_ok(xair_exec_run(module, lift.block, state, 64, &exec)); assert(exec.kind == XAIR_EXEC_HALTED_FAULT);
+    xair_exec_state_destroy(state);
+    xair_module_destroy(module);
+
+    module = NULL; state = NULL; found = 0;
+    require_ok(xair_image_init(&image, signed_bytes, sizeof(signed_bytes), 0x7310));
+    options.address = image.base;
+    require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    for (i = 0; i < xair_module_op_count(module); ++i) {
+        xair_op_view op; xair_op_attributes attributes;
+        require_ok(xair_module_get_op(module, (xair_op_id)i, &op));
+        if (op.opcode != XAIR_OP_INTRINSIC) continue;
+        require_ok(xair_op_attributes_get(module, (xair_op_id)i, &attributes));
+        if (strcmp(attributes.semantic_id, "x86.idiv") == 0) found = 1;
+    }
+    assert(found);
+    require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_set_param(state, input_reg_value(&lift, XAIR_X86_RAX), xair_exec_i(64, UINT64_C(0xfffffffffffffff6))));
+    require_ok(xair_exec_set_param(state, input_reg_value(&lift, XAIR_X86_RDX), xair_exec_i(64, UINT64_MAX)));
+    require_ok(xair_exec_set_param(state, input_reg_value(&lift, XAIR_X86_RBX), xair_exec_i(64, 2)));
+    require_ok(xair_exec_run(module, lift.block, state, 64, &exec)); assert(exec.kind == XAIR_EXEC_HALTED_RETURN);
+    require_ok(xair_exec_get_value(state, output_reg_value(&lift, XAIR_X86_RAX), &quotient));
+    require_ok(xair_exec_get_value(state, output_reg_value(&lift, XAIR_X86_RDX), &remainder));
+    assert(quotient.lo == UINT64_C(0xfffffffffffffffb) && remainder.lo == 0);
+    xair_exec_state_destroy(state); state = NULL;
+
+    require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_set_param(state, input_reg_value(&lift, XAIR_X86_RAX), xair_exec_i(64, 0)));
+    require_ok(xair_exec_set_param(state, input_reg_value(&lift, XAIR_X86_RDX), xair_exec_i(64, 1)));
+    require_ok(xair_exec_set_param(state, input_reg_value(&lift, XAIR_X86_RBX), xair_exec_i(64, 1)));
+    require_ok(xair_exec_run(module, lift.block, state, 64, &exec)); assert(exec.kind == XAIR_EXEC_HALTED_FAULT);
+    xair_exec_state_destroy(state);
+    xair_module_destroy(module);
+#endif
+}
+
+static void test_rep_string_intrinsic_contract(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t bytes[] = {0xf3,0xa4,0xc3};
+    xair_module *module = NULL; xair_image image; xair_lift_options options; xair_lift_result lift;
+    size_t i; int found = 0;
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x7400));
+    memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+    require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    for (i = 0; i < xair_module_op_count(module); ++i) {
+        xair_op_view op; xair_op_attributes attributes;
+        require_ok(xair_module_get_op(module, (xair_op_id)i, &op));
+        if (op.opcode != XAIR_OP_INTRINSIC) continue;
+        require_ok(xair_op_attributes_get(module, (xair_op_id)i, &attributes));
+        assert(strcmp(attributes.semantic_id, "x86.intrinsic.string") == 0);
+        assert((attributes.effects & (XAIR_EFFECT_READ_MEMORY | XAIR_EFFECT_WRITE_MEMORY)) != 0);
+        found = 1;
+    }
+    assert(found); xair_module_destroy(module);
+#endif
+}
+
+static void test_sse_value_contract(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t bytes[] = {0x0f,0x57,0xc1,0xc3};
+    xair_module *module = NULL; xair_exec_state *state = NULL; xair_exec_result exec;
+    xair_image image; xair_lift_options options; xair_lift_result lift; xair_exec_value a, b;
+    size_t out_index;
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x7500));
+    memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+    require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    assert(lift.input_vector_count == 2 && lift.output_vector_count == 1);
+    memset(&a, 0, sizeof(a)); memset(&b, 0, sizeof(b)); a.type = b.type = xair_type_i(128);
+    a.lo = UINT64_C(0xaaaaaaaaaaaaaaaa); a.hi = UINT64_C(0x5555555555555555);
+    b.lo = UINT64_C(0xffff0000ffff0000); b.hi = UINT64_C(0x0000ffff0000ffff);
+    out_index = return_index_for_value(&lift, lift.output_vectors[0].value);
+    require_ok(xair_exec_state_create(module, &state));
+    require_ok(xair_exec_set_param(state, input_vector_value(&lift, 0), a));
+    require_ok(xair_exec_set_param(state, input_vector_value(&lift, 1), b));
+    require_ok(xair_exec_run(module, lift.block, state, 32, &exec));
+    assert(exec.returns[out_index].lo == (a.lo ^ b.lo) && exec.returns[out_index].hi == (a.hi ^ b.hi));
+    xair_exec_state_destroy(state); xair_module_destroy(module);
+#endif
+}
+
+static void test_atomic_xadd_contract(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t bytes[] = {0xf0,0x0f,0xc1,0x08,0xc3};
+    xair_module *module = NULL; xair_image image; xair_lift_options options; xair_lift_result lift;
+    size_t i, barriers = 0;
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x7600));
+    memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+    require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    for (i = 0; i < xair_module_op_count(module); ++i) {
+        xair_op_view op; require_ok(xair_module_get_op(module, (xair_op_id)i, &op));
+        if (op.opcode == XAIR_OP_MEMORY_BARRIER) ++barriers;
+    }
+    assert(barriers == 2); xair_module_destroy(module);
+#endif
+}
+
 static void test_generated_scalar_differential_50000_cases(void) {
 #if XAIR_HAVE_ZYDIS
     static const uint8_t opcodes[] = {0x05, 0x2d, 0x25, 0x0d, 0x35};
@@ -1086,6 +1306,13 @@ int main(void) {
     test_shift_mask_flags_setcc_and_bit_count_execute();
     test_pushf_popf_restore_condition_flags();
     test_loopne_has_counter_and_flag_semantics();
+    test_multiply_forms_execute();
+    test_cmpxchg_value_and_flags();
+    test_memory_bit_address_crosses_units();
+    test_divide_intrinsics_capture_fault_and_outputs();
+    test_rep_string_intrinsic_contract();
+    test_sse_value_contract();
+    test_atomic_xadd_contract();
     test_decoder_fuzz_15_byte_sequences_do_not_crash();
     test_generated_scalar_differential_50000_cases();
     test_binary_loader_reads_elf_dynamic_init_metadata();

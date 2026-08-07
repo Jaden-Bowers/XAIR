@@ -13,4 +13,4 @@ Columns:
 
 The file is generated deterministically by `tools/generate_instruction_support.py`. Tier 0/1 rows require exact v1 semantics; Tier 2/3 rows default to opaque. The generator contains the reviewed tier and implementation overrides, so changes to instruction support update both the policy source and generated CSV. `tools/check_semantic_contract.py` validates the artifact and writes a JSON coverage report suitable for CI publication.
 
-The current Phase 3 decoder, register, flag, and differential-test boundary is documented in [x86-frontend-v1.md](x86-frontend-v1.md). Rows remain `partial` or `unsupported` until every release-required form satisfies that boundary; safe opaque retention alone is not reported as exact support.
+The completed Phase 3 decoder, register, flag, corpus, and differential-test boundary is documented in [x86-frontend-v1.md](x86-frontend-v1.md). The contract check fails if any Tier 0/Tier 1 row is not `exact`; safe opaque retention alone is never reported as exact support.

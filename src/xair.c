@@ -860,6 +860,7 @@ const char *xair_status_name(xair_status status) {
     case XAIR_ERR_INTERNAL: return "internal invariant failure";
     case XAIR_ERR_UNKNOWN_VALUE_REQUIRED: return "unknown value required";
     case XAIR_ERR_SCHEMA_MISMATCH: return "serialization schema mismatch";
+    case XAIR_ERR_EXEC_FAULT: return "execution fault";
     default:
         return "unknown status";
     }
@@ -4329,6 +4330,64 @@ static void exec_wide_udivrem(xair_exec_value lhs, xair_exec_value rhs,
     *quotient = q; *remainder = r;
 }
 
+static int exec_value_is_zero(xair_exec_value value) {
+    return value.lo == 0 && value.hi == 0;
+}
+
+static xair_status exec_x86_div_intrinsic(xair_exec_state *state, const xair_op_rec *op,
+    const xair_op_attributes *attributes) {
+    const int is_signed = strcmp(attributes->semantic_id, "x86.idiv") == 0;
+    const uint16_t bits = attributes->width_bits;
+    const uint16_t wide_bits = (uint16_t)(bits * 2u);
+    const xair_value_id *inputs;
+    xair_exec_value dividend, divisor, wide_divisor, quotient, remainder;
+    xair_exec_value left_mag, right_mag;
+    xair_type wide_type = xair_type_i(wide_bits), result_type = xair_type_i(bits);
+    int dividend_negative = 0, divisor_negative = 0, overflow = 0;
+    uint64_t sign;
+    xair_status status;
+    if (bits == 0 || bits > 64 || op->input_count != 2 || op->result_count != 2) return XAIR_ERR_BAD_ARG;
+    inputs = &state->module->op_inputs[op->input_offset];
+    status = exec_read_value(state, inputs[0], &dividend); if (status != XAIR_OK) return status;
+    status = exec_read_value(state, inputs[1], &divisor); if (status != XAIR_OK) return status;
+    if (exec_value_is_zero(divisor)) return XAIR_ERR_EXEC_FAULT;
+    wide_divisor = exec_value_make(wide_type, divisor.lo, 0);
+    if (is_signed) {
+        uint64_t divisor_sign = sign_bit_for_bits(bits);
+        if ((divisor.lo & divisor_sign) != 0) {
+            wide_divisor.lo |= bits < 64 ? ~mask_for_bits(bits) : 0;
+            if (wide_bits > 64) wide_divisor.hi = UINT64_MAX;
+        }
+        sign = wide_bits <= 64 ? sign_bit_for_bits(wide_bits) : UINT64_C(1) << (wide_bits - 65u);
+        dividend_negative = wide_bits <= 64 ? (dividend.lo & sign) != 0 : (dividend.hi & sign) != 0;
+        divisor_negative = wide_bits <= 64 ? (wide_divisor.lo & sign) != 0 : (wide_divisor.hi & sign) != 0;
+    }
+    left_mag = is_signed && dividend_negative ? exec_wide_negate(dividend) : dividend;
+    right_mag = is_signed && divisor_negative ? exec_wide_negate(wide_divisor) : wide_divisor;
+    exec_wide_udivrem(left_mag, right_mag, &quotient, &remainder);
+    if (is_signed && dividend_negative != divisor_negative) quotient = exec_wide_negate(quotient);
+    if (is_signed && dividend_negative) remainder = exec_wide_negate(remainder);
+    if (!is_signed) {
+        overflow = bits == 64 ? quotient.hi != 0 : (quotient.lo & ~mask_for_bits(bits)) != 0;
+    } else {
+        uint64_t truncated = quotient.lo & mask_for_bits(bits);
+        uint64_t expected_lo = truncated;
+        uint64_t expected_hi = 0;
+        if ((truncated & sign_bit_for_bits(bits)) != 0) {
+            if (bits < 64) expected_lo |= ~mask_for_bits(bits);
+            if (wide_bits > 64) expected_hi = UINT64_MAX;
+        }
+        if (wide_bits <= 64) expected_lo &= mask_for_bits(wide_bits);
+        overflow = quotient.lo != expected_lo || quotient.hi != expected_hi;
+    }
+    if (overflow) return XAIR_ERR_EXEC_FAULT;
+    status = exec_define_value(state, state->module->op_results[op->result_offset],
+        exec_value_make(result_type, quotient.lo, 0));
+    if (status != XAIR_OK) return status;
+    return exec_define_value(state, state->module->op_results[op->result_offset + 1u],
+        exec_value_make(result_type, remainder.lo, 0));
+}
+
 static xair_status exec_wide_binary(
     xair_exec_state *state, const xair_op_rec *op, xair_type out,
     xair_exec_value lhs, xair_exec_value rhs) {
@@ -4421,7 +4480,7 @@ static xair_status exec_binary_op(
     uint64_t result;
     uint64_t shift;
 
-    if (lhs.type.bits > 64 || rhs.type.bits > 64)
+    if (lhs.type.bits > 64 || rhs.type.bits > 64 || out.bits > 64)
         return exec_wide_binary(state, op, out, lhs, rhs);
     if (!exec_scalar_u64_type(lhs.type)) return XAIR_ERR_UNSUPPORTED;
     mask = mask_for_bits(lhs.type.bits);
@@ -4693,6 +4752,13 @@ static xair_status exec_op(xair_exec_state *state, const xair_op_rec *op) {
     size_t i;
 
     if (op->opcode == XAIR_OP_MEMORY_BARRIER) return XAIR_OK;
+    if (op->opcode == XAIR_OP_INTRINSIC && op->attribute_offset != XAIR_INVALID_ATTRIBUTE_ID &&
+        op->attribute_offset < state->module->attribute_count) {
+        const xair_op_attributes *attributes = &state->module->attributes[op->attribute_offset].view;
+        if (attributes->semantic_id != NULL &&
+            (strcmp(attributes->semantic_id, "x86.div") == 0 || strcmp(attributes->semantic_id, "x86.idiv") == 0))
+            return exec_x86_div_intrinsic(state, op, attributes);
+    }
     if (op->opcode == XAIR_OP_UNKNOWN || op->opcode == XAIR_OP_UNDEF ||
         op->opcode == XAIR_OP_OPAQUE_PURE || op->opcode == XAIR_OP_OPAQUE_EFFECT ||
         op->opcode == XAIR_OP_CALL || op->opcode == XAIR_OP_INTRINSIC) {
@@ -4721,6 +4787,10 @@ static xair_status exec_op(xair_exec_state *state, const xair_op_rec *op) {
             return select_status;
         }
         select_status = exec_read_value(state, op->src[(condition.lo & 1u) != 0 ? 1 : 2], &selected);
+        if (select_status == XAIR_ERR_UNKNOWN_VALUE_REQUIRED) {
+            state->defined[op->dst] = 2u;
+            return XAIR_OK;
+        }
         if (select_status != XAIR_OK) {
             return select_status;
         }
@@ -4843,6 +4913,10 @@ xair_status xair_exec_run(
             }
             if (status == XAIR_ERR_UNKNOWN_VALUE_REQUIRED) {
                 exec_set_result(out_result, XAIR_EXEC_HALTED_UNKNOWN_VALUE_REQUIRED, current, (uint32_t)op->opcode);
+                return XAIR_OK;
+            }
+            if (status == XAIR_ERR_EXEC_FAULT) {
+                exec_set_result(out_result, XAIR_EXEC_HALTED_FAULT, current, 0u);
                 return XAIR_OK;
             }
             if (status != XAIR_OK) {

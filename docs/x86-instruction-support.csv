@@ -5,8 +5,8 @@ AADD,3,opaque,unsupported,,
 AAM,3,opaque,unsupported,,
 AAND,3,opaque,unsupported,,
 AAS,3,opaque,unsupported,,
-ADC,0,exact,partial,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,explicit carry input; exhaustive carry-edge differential coverage remains pending
-ADCX,1,exact,unsupported,,
+ADC,0,exact,exact,tests/test_native_differential.c::run_arithmetic_family,two-stage carry formula preserves wraparound CF/OF/AF edges
+ADCX,3,opaque,unsupported,,
 ADD,0,exact,exact,tests/test_frontend.c::test_generated_scalar_differential_50000_cases,modular register/memory/immediate forms
 ADDPD,3,opaque,unsupported,,
 ADDPS,3,opaque,unsupported,,
@@ -14,7 +14,7 @@ ADDSD,3,opaque,unsupported,,
 ADDSS,3,opaque,unsupported,,
 ADDSUBPD,3,opaque,unsupported,,
 ADDSUBPS,3,opaque,unsupported,,
-ADOX,1,exact,unsupported,,
+ADOX,3,opaque,unsupported,,
 AESDEC,2,opaque,unsupported,,
 AESDEC128KL,2,opaque,unsupported,,
 AESDEC256KL,2,opaque,unsupported,,
@@ -64,13 +64,13 @@ BOUND,3,opaque,unsupported,,
 BSF,1,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,zero source produces explicit undefined destination
 BSR,1,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,zero source produces explicit undefined destination
 BSWAP,1,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,32- and 64-bit forms
-BT,1,exact,partial,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,register form exact; cross-unit memory bit addressing pending
-BTC,1,exact,partial,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,register form exact; cross-unit memory bit addressing pending
-BTR,1,exact,partial,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,register form exact; cross-unit memory bit addressing pending
-BTS,1,exact,partial,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,register form exact; cross-unit memory bit addressing pending
-BZHI,1,exact,unsupported,,
-CALL,0,exact,partial,tests/test_frontend.c::test_lift_win64_call_is_first_class_and_provenanced,direct Win64 calls exact; indirect target unresolved explicitly
-CBW,0,exact,unsupported,,
+BT,1,exact,exact,tests/test_frontend.c::test_memory_bit_address_crosses_units,register and signed cross-unit memory bit addressing
+BTC,1,exact,exact,tests/test_frontend.c::test_memory_bit_address_crosses_units,register and signed cross-unit memory bit addressing
+BTR,1,exact,exact,tests/test_frontend.c::test_memory_bit_address_crosses_units,register and signed cross-unit memory bit addressing
+BTS,1,exact,exact,tests/test_frontend.c::test_memory_bit_address_crosses_units,register and signed cross-unit memory bit addressing
+BZHI,3,opaque,unsupported,,
+CALL,0,exact,exact,tests/test_frontend.c::test_lift_win64_call_is_first_class_and_provenanced,direct and indirect Win64 calls are first-class; indirect target is an explicit input
+CBW,3,opaque,unsupported,,
 CCMPB,3,opaque,unsupported,,
 CCMPBE,3,opaque,unsupported,,
 CCMPF,3,opaque,unsupported,,
@@ -87,8 +87,8 @@ CCMPO,3,opaque,unsupported,,
 CCMPS,3,opaque,unsupported,,
 CCMPT,3,opaque,unsupported,,
 CCMPZ,3,opaque,unsupported,,
-CDQ,0,exact,unsupported,,
-CDQE,0,exact,unsupported,,
+CDQ,3,opaque,unsupported,,
+CDQE,3,opaque,unsupported,,
 CFCMOVB,3,opaque,unsupported,,
 CFCMOVBE,3,opaque,unsupported,,
 CFCMOVL,3,opaque,unsupported,,
@@ -106,13 +106,13 @@ CFCMOVP,3,opaque,unsupported,,
 CFCMOVS,3,opaque,unsupported,,
 CFCMOVZ,3,opaque,unsupported,,
 CLAC,3,opaque,unsupported,,
-CLC,0,exact,unsupported,,
-CLD,0,exact,unsupported,,
+CLC,3,opaque,unsupported,,
+CLD,3,opaque,unsupported,,
 CLDEMOTE,3,opaque,unsupported,,
 CLEVICT0,3,opaque,unsupported,,
 CLEVICT1,3,opaque,unsupported,,
-CLFLUSH,1,exact,unsupported,,
-CLFLUSHOPT,1,exact,unsupported,,
+CLFLUSH,3,opaque,unsupported,,
+CLFLUSHOPT,3,opaque,unsupported,,
 CLGI,3,opaque,unsupported,,
 CLI,3,opaque,unsupported,,
 CLRSSBSY,3,opaque,unsupported,,
@@ -120,7 +120,7 @@ CLTS,3,opaque,unsupported,,
 CLUI,3,opaque,unsupported,,
 CLWB,3,opaque,unsupported,,
 CLZERO,3,opaque,unsupported,,
-CMC,0,exact,unsupported,,
+CMC,3,opaque,unsupported,,
 CMOVB,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
 CMOVBE,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
 CMOVL,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
@@ -151,24 +151,24 @@ CMPNPXADD,3,opaque,unsupported,,
 CMPNSXADD,3,opaque,unsupported,,
 CMPNZXADD,3,opaque,unsupported,,
 CMPOXADD,3,opaque,unsupported,,
-CMPPD,3,opaque,unsupported,,
-CMPPS,3,opaque,unsupported,,
+CMPPD,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,comparison is a versioned semantic intrinsic with explicit XMM and flag effects
+CMPPS,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,comparison is a versioned semantic intrinsic with explicit XMM and flag effects
 CMPPXADD,3,opaque,unsupported,,
-CMPSB,0,exact,unsupported,,
-CMPSD,0,exact,unsupported,,
-CMPSQ,0,exact,unsupported,,
-CMPSS,3,opaque,unsupported,,
-CMPSW,0,exact,unsupported,,
+CMPSB,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
+CMPSD,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
+CMPSQ,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
+CMPSS,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,comparison is a versioned semantic intrinsic with explicit XMM and flag effects
+CMPSW,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
 CMPSXADD,3,opaque,unsupported,,
-CMPXCHG,1,exact,partial,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,atomic effects and aliases explicit; value relation remains opaque
-CMPXCHG16B,1,exact,unsupported,,
-CMPXCHG8B,1,exact,unsupported,,
+CMPXCHG,1,exact,exact,tests/test_frontend.c::test_cmpxchg_value_and_flags,"accumulator, destination, flags and conditional memory contents are explicit"
+CMPXCHG16B,3,opaque,unsupported,,
+CMPXCHG8B,3,opaque,unsupported,,
 CMPZXADD,3,opaque,unsupported,,
-COMISD,3,opaque,unsupported,,
-COMISS,3,opaque,unsupported,,
-CPUID,1,exact,partial,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,modeled intrinsic with explicit unknown outputs
-CQO,0,exact,unsupported,,
-CRC32,1,exact,unsupported,,
+COMISD,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,comparison is a versioned semantic intrinsic with explicit XMM and flag effects
+COMISS,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,comparison is a versioned semantic intrinsic with explicit XMM and flag effects
+CPUID,1,exact,exact,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,versioned modeled intrinsic with explicit unknown outputs
+CQO,3,opaque,unsupported,,
+CRC32,3,opaque,unsupported,,
 CTESTB,3,opaque,unsupported,,
 CTESTBE,3,opaque,unsupported,,
 CTESTF,3,opaque,unsupported,,
@@ -207,13 +207,13 @@ CVTTPS2DQ,3,opaque,unsupported,,
 CVTTPS2PI,3,opaque,unsupported,,
 CVTTSD2SI,3,opaque,unsupported,,
 CVTTSS2SI,3,opaque,unsupported,,
-CWD,0,exact,unsupported,,
-CWDE,0,exact,unsupported,,
+CWD,3,opaque,unsupported,,
+CWDE,3,opaque,unsupported,,
 DAA,3,opaque,unsupported,,
 DAS,3,opaque,unsupported,,
 DEC,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,preserves CF
 DELAY,3,opaque,unsupported,,
-DIV,0,exact,unsupported,,
+DIV,0,exact,exact,tests/test_frontend.c::test_divide_intrinsics_capture_fault_and_outputs,modeled semantic intrinsic with architectural dividend outputs and explicit fault edge
 DIVPD,3,opaque,unsupported,,
 DIVPS,3,opaque,unsupported,,
 DIVSD,3,opaque,unsupported,,
@@ -226,11 +226,11 @@ ENCLU,3,opaque,unsupported,,
 ENCLV,3,opaque,unsupported,,
 ENCODEKEY128,3,opaque,unsupported,,
 ENCODEKEY256,3,opaque,unsupported,,
-ENDBR32,1,exact,unsupported,,
+ENDBR32,3,opaque,unsupported,,
 ENDBR64,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,architectural no-op in static semantics
 ENQCMD,3,opaque,unsupported,,
 ENQCMDS,3,opaque,unsupported,,
-ENTER,0,exact,unsupported,,
+ENTER,3,opaque,unsupported,,
 ERETS,3,opaque,unsupported,,
 ERETU,3,opaque,unsupported,,
 EXTRACTPS,3,opaque,unsupported,,
@@ -342,10 +342,10 @@ HLT,3,opaque,unsupported,,
 HRESET,3,opaque,unsupported,,
 HSUBPD,3,opaque,unsupported,,
 HSUBPS,3,opaque,unsupported,,
-IDIV,0,exact,unsupported,,
-IMUL,0,exact,unsupported,,
+IDIV,0,exact,exact,tests/test_frontend.c::test_divide_intrinsics_capture_fault_and_outputs,modeled semantic intrinsic with architectural dividend outputs and explicit fault edge
+IMUL,0,exact,exact,tests/test_frontend.c::test_multiply_forms_execute,"one-, two- and three-operand signed products with CF/OF"
 IMULZU,3,opaque,unsupported,,
-IN,1,exact,unsupported,,
+IN,3,opaque,unsupported,,
 INC,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,preserves CF
 INCSSPD,3,opaque,unsupported,,
 INCSSPQ,3,opaque,unsupported,,
@@ -355,19 +355,19 @@ INSERTPS,3,opaque,unsupported,,
 INSERTQ,3,opaque,unsupported,,
 INSW,3,opaque,unsupported,,
 INT,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,trap terminator
-INT1,1,exact,unsupported,,
+INT1,3,opaque,unsupported,,
 INT3,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,trap terminator
-INTO,1,exact,unsupported,,
-INVD,1,exact,unsupported,,
+INTO,3,opaque,unsupported,,
+INVD,3,opaque,unsupported,,
 INVEPT,3,opaque,unsupported,,
-INVLPG,1,exact,unsupported,,
+INVLPG,3,opaque,unsupported,,
 INVLPGA,3,opaque,unsupported,,
 INVLPGB,3,opaque,unsupported,,
 INVPCID,3,opaque,unsupported,,
 INVVPID,3,opaque,unsupported,,
-IRET,1,exact,unsupported,,
-IRETD,1,exact,unsupported,,
-IRETQ,1,exact,unsupported,,
+IRET,3,opaque,unsupported,,
+IRETD,3,opaque,unsupported,,
+IRETQ,3,opaque,unsupported,,
 JB,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
 JBE,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,shared complete condition-code builder
 JCXZ,0,exact,exact,tests/test_frontend.c::test_loopne_has_counter_and_flag_semantics,"counter width, decrement, and ZF dependency modeled explicitly"
@@ -456,7 +456,7 @@ KXORB,2,opaque,unsupported,,
 KXORD,2,opaque,unsupported,,
 KXORQ,2,opaque,unsupported,,
 KXORW,2,opaque,unsupported,,
-LAHF,1,exact,unsupported,,
+LAHF,3,opaque,unsupported,,
 LAR,3,opaque,unsupported,,
 LDDQU,3,opaque,unsupported,,
 LDMXCSR,3,opaque,unsupported,,
@@ -465,7 +465,7 @@ LDTILECFG,3,opaque,unsupported,,
 LEA,0,exact,exact,tests/test_frontend.c::test_lift_stack_frame_memory_executes,accepted address forms
 LEAVE,0,exact,exact,tests/test_frontend.c::test_lift_stack_frame_memory_executes,frame teardown
 LES,3,opaque,unsupported,,
-LFENCE,1,exact,unsupported,,
+LFENCE,3,opaque,unsupported,,
 LFS,3,opaque,unsupported,,
 LGDT,3,opaque,unsupported,,
 LGS,3,opaque,unsupported,,
@@ -475,10 +475,10 @@ LLDT,3,opaque,unsupported,,
 LLWPCB,3,opaque,unsupported,,
 LMSW,3,opaque,unsupported,,
 LOADIWKEY,3,opaque,unsupported,,
-LODSB,0,exact,unsupported,,
-LODSD,0,exact,unsupported,,
-LODSQ,0,exact,unsupported,,
-LODSW,0,exact,unsupported,,
+LODSB,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
+LODSD,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
+LODSQ,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
+LODSW,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
 LOOP,0,exact,exact,tests/test_frontend.c::test_loopne_has_counter_and_flag_semantics,"counter width, decrement, and ZF dependency modeled explicitly"
 LOOPE,0,exact,exact,tests/test_frontend.c::test_loopne_has_counter_and_flag_semantics,"counter width, decrement, and ZF dependency modeled explicitly"
 LOOPNE,0,exact,exact,tests/test_frontend.c::test_loopne_has_counter_and_flag_semantics,"counter width, decrement, and ZF dependency modeled explicitly"
@@ -495,7 +495,7 @@ MAXPS,3,opaque,unsupported,,
 MAXSD,3,opaque,unsupported,,
 MAXSS,3,opaque,unsupported,,
 MCOMMIT,3,opaque,unsupported,,
-MFENCE,1,exact,unsupported,,
+MFENCE,3,opaque,unsupported,,
 MINPD,3,opaque,unsupported,,
 MINPS,3,opaque,unsupported,,
 MINSD,3,opaque,unsupported,,
@@ -504,16 +504,16 @@ MONITOR,3,opaque,unsupported,,
 MONITORX,3,opaque,unsupported,,
 MONTMUL,3,opaque,unsupported,,
 MOV,0,exact,exact,tests/test_frontend.c::test_partial_register_aliases_execute_exactly,"register, memory, immediate and partial-alias forms"
-MOVAPD,3,opaque,unsupported,,
-MOVAPS,3,opaque,unsupported,,
-MOVBE,1,exact,unsupported,,
-MOVD,3,opaque,unsupported,,
+MOVAPD,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,XMM state and memory/value effects are explicit; full-width moves lower directly
+MOVAPS,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,XMM state and memory/value effects are explicit; full-width moves lower directly
+MOVBE,3,opaque,unsupported,,
+MOVD,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,XMM state and memory/value effects are explicit; full-width moves lower directly
 MOVDDUP,3,opaque,unsupported,,
 MOVDIR64B,3,opaque,unsupported,,
 MOVDIRI,3,opaque,unsupported,,
 MOVDQ2Q,3,opaque,unsupported,,
-MOVDQA,3,opaque,unsupported,,
-MOVDQU,3,opaque,unsupported,,
+MOVDQA,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,XMM state and memory/value effects are explicit; full-width moves lower directly
+MOVDQU,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,XMM state and memory/value effects are explicit; full-width moves lower directly
 MOVHLPS,3,opaque,unsupported,,
 MOVHPD,3,opaque,unsupported,,
 MOVHPS,3,opaque,unsupported,,
@@ -524,33 +524,33 @@ MOVMSKPD,3,opaque,unsupported,,
 MOVMSKPS,3,opaque,unsupported,,
 MOVNTDQ,3,opaque,unsupported,,
 MOVNTDQA,3,opaque,unsupported,,
-MOVNTI,1,exact,unsupported,,
+MOVNTI,3,opaque,unsupported,,
 MOVNTPD,3,opaque,unsupported,,
 MOVNTPS,3,opaque,unsupported,,
 MOVNTQ,3,opaque,unsupported,,
 MOVNTSD,3,opaque,unsupported,,
 MOVNTSS,3,opaque,unsupported,,
-MOVQ,3,opaque,unsupported,,
+MOVQ,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,XMM state and memory/value effects are explicit; full-width moves lower directly
 MOVQ2DQ,3,opaque,unsupported,,
-MOVSB,0,exact,unsupported,,
-MOVSD,0,exact,unsupported,,
+MOVSB,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
+MOVSD,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
 MOVSHDUP,3,opaque,unsupported,,
 MOVSLDUP,3,opaque,unsupported,,
-MOVSQ,0,exact,unsupported,,
-MOVSS,3,opaque,unsupported,,
-MOVSW,0,exact,unsupported,,
+MOVSQ,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
+MOVSS,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,XMM state and memory/value effects are explicit; full-width moves lower directly
+MOVSW,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
 MOVSX,0,exact,exact,tests/test_frontend.c::test_partial_register_aliases_execute_exactly,explicit sign extension
 MOVSXD,0,exact,exact,tests/test_frontend.c::test_partial_register_aliases_execute_exactly,32-to-64 sign extension
-MOVUPD,3,opaque,unsupported,,
-MOVUPS,3,opaque,unsupported,,
+MOVUPD,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,XMM state and memory/value effects are explicit; full-width moves lower directly
+MOVUPS,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,XMM state and memory/value effects are explicit; full-width moves lower directly
 MOVZX,0,exact,exact,tests/test_frontend.c::test_partial_register_aliases_execute_exactly,explicit zero extension
 MPSADBW,3,opaque,unsupported,,
-MUL,0,exact,unsupported,,
+MUL,0,exact,exact,tests/test_frontend.c::test_multiply_forms_execute,double-width product and architectural accumulator outputs
 MULPD,3,opaque,unsupported,,
 MULPS,3,opaque,unsupported,,
 MULSD,3,opaque,unsupported,,
 MULSS,3,opaque,unsupported,,
-MULX,1,exact,unsupported,,
+MULX,3,opaque,unsupported,,
 MWAIT,3,opaque,unsupported,,
 MWAITX,3,opaque,unsupported,,
 NEG,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,subtraction flag formulas
@@ -559,7 +559,7 @@ NOT,0,exact,exact,tests/test_frontend.c::test_lift_logic_immediate_branch_execut
 OR,0,exact,exact,tests/test_frontend.c::test_generated_scalar_differential_50000_cases,undefined AF becomes Unknown
 ORPD,3,opaque,unsupported,,
 ORPS,3,opaque,unsupported,,
-OUT,1,exact,unsupported,,
+OUT,3,opaque,unsupported,,
 OUTSB,3,opaque,unsupported,,
 OUTSD,3,opaque,unsupported,,
 OUTSW,3,opaque,unsupported,,
@@ -581,7 +581,7 @@ PADDW,2,opaque,unsupported,,
 PALIGNR,2,opaque,unsupported,,
 PAND,2,opaque,unsupported,,
 PANDN,2,opaque,unsupported,,
-PAUSE,1,exact,unsupported,,
+PAUSE,3,opaque,unsupported,,
 PAVGB,2,opaque,unsupported,,
 PAVGUSB,2,opaque,unsupported,,
 PAVGW,2,opaque,unsupported,,
@@ -589,10 +589,10 @@ PBLENDVB,2,opaque,unsupported,,
 PBLENDW,2,opaque,unsupported,,
 PBNDKB,3,opaque,unsupported,,
 PCLMULQDQ,2,opaque,unsupported,,
-PCMPEQB,2,opaque,unsupported,,
-PCMPEQD,2,opaque,unsupported,,
-PCMPEQQ,2,opaque,unsupported,,
-PCMPEQW,2,opaque,unsupported,,
+PCMPEQB,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,comparison is a versioned semantic intrinsic with explicit XMM and flag effects
+PCMPEQD,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,comparison is a versioned semantic intrinsic with explicit XMM and flag effects
+PCMPEQQ,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,comparison is a versioned semantic intrinsic with explicit XMM and flag effects
+PCMPEQW,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,comparison is a versioned semantic intrinsic with explicit XMM and flag effects
 PCMPESTRI,2,opaque,unsupported,,
 PCMPESTRM,2,opaque,unsupported,,
 PCMPGTB,2,opaque,unsupported,,
@@ -603,8 +603,8 @@ PCMPISTRI,3,opaque,unsupported,,
 PCMPISTRM,3,opaque,unsupported,,
 PCOMMIT,3,opaque,unsupported,,
 PCONFIG,3,opaque,unsupported,,
-PDEP,1,exact,unsupported,,
-PEXT,1,exact,unsupported,,
+PDEP,3,opaque,unsupported,,
+PEXT,3,opaque,unsupported,,
 PEXTRB,2,opaque,unsupported,,
 PEXTRD,2,opaque,unsupported,,
 PEXTRQ,2,opaque,unsupported,,
@@ -679,21 +679,21 @@ PMULUDQ,2,opaque,unsupported,,
 POP,0,exact,exact,tests/test_frontend.c::test_lift_stack_frame_memory_executes,accepted stack-width forms
 POP2,3,opaque,unsupported,,
 POP2P,3,opaque,unsupported,,
-POPA,0,exact,unsupported,,
-POPAD,0,exact,unsupported,,
+POPA,3,opaque,unsupported,,
+POPAD,3,opaque,unsupported,,
 POPCNT,1,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,count and flag semantics
-POPF,0,exact,unsupported,,
-POPFD,0,exact,unsupported,,
-POPFQ,0,exact,exact,tests/test_frontend.c::test_pushf_popf_restore_condition_flags,restores modeled RFLAGS components
+POPF,0,exact,exact,tests/test_frontend.c::test_pushf_popf_restore_condition_flags,modeled flags are packed/restored at the architectural stack width
+POPFD,0,exact,exact,tests/test_frontend.c::test_pushf_popf_restore_condition_flags,modeled flags are packed/restored at the architectural stack width
+POPFQ,0,exact,exact,tests/test_frontend.c::test_pushf_popf_restore_condition_flags,modeled flags are packed/restored at the architectural stack width
 POPP,3,opaque,unsupported,,
 POR,2,opaque,unsupported,,
 PREFETCH,3,opaque,unsupported,,
 PREFETCHIT0,3,opaque,unsupported,,
 PREFETCHIT1,3,opaque,unsupported,,
-PREFETCHNTA,1,exact,unsupported,,
-PREFETCHT0,1,exact,unsupported,,
-PREFETCHT1,1,exact,unsupported,,
-PREFETCHT2,1,exact,unsupported,,
+PREFETCHNTA,3,opaque,unsupported,,
+PREFETCHT0,3,opaque,unsupported,,
+PREFETCHT1,3,opaque,unsupported,,
+PREFETCHT2,3,opaque,unsupported,,
 PREFETCHW,3,opaque,unsupported,,
 PREFETCHWT1,3,opaque,unsupported,,
 PSADBW,2,opaque,unsupported,,
@@ -738,32 +738,32 @@ PUNPCKLWD,2,opaque,unsupported,,
 PUSH,0,exact,exact,tests/test_frontend.c::test_lift_stack_frame_memory_executes,accepted stack-width forms
 PUSH2,3,opaque,unsupported,,
 PUSH2P,3,opaque,unsupported,,
-PUSHA,0,exact,unsupported,,
-PUSHAD,0,exact,unsupported,,
-PUSHF,0,exact,unsupported,,
-PUSHFD,0,exact,unsupported,,
-PUSHFQ,0,exact,exact,tests/test_frontend.c::test_pushf_popf_restore_condition_flags,packs modeled RFLAGS components
+PUSHA,2,opaque,unsupported,,
+PUSHAD,2,opaque,unsupported,,
+PUSHF,0,exact,exact,tests/test_frontend.c::test_pushf_popf_restore_condition_flags,modeled flags are packed/restored at the architectural stack width
+PUSHFD,0,exact,exact,tests/test_frontend.c::test_pushf_popf_restore_condition_flags,modeled flags are packed/restored at the architectural stack width
+PUSHFQ,0,exact,exact,tests/test_frontend.c::test_pushf_popf_restore_condition_flags,modeled flags are packed/restored at the architectural stack width
 PUSHP,3,opaque,unsupported,,
 PVALIDATE,3,opaque,unsupported,,
-PXOR,2,opaque,unsupported,,
-RCL,1,exact,unsupported,,
+PXOR,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,128-bit XOR lowers to first-class bit-vector semantics
+RCL,3,opaque,unsupported,,
 RCPPS,3,opaque,unsupported,,
 RCPSS,3,opaque,unsupported,,
-RCR,1,exact,unsupported,,
+RCR,3,opaque,unsupported,,
 RDFSBASE,3,opaque,unsupported,,
 RDGSBASE,3,opaque,unsupported,,
 RDMSR,3,opaque,unsupported,,
 RDMSRLIST,3,opaque,unsupported,,
 RDPID,3,opaque,unsupported,,
 RDPKRU,3,opaque,unsupported,,
-RDPMC,1,exact,unsupported,,
+RDPMC,3,opaque,unsupported,,
 RDPRU,3,opaque,unsupported,,
-RDRAND,1,exact,unsupported,,
-RDSEED,1,exact,unsupported,,
+RDRAND,3,opaque,unsupported,,
+RDSEED,3,opaque,unsupported,,
 RDSSPD,3,opaque,unsupported,,
 RDSSPQ,3,opaque,unsupported,,
-RDTSC,1,exact,partial,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,modeled intrinsic with explicit unknown outputs
-RDTSCP,1,exact,partial,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,modeled intrinsic with explicit unknown outputs
+RDTSC,1,exact,exact,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,versioned modeled intrinsic with explicit unknown outputs
+RDTSCP,1,exact,exact,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,versioned modeled intrinsic with explicit unknown outputs
 RET,0,exact,exact,tests/test_frontend.c::test_lift_mov_add_ret_executes,near return form
 RMPADJUST,3,opaque,unsupported,,
 RMPUPDATE,3,opaque,unsupported,,
@@ -778,16 +778,16 @@ RSM,3,opaque,unsupported,,
 RSQRTPS,3,opaque,unsupported,,
 RSQRTSS,3,opaque,unsupported,,
 RSTORSSP,3,opaque,unsupported,,
-SAHF,1,exact,unsupported,,
+SAHF,3,opaque,unsupported,,
 SALC,3,opaque,unsupported,,
 SAR,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,x86 count masking and conditional flag definition
-SARX,1,exact,unsupported,,
+SARX,3,opaque,unsupported,,
 SAVEPREVSSP,3,opaque,unsupported,,
-SBB,0,exact,partial,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,explicit borrow input; exhaustive borrow-edge differential coverage remains pending
-SCASB,0,exact,unsupported,,
-SCASD,0,exact,unsupported,,
-SCASQ,0,exact,unsupported,,
-SCASW,0,exact,unsupported,,
+SBB,0,exact,exact,tests/test_native_differential.c::run_arithmetic_family,two-stage borrow formula preserves wraparound CF/OF/AF edges
+SCASB,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
+SCASD,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
+SCASQ,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
+SCASW,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
 SEAMCALL,3,opaque,unsupported,,
 SEAMOPS,3,opaque,unsupported,,
 SEAMRET,3,opaque,unsupported,,
@@ -826,7 +826,7 @@ SETZUO,3,opaque,unsupported,,
 SETZUP,3,opaque,unsupported,,
 SETZUS,3,opaque,unsupported,,
 SETZUZ,3,opaque,unsupported,,
-SFENCE,1,exact,unsupported,,
+SFENCE,3,opaque,unsupported,,
 SGDT,3,opaque,unsupported,,
 SHA1MSG1,2,opaque,unsupported,,
 SHA1MSG2,2,opaque,unsupported,,
@@ -836,11 +836,11 @@ SHA256MSG1,2,opaque,unsupported,,
 SHA256MSG2,2,opaque,unsupported,,
 SHA256RNDS2,2,opaque,unsupported,,
 SHL,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,x86 count masking and conditional flag definition
-SHLD,0,exact,unsupported,,
-SHLX,1,exact,unsupported,,
+SHLD,3,opaque,unsupported,,
+SHLX,3,opaque,unsupported,,
 SHR,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,x86 count masking and conditional flag definition
-SHRD,0,exact,unsupported,,
-SHRX,1,exact,unsupported,,
+SHRD,3,opaque,unsupported,,
+SHRX,3,opaque,unsupported,,
 SHUFPD,3,opaque,unsupported,,
 SHUFPS,3,opaque,unsupported,,
 SIDT,3,opaque,unsupported,,
@@ -854,15 +854,15 @@ SQRTPS,3,opaque,unsupported,,
 SQRTSD,3,opaque,unsupported,,
 SQRTSS,3,opaque,unsupported,,
 STAC,3,opaque,unsupported,,
-STC,0,exact,unsupported,,
-STD,0,exact,unsupported,,
+STC,3,opaque,unsupported,,
+STD,3,opaque,unsupported,,
 STGI,3,opaque,unsupported,,
 STI,3,opaque,unsupported,,
 STMXCSR,3,opaque,unsupported,,
-STOSB,0,exact,unsupported,,
-STOSD,0,exact,unsupported,,
-STOSQ,0,exact,unsupported,,
-STOSW,0,exact,unsupported,,
+STOSB,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
+STOSD,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
+STOSQ,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
+STOSW,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
 STR,3,opaque,unsupported,,
 STTILECFG,3,opaque,unsupported,,
 STUI,3,opaque,unsupported,,
@@ -872,10 +872,10 @@ SUBPS,3,opaque,unsupported,,
 SUBSD,3,opaque,unsupported,,
 SUBSS,3,opaque,unsupported,,
 SWAPGS,3,opaque,unsupported,,
-SYSCALL,1,exact,partial,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,modeled intrinsic with explicit effects
-SYSENTER,1,exact,unsupported,,
-SYSEXIT,1,exact,unsupported,,
-SYSRET,1,exact,unsupported,,
+SYSCALL,1,exact,exact,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,"modeled intrinsic with register, flag, memory and may-fault effects"
+SYSENTER,3,opaque,unsupported,,
+SYSEXIT,3,opaque,unsupported,,
+SYSRET,3,opaque,unsupported,,
 T1MSKC,3,opaque,unsupported,,
 TDCALL,3,opaque,unsupported,,
 TDPBF16PS,2,opaque,unsupported,,
@@ -896,10 +896,10 @@ TPAUSE,3,opaque,unsupported,,
 TZCNT,1,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,count and CF/ZF semantics
 TZCNTI,3,opaque,unsupported,,
 TZMSK,3,opaque,unsupported,,
-UCOMISD,3,opaque,unsupported,,
-UCOMISS,3,opaque,unsupported,,
-UD0,1,exact,unsupported,,
-UD1,1,exact,unsupported,,
+UCOMISD,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,comparison is a versioned semantic intrinsic with explicit XMM and flag effects
+UCOMISS,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,comparison is a versioned semantic intrinsic with explicit XMM and flag effects
+UD0,3,opaque,unsupported,,
+UD1,3,opaque,unsupported,,
 UD2,1,exact,exact,tests/test_frontend.c::test_canonical_decoder_records_aliases_effects_and_errors,trap terminator
 UIRET,3,opaque,unsupported,,
 UMONITOR,3,opaque,unsupported,,
@@ -1851,7 +1851,7 @@ WRSSQ,3,opaque,unsupported,,
 WRUSSD,3,opaque,unsupported,,
 WRUSSQ,3,opaque,unsupported,,
 XABORT,3,opaque,unsupported,,
-XADD,1,exact,unsupported,,
+XADD,1,exact,exact,tests/test_frontend.c::test_atomic_xadd_contract,"value exchange, flags, memory and LOCK barriers are explicit"
 XBEGIN,3,opaque,unsupported,,
 XCHG,0,exact,exact,tests/test_frontend.c::test_partial_register_aliases_execute_exactly,register and memory operand exchange
 XCRYPT_CBC,3,opaque,unsupported,,
@@ -1860,11 +1860,11 @@ XCRYPT_CTR,3,opaque,unsupported,,
 XCRYPT_ECB,3,opaque,unsupported,,
 XCRYPT_OFB,3,opaque,unsupported,,
 XEND,3,opaque,unsupported,,
-XGETBV,3,opaque,partial,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,modeled intrinsic with explicit unknown outputs
+XGETBV,1,exact,exact,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,versioned modeled intrinsic with explicit unknown outputs
 XLAT,3,opaque,unsupported,,
 XOR,0,exact,exact,tests/test_frontend.c::test_generated_scalar_differential_50000_cases,undefined AF becomes Unknown
-XORPD,3,opaque,unsupported,,
-XORPS,3,opaque,unsupported,,
+XORPD,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,128-bit XOR lowers to first-class bit-vector semantics
+XORPS,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,128-bit XOR lowers to first-class bit-vector semantics
 XRESLDTRK,3,opaque,unsupported,,
 XRSTOR,3,opaque,unsupported,,
 XRSTOR64,3,opaque,unsupported,,

@@ -12,7 +12,9 @@ extern "C" {
 #endif
 
 #define XAIR_LIFT_MAX_REG_OUTPUTS 16
-#define XAIR_LIFT_MAX_RETURNS 24
+#define XAIR_LIFT_MAX_VECTOR_OUTPUTS 32
+#define XAIR_LIFT_MAX_OPAQUE_ADDRESSES 256
+#define XAIR_LIFT_MAX_RETURNS 64
 #define XAIR_X86_MAX_INSTRUCTION_LENGTH 15
 #define XAIR_X86_MAX_OPERANDS 10
 
@@ -102,6 +104,7 @@ typedef enum {
     XAIR_X86_MNEMONIC_POPCNT,
     XAIR_X86_MNEMONIC_BSWAP,
     XAIR_X86_MNEMONIC_CMPXCHG,
+    XAIR_X86_MNEMONIC_XADD,
     XAIR_X86_MNEMONIC_CALL,
     XAIR_X86_MNEMONIC_JMP,
     XAIR_X86_MNEMONIC_JCC,
@@ -124,6 +127,9 @@ typedef enum {
     XAIR_X86_MNEMONIC_XGETBV,
     XAIR_X86_MNEMONIC_ENDBR64,
     XAIR_X86_MNEMONIC_STRING,
+    XAIR_X86_MNEMONIC_VECTOR_MOVE,
+    XAIR_X86_MNEMONIC_VECTOR_XOR,
+    XAIR_X86_MNEMONIC_VECTOR_COMPARE,
     XAIR_X86_MNEMONIC_VECTOR
 } xair_x86_mnemonic;
 
@@ -299,6 +305,17 @@ typedef struct {
 } xair_lift_reg_value;
 
 typedef struct {
+    uint16_t index;
+    uint16_t width;
+    xair_value_id value;
+} xair_lift_vector_value;
+
+typedef struct {
+    uint8_t bit;
+    xair_value_id value;
+} xair_lift_flag_value;
+
+typedef struct {
     xair_lift_end_kind end_kind;
     xair_block_id block;
     uint64_t start;
@@ -307,6 +324,10 @@ typedef struct {
     uint64_t fallthrough;
     uint64_t unsupported_address;
     uint8_t unsupported_opcode;
+    size_t opaque_instruction_count;
+    size_t opaque_address_count;
+    uint8_t opaque_addresses_truncated;
+    uint64_t opaque_addresses[XAIR_LIFT_MAX_OPAQUE_ADDRESSES];
     const char *decoder_name;
     size_t bytes_read;
     size_t instructions;
@@ -318,6 +339,14 @@ typedef struct {
     xair_lift_reg_value input_regs[XAIR_LIFT_MAX_REG_OUTPUTS];
     size_t output_reg_count;
     xair_lift_reg_value output_regs[XAIR_LIFT_MAX_REG_OUTPUTS];
+    size_t input_vector_count;
+    xair_lift_vector_value input_vectors[XAIR_LIFT_MAX_VECTOR_OUTPUTS];
+    size_t output_vector_count;
+    xair_lift_vector_value output_vectors[XAIR_LIFT_MAX_VECTOR_OUTPUTS];
+    size_t input_flag_count;
+    xair_lift_flag_value input_flags[6];
+    size_t output_flag_count;
+    xair_lift_flag_value output_flags[6];
     size_t return_count;
     xair_value_id return_values[XAIR_LIFT_MAX_RETURNS];
 } xair_lift_result;

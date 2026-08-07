@@ -1,6 +1,6 @@
 # XA IR Semantic Correctness Contract
 
-Contract version: **1.1.0**
+Contract version: **1.2.0**
 Applies to: XA IR 0.3.x, XA CFG 0.1.x, and XA Symbolic 0.5.x on the `AIRCE-prep` line
 Status: **normative**
 
@@ -40,7 +40,7 @@ Pure IR division follows SMT-LIB total bit-vector semantics:
 - `sdiv(x, 0)` is all ones for non-negative `x` and one for negative `x`; `srem(x, 0)` is `x`.
 - `sdiv(MIN, -1)` is `MIN`; the corresponding `srem` is zero.
 
-These total operations do not erase machine faults. An x86 `DIV` or `IDIV` lowering must test the architectural zero-divisor and quotient-overflow conditions and route them to `FAULT` before using the pure quotient/remainder operations.
+These total operations do not erase machine faults. An x86 `DIV` or `IDIV` lowering must test the architectural zero-divisor and quotient-overflow conditions and route them to `FAULT`, either explicitly before pure quotient/remainder operations or inside a versioned exact semantic intrinsic. The concrete x86 division intrinsic implements both faults and never returns a wrapped quotient.
 
 IR shifts do not mask their counts. For a width `N`, `shl` and `lshr` with a count at least `N` return zero; `ashr` with such a count returns all sign bits. Rotates reduce the count modulo `N`. An x86 frontend applies that instruction's architectural count mask before creating IR or flag summaries (five low bits for ordinary 8/16/32-bit scalar shifts and six for 64-bit scalar shifts). Instruction families with different count rules must encode those rules explicitly.
 
@@ -122,7 +122,7 @@ Unresolved indirect jumps/calls are not encoded as an invented direct jump. CFG 
 
 Objects/segments are half-open ranges. Every multi-byte access validates every byte, permissions, and overflow before reading or writing. Crossing an object or segment boundary faults unless the memory model explicitly defines one logical mapped object spanning that range; adjacent unrelated objects do not make an access valid. Misalignment is allowed only where the target architecture permits it. Little/big endian changes byte order, never bit-vector arithmetic.
 
-Initial registers are stable Unknown values named by architecture, register, entry context, and origin. Uninitialized readable memory follows the configured policy: stable Unknown bytes by object/offset, or a fault. It is never implicit zero. Unmapped, non-readable, non-writable, arithmetic-wraparound, and faulting accesses end the current path with a recorded fault.
+Initial registers, modeled flags, FS/GS bases, and XMM registers are explicit block inputs so callers and CFG edges can supply or propagate live machine state. A root analysis may bind those inputs to stable Unknown values named by architecture, register, entry context, and origin. Uninitialized readable memory follows the configured policy: stable Unknown bytes by object/offset, or a fault. It is never implicit zero. Unmapped, non-readable, non-writable, arithmetic-wraparound, and faulting accesses end the current path with a recorded fault.
 
 An unknown external call is an effectful Opaque operation. It preserves ABI callee-saved registers, replaces caller-saved registers and returns with origin-distinct Unknowns, consumes and produces memory unless a trusted summary narrows the effect, applies ABI stack rules, and records may-return/may-throw/noreturn uncertainty. It is never modeled as a pure no-op.
 
@@ -148,12 +148,14 @@ For identical bytes, dependency/semantic versions, target/ABI, and options, orde
 
 A consumer must not derive an unlabeled high-confidence conclusion from an Opaque operation or incomplete region. Confidence can only stay the same or decrease as uncertainty propagates.
 
-## Known baseline non-conformities
+## Phase 3 frontend boundary
 
 The v0.3 representation closes the prior Unknown/Opaque, call-effect, provenance,
-memory-attribute, and 128-bit construction gaps. Remaining instruction-family and
-solver-model gaps are represented explicitly by opaque operations, fresh symbolic
-results, or unsupported/incomplete statuses; they are not semantic exceptions.
+memory-attribute, 128-bit construction, and Tier 0/Tier 1 frontend gaps. Remaining
+Tier 2/Tier 3 instruction-family and solver-model gaps are represented explicitly by
+opaque operations, fresh symbolic results, or unsupported/incomplete statuses; they
+are not semantic exceptions. The approved PE64 corpus, hash manifest, measurement
+gate, and isolated native differential test are normative Phase 3 regression gates.
 
 
 ## Change and test gate

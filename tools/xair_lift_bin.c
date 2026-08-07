@@ -80,6 +80,15 @@ static void print_json_lift(
     printf("  \"instructions\": %llu,\n", (unsigned long long)result->instructions);
     printf("  \"unsupported_address\": %llu,\n", (unsigned long long)result->unsupported_address);
     printf("  \"unsupported_opcode\": %u,\n", (unsigned)result->unsupported_opcode);
+    printf("  \"opaque_instruction_count\": %llu,\n", (unsigned long long)result->opaque_instruction_count);
+    printf("  \"opaque_addresses\": [");
+    {
+        size_t i;
+        for (i = 0; i < result->opaque_address_count; ++i)
+            printf("%s%llu", i == 0 ? "" : ", ", (unsigned long long)result->opaque_addresses[i]);
+    }
+    printf("],\n");
+    printf("  \"opaque_addresses_truncated\": %s,\n", result->opaque_addresses_truncated ? "true" : "false");
     printf("  \"metrics\": {\"blocks\": %llu, \"values\": %llu, \"operations\": %llu, \"block_parameters\": %llu, \"terminator_arguments\": %llu},\n",
         (unsigned long long)metrics->blocks,
         (unsigned long long)metrics->values,
@@ -154,7 +163,8 @@ int main(int argc, char **argv) {
     }
     status = xair_verify_module(module, &error);
     if (status != XAIR_OK) {
-        fprintf(stderr, "verify failed: %s\n", error.message);
+        fprintf(stderr, "verify failed: %s (block=%llu, value=%llu)\n", error.message,
+            (unsigned long long)error.block, (unsigned long long)error.value);
         goto done;
     }
     status = xair_module_freeze(module);

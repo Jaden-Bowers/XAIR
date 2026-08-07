@@ -150,7 +150,21 @@ xair_apply_warnings(xair_frontend_tests)
 xair_keep_asserts(xair_frontend_tests)
 
 add_test(NAME xair_frontend_tests COMMAND xair_frontend_tests)
+
+if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND
+   (CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$" OR MSVC))
+add_executable(xair_native_differential_tests
+    tests/test_native_differential.c
+)
+target_link_libraries(xair_native_differential_tests PRIVATE xair)
+xair_apply_warnings(xair_native_differential_tests)
+xair_keep_asserts(xair_native_differential_tests)
+add_test(NAME xair_native_differential_tests COMMAND xair_native_differential_tests)
+set_tests_properties(xair_native_differential_tests PROPERTIES TIMEOUT 180 LABELS "phase3;native")
+add_custom_target(xair_tests DEPENDS xair_core_tests xair_frontend_tests xair_native_differential_tests)
+else()
 add_custom_target(xair_tests DEPENDS xair_core_tests xair_frontend_tests)
+endif()
 endif()
 
 if(XAIR_BUILD_TOOLS)
@@ -184,6 +198,22 @@ add_test(
     NAME xair_lift_bin_smoke
     COMMAND xair_lift_bin --json $<TARGET_FILE:xair_lift_bin>
 )
+
+add_executable(xair_corpus_measure
+    tools/xair_corpus_measure.c
+)
+target_link_libraries(xair_corpus_measure PRIVATE xair)
+xair_apply_warnings(xair_corpus_measure)
+
+add_test(
+    NAME xair_phase3_corpus
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/corpus/phase3/verify_corpus.py
+        --measure $<TARGET_FILE:xair_corpus_measure>
+        --manifest ${CMAKE_CURRENT_SOURCE_DIR}/tests/corpus/phase3/manifest.json
+        --report ${CMAKE_CURRENT_BINARY_DIR}/xair-phase3-corpus-report.json
+)
+set_tests_properties(xair_phase3_corpus PROPERTIES LABELS "phase3;corpus")
 endif()
 
 install(TARGETS xair EXPORT XAIRTargets
