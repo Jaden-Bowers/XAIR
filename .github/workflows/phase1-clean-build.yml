@@ -1,0 +1,132 @@
+name: Phase 1 clean build
+
+on:
+  workflow_dispatch:
+    inputs:
+      cfg_repository:
+        description: GitHub repository containing xair_cfg
+        required: true
+        type: string
+      sym_repository:
+        description: GitHub repository containing xair_sym
+        required: true
+        type: string
+      component_ref:
+        description: Branch or tag to test in both component repositories
+        required: false
+        default: AIRCE-prep
+        type: string
+  workflow_call:
+    inputs:
+      cfg_repository:
+        required: true
+        type: string
+      sym_repository:
+        required: true
+        type: string
+      component_ref:
+        required: false
+        default: AIRCE-prep
+        type: string
+
+jobs:
+  clean-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            compiler: gcc
+            cc: gcc
+            cxx: g++
+          - os: ubuntu-latest
+            compiler: clang
+            cc: clang
+            cxx: clang++
+          - os: windows-latest
+            compiler: msvc
+            cc: cl
+            cxx: cl
+          - os: windows-latest
+            compiler: clang-cl
+            cc: clang-cl
+            cxx: clang-cl
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.os }} / ${{ matrix.compiler }}
+    steps:
+      - name: Check out xair
+        uses: actions/checkout@v4
+        with:
+          path: suite/xair
+      - name: Check out xair_cfg
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.cfg_repository }}
+          ref: ${{ inputs.component_ref }}
+          path: suite/xair_cfg
+      - name: Check out xair_sym
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.sym_repository }}
+          ref: ${{ inputs.component_ref }}
+          path: suite/xair_sym
+      - name: Enter MSVC developer environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Configure from an empty directory
+        shell: bash
+        run: >-
+          cmake -S suite/xair -B "${RUNNER_TEMP}/xair-phase1-${{ matrix.compiler }}"
+          -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=${{ matrix.cc }}
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DXAIR_BUILD_ALL=ON
+          -DXAIR_BUILD_TESTS=ON
+          -DXAIR_BUILD_TOOLS=ON
+          -DXAIR_BUILD_FUZZERS=OFF
+          -DXAIR_STRICT_WARNINGS=ON
+          -DXAIR_STATIC_MSVC_RUNTIME=ON
+      - name: Build
+        shell: bash
+        run: cmake --build "${RUNNER_TEMP}/xair-phase1-${{ matrix.compiler }}" --parallel 4
+      - name: Test
+        shell: bash
+        run: ctest --test-dir "${RUNNER_TEMP}/xair-phase1-${{ matrix.compiler }}" --output-on-failure
+
+  thread-sanitizer:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out xair
+        uses: actions/checkout@v4
+        with:
+          path: suite/xair
+      - name: Check out xair_cfg
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.cfg_repository }}
+          ref: ${{ inputs.component_ref }}
+          path: suite/xair_cfg
+      - name: Check out xair_sym
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.sym_repository }}
+          ref: ${{ inputs.component_ref }}
+          path: suite/xair_sym
+      - name: Configure ThreadSanitizer from an empty directory
+        run: >-
+          cmake -S suite/xair -B "${RUNNER_TEMP}/xair-phase1-tsan"
+          -G Ninja
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_CXX_COMPILER=clang++
+          -DXAIR_BUILD_ALL=ON
+          -DXAIR_BUILD_TESTS=ON
+          -DXAIR_BUILD_TOOLS=OFF
+          -DXAIR_BUILD_FUZZERS=OFF
+          -DXAIR_STRICT_WARNINGS=ON
+          -DXAIR_ENABLE_THREAD_SANITIZER=ON
+      - name: Build and test with ThreadSanitizer
+        run: |
+          cmake --build "${RUNNER_TEMP}/xair-phase1-tsan" --parallel 4
+          ctest --test-dir "${RUNNER_TEMP}/xair-phase1-tsan" --output-on-failure

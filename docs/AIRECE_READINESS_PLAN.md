@@ -10,7 +10,11 @@ This file is the shared implementation plan for `xair`, `xair_cfg`, and `xair_sy
 - [x] Preserve the existing committed state of all three repositories and create `AIRCE-prep` from each original tip.
 - [x] XAIR-001: publish semantic contract 1.0.0, cover every public opcode/terminator, classify unsupported and incomplete behavior, and enforce it with CTest.
 - [x] XAIR-002: publish a Zydis-wide tier/disposition matrix, generate a deterministic coverage report, and add a CI artifact gate for implementation/test drift.
-- [ ] Phase 1 and later work remains governed by the source requirements below.
+- [x] BUILD-001: provide one configurable top-level CMake build with one Zydis, static source-built Z3, portable warning/sanitizer/runtime options, tests, and install exports.
+- [x] BUILD-002: provide portable atomic/threading/cancellation wrappers, once-only decoder initialization, ownership documentation, and a concurrent decoder stress test.
+- [x] API-001: remove analysis-name truncation and add structured, staged diagnostics with explicit failure statuses.
+- [x] API-002: add common budgets, progress, cancellation, and explicit completion states across loading, lifting, CFG construction, solving, and exploration.
+- [ ] Phase 2 and later work remains governed by the source requirements below.
 
 ## Source requirements (verbatim)
 

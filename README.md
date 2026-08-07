@@ -12,6 +12,10 @@ entry lifting paths plus loader metadata for CFG root discovery.
 
 IR version: XAIR v0.2.0.
 
+Build all three components with the [unified build](docs/building.md), and see
+[thread safety](docs/thread-safety.md) plus
+[diagnostics and limits](docs/diagnostics-and-limits.md) for Phase 1 API rules.
+
 Implemented pieces:
 - Core XAIR module, verifier, formatter, and metrics.
 - Canonicalization pass.

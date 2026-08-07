@@ -5,7 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define XAIR_NAME_LEN 32
 #define XAIR_IR_VERSION_TEXT "0.2.0"
 
 typedef enum {
@@ -21,7 +20,7 @@ typedef struct {
     xair_type type;
     xair_block_id block;
     xair_op_id op;
-    char name[XAIR_NAME_LEN];
+    char *name;
 } xair_value_rec;
 
 typedef struct {
@@ -46,7 +45,7 @@ typedef struct {
 } xair_term_rec;
 
 typedef struct {
-    char name[XAIR_NAME_LEN];
+    char *name;
     xair_value_id *params;
     size_t param_count;
     size_t param_cap;
@@ -146,12 +145,20 @@ static xair_status shrink_array(void **ptr, size_t elem_size, size_t *cap, size_
     return XAIR_OK;
 }
 
-static void copy_name(char dst[XAIR_NAME_LEN], const char *src, const char *prefix, uint32_t id) {
-    if (src != NULL && src[0] != '\0') {
-        (void)snprintf(dst, XAIR_NAME_LEN, "%s", src);
-    } else {
-        (void)snprintf(dst, XAIR_NAME_LEN, "%s%u", prefix, id);
+static char *copy_name(const char *src, const char *prefix, uint32_t id) {
+    char generated[48];
+    const char *selected = src;
+    size_t length;
+    char *copy;
+
+    if (selected == NULL || selected[0] == '\0') {
+        (void)snprintf(generated, sizeof(generated), "%s%u", prefix, id);
+        selected = generated;
     }
+    length = strlen(selected);
+    copy = (char *)malloc(length + 1u);
+    if (copy != NULL) memcpy(copy, selected, length + 1u);
+    return copy;
 }
 
 static int valid_block(const xair_module *module, xair_block_id block) {
@@ -487,12 +494,15 @@ static xair_status add_value(
     if (status != XAIR_OK) {
         return status;
     }
-    id = (xair_value_id)module->value_count++;
+    id = (xair_value_id)module->value_count;
     value = &module->values[id];
+    memset(value, 0, sizeof(*value));
+    value->name = copy_name(name, "v", id);
+    if (value->name == NULL) return XAIR_ERR_OOM;
     value->type = type;
     value->block = block;
     value->op = XAIR_INVALID_ID;
-    copy_name(value->name, name, "v", id);
+    module->value_count++;
     *out_value = id;
     return XAIR_OK;
 }
@@ -677,9 +687,31 @@ const char *xair_status_name(xair_status status) {
         return "verification failed";
     case XAIR_ERR_UNSUPPORTED:
         return "unsupported operation";
+    case XAIR_ERR_MALFORMED_BINARY: return "malformed binary";
+    case XAIR_ERR_RESOURCE_LIMIT: return "resource limit";
+    case XAIR_ERR_UNSUPPORTED_ARCH: return "unsupported architecture";
+    case XAIR_ERR_UNSUPPORTED_INSTRUCTION: return "unsupported instruction";
+    case XAIR_ERR_INCOMPLETE: return "incomplete analysis";
+    case XAIR_ERR_SOLVER_TIMEOUT: return "solver timeout";
+    case XAIR_ERR_SOLVER_UNKNOWN: return "solver unknown";
+    case XAIR_ERR_CANCELED: return "canceled";
+    case XAIR_ERR_INTERNAL: return "internal invariant failure";
     default:
         return "unknown status";
     }
+}
+
+const char *xair_stage_name(xair_stage stage) {
+    static const char *names[] = {
+        "none", "input", "loader", "decode", "lift", "cfg",
+        "verify", "symbolic", "solver", "execution"
+    };
+    return (unsigned)stage < sizeof(names) / sizeof(names[0]) ? names[stage] : "unknown";
+}
+
+const char *xair_analysis_state_name(xair_analysis_state state) {
+    static const char *names[] = {"complete", "partial", "limited", "canceled", "failed"};
+    return (unsigned)state < sizeof(names) / sizeof(names[0]) ? names[state] : "unknown";
 }
 
 const char *xair_opcode_name(xair_opcode opcode) {
@@ -868,9 +900,11 @@ void xair_module_destroy(xair_module *module) {
         return;
     }
     for (i = 0; i < module->block_count; ++i) {
+        free(module->blocks[i].name);
         free(module->blocks[i].params);
         free(module->blocks[i].ops);
     }
+    for (i = 0; i < module->value_count; ++i) free(module->values[i].name);
     free(module->term_args);
     free(module->value_numbers);
     free(module->blocks);
@@ -959,10 +993,12 @@ xair_status xair_block_create(xair_module *module, const char *name, xair_block_
     if (status != XAIR_OK) {
         return status;
     }
-    id = (xair_block_id)module->block_count++;
+    id = (xair_block_id)module->block_count;
     block = &module->blocks[id];
     memset(block, 0, sizeof(*block));
-    copy_name(block->name, name, "bb", id);
+    block->name = copy_name(name, "bb", id);
+    if (block->name == NULL) return XAIR_ERR_OOM;
+    module->block_count++;
     block->term.condition = XAIR_INVALID_ID;
     block->term.true_target = XAIR_INVALID_ID;
     block->term.false_target = XAIR_INVALID_ID;

@@ -1,4 +1,5 @@
 #include "xair/xair_frontend.h"
+#include "xair/xair_platform.h"
 
 #include "xair_x86_decode.h"
 
@@ -1104,6 +1105,7 @@ static xair_status lift_x86_basic_block(
     size_t i;
     size_t max_instructions;
     xair_status status;
+    uint64_t started = xair_monotonic_milliseconds();
 
     memset(&state, 0, sizeof(state));
     for (i = 0; i < XAIR_X86_REG_COUNT; ++i) {
@@ -1148,15 +1150,66 @@ static xair_status lift_x86_basic_block(
     while (state.instructions < max_instructions) {
         int done;
 
+        if (xair_cancel_token_requested(options->analysis.cancel_token)) return XAIR_ERR_CANCELED;
+        if (options->analysis.max_wall_time != 0 &&
+            xair_monotonic_milliseconds() - started >= options->analysis.max_wall_time) return XAIR_ERR_RESOURCE_LIMIT;
+        if (options->analysis.max_ir_values != 0 &&
+            xair_module_value_count(module) >= options->analysis.max_ir_values) return XAIR_ERR_RESOURCE_LIMIT;
+
         status = x86_lift_one(&state, &done);
         if (status != XAIR_OK) {
             return status;
         }
         if (done || state.result->end_kind == XAIR_LIFT_END_UNSUPPORTED) {
+            if (options->analysis.progress_callback != NULL) {
+                options->analysis.progress_callback(XAIR_STAGE_LIFT, state.instructions,
+                    max_instructions, options->analysis.progress_user);
+            }
             return XAIR_OK;
+        }
+        if (options->analysis.progress_callback != NULL) {
+            options->analysis.progress_callback(XAIR_STAGE_LIFT, state.instructions,
+                max_instructions, options->analysis.progress_user);
         }
     }
     return x86_finish_fallthrough(&state);
+}
+
+xair_status xair_lift_basic_block_ex(
+    xair_module *module,
+    const xair_image *image,
+    const xair_lift_options *options,
+    xair_lift_result *out_result,
+    xair_analysis_result *analysis_result,
+    xair_diagnostic *diagnostic) {
+    uint64_t started = xair_monotonic_milliseconds();
+    xair_status status;
+    if (analysis_result != NULL) { memset(analysis_result, 0, sizeof(*analysis_result)); analysis_result->state = XAIR_ANALYSIS_FAILED; }
+    xair_diagnostic_init(diagnostic);
+    status = xair_lift_basic_block(module, image, options, out_result);
+    if (analysis_result != NULL) {
+        analysis_result->elapsed_ms = xair_monotonic_milliseconds() - started;
+        analysis_result->completed = out_result == NULL ? 0 : out_result->instructions;
+        analysis_result->total = options == NULL ? 0 : options->max_instructions;
+        analysis_result->state = status == XAIR_OK ?
+            (out_result != NULL && out_result->end_kind == XAIR_LIFT_END_UNSUPPORTED ? XAIR_ANALYSIS_PARTIAL : XAIR_ANALYSIS_COMPLETE) :
+            status == XAIR_ERR_CANCELED ? XAIR_ANALYSIS_CANCELED :
+            status == XAIR_ERR_RESOURCE_LIMIT ? XAIR_ANALYSIS_LIMITED : XAIR_ANALYSIS_FAILED;
+        analysis_result->reason = status == XAIR_OK && out_result != NULL &&
+            out_result->end_kind == XAIR_LIFT_END_UNSUPPORTED ? XAIR_ERR_UNSUPPORTED_INSTRUCTION : status;
+    }
+    if (status != XAIR_OK || (out_result != NULL && out_result->end_kind == XAIR_LIFT_END_UNSUPPORTED)) {
+        xair_status reason = status == XAIR_OK ? XAIR_ERR_UNSUPPORTED_INSTRUCTION : status;
+        xair_diagnostic_set(diagnostic, reason,
+            reason == XAIR_ERR_UNSUPPORTED_INSTRUCTION ? XAIR_STAGE_DECODE : XAIR_STAGE_LIFT,
+            out_result == NULL ? (options == NULL ? 0 : options->address) :
+                (reason == XAIR_ERR_UNSUPPORTED_INSTRUCTION ? out_result->unsupported_address :
+                    (out_result->next != 0 ? out_result->next : (options == NULL ? 0 : options->address))),
+            out_result == NULL ? 0 : (uint32_t)out_result->instructions,
+            out_result == NULL ? XAIR_INVALID_ID : out_result->block,
+            XAIR_INVALID_ID, xair_status_name(reason));
+    }
+    return status;
 }
 
 xair_status xair_lift_basic_block(

@@ -1,4 +1,5 @@
 #include "xair_x86_decode.h"
+#include "xair/xair_platform.h"
 
 #include <string.h>
 
@@ -230,36 +231,39 @@ static xair_status zydis_decode_mode(
     return XAIR_OK;
 }
 
+static ZydisDecoder xair_zydis_decoder32;
+static ZydisDecoder xair_zydis_decoder64;
+static xair_once xair_zydis_once32 = XAIR_ONCE_INIT;
+static xair_once xair_zydis_once64 = XAIR_ONCE_INIT;
+static int xair_zydis_ready32;
+static int xair_zydis_ready64;
+
+static void zydis_init32_once(void) {
+    xair_zydis_ready32 = ZYAN_SUCCESS(ZydisDecoderInit(
+        &xair_zydis_decoder32, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32));
+}
+
+static void zydis_init64_once(void) {
+    xair_zydis_ready64 = ZYAN_SUCCESS(ZydisDecoderInit(
+        &xair_zydis_decoder64, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64));
+}
+
 static xair_status zydis_decode32(
     const uint8_t *bytes,
     size_t size,
     xair_x86_decoded_inst *out_inst) {
-    static ZydisDecoder decoder;
-    static int initialized = 0;
-
-    if (!initialized) {
-        if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32))) {
-            return XAIR_ERR_UNSUPPORTED;
-        }
-        initialized = 1;
-    }
-    return zydis_decode_mode(&decoder, bytes, size, 32u, out_inst);
+    xair_call_once(&xair_zydis_once32, zydis_init32_once);
+    if (!xair_zydis_ready32) return XAIR_ERR_INTERNAL;
+    return zydis_decode_mode(&xair_zydis_decoder32, bytes, size, 32u, out_inst);
 }
 
 static xair_status zydis_decode64(
     const uint8_t *bytes,
     size_t size,
     xair_x86_decoded_inst *out_inst) {
-    static ZydisDecoder decoder;
-    static int initialized = 0;
-
-    if (!initialized) {
-        if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64))) {
-            return XAIR_ERR_UNSUPPORTED;
-        }
-        initialized = 1;
-    }
-    return zydis_decode_mode(&decoder, bytes, size, 64u, out_inst);
+    xair_call_once(&xair_zydis_once64, zydis_init64_once);
+    if (!xair_zydis_ready64) return XAIR_ERR_INTERNAL;
+    return zydis_decode_mode(&xair_zydis_decoder64, bytes, size, 64u, out_inst);
 }
 
 static const xair_x86_decoder_backend xair_x86_zydis_decoder_backend = {

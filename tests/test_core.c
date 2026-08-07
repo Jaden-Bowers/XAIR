@@ -25,6 +25,26 @@ static void test_ir_version_is_v02(void) {
     assert(xair_ir_version_u32() == 0x00000200u);
 }
 
+static void test_analysis_names_are_not_truncated(void) {
+    static const char long_block[] =
+        "block_name_that_is_deliberately_longer_than_the_old_thirty_two_character_storage_limit";
+    static const char long_value[] =
+        "value_name_that_is_deliberately_longer_than_the_old_thirty_two_character_storage_limit";
+    xair_module *module = NULL;
+    xair_block_id block;
+    xair_value_id value;
+    char text[1024];
+    require_ok(xair_module_create(&module));
+    require_ok(xair_block_create(module, long_block, &block));
+    require_ok(xair_build_const_u64(module, block, xair_type_i(8), 1, long_value, &value));
+    require_ok(xair_set_return(module, block, &value, 1));
+    assert(strcmp(xair_value_name(module, value), long_value) == 0);
+    require_ok(xair_format_module(module, text, sizeof(text)));
+    assert(strstr(text, long_block) != NULL);
+    assert(strstr(text, long_value) != NULL);
+    xair_module_destroy(module);
+}
+
 static void test_module_fingerprint_is_stable_and_structural(void) {
     xair_module *module = NULL;
     xair_block_id entry;
@@ -985,6 +1005,7 @@ static void test_v02_verifier_rejects_invalid_select_and_extract(void) {
 
 int main(void) {
     test_ir_version_is_v02();
+    test_analysis_names_are_not_truncated();
     test_module_fingerprint_is_stable_and_structural();
     test_v0_golden_addr_and_flags_text();
     test_builder_freeze_makes_module_immutable();

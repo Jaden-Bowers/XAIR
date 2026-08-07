@@ -41,8 +41,14 @@ typedef struct {
     uint64_t size;
     uint32_t flags;
     uint32_t section_id;
-    char name[64];
+    const char *name;
+    const char *library;
+    uint32_t ordinal;
 } xair_binary_symbol;
+
+typedef struct {
+    xair_analysis_options analysis;
+} xair_binary_load_options;
 
 typedef struct {
     xair_binary_format format;
@@ -67,6 +73,13 @@ typedef struct {
 
 const char *xair_binary_format_name(xair_binary_format format);
 xair_status xair_binary_view_load_path(const char *path, xair_binary_view *out_view);
+xair_status xair_binary_view_load_path_ex(
+    const char *path,
+    const xair_binary_load_options *options,
+    xair_binary_view *out_view,
+    xair_analysis_result *result,
+    xair_diagnostic *diagnostic);
+void xair_binary_load_options_init(xair_binary_load_options *options);
 void xair_binary_view_destroy(xair_binary_view *view);
 const xair_binary_segment *xair_binary_view_find_segment(
     const xair_binary_view *view,

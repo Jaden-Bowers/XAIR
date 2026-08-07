@@ -1,5 +1,6 @@
 #include "xair/xair_binary.h"
 #include "xair/xair_frontend.h"
+#include "xair/xair_platform.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -48,6 +49,94 @@ static const xair_binary_symbol *find_binary_symbol(const xair_binary_view *view
     return NULL;
 }
 
+typedef struct { int iterations; int failures; } decoder_stress_argument;
+
+static int decoder_stress_worker(void *opaque) {
+    static const uint8_t bytes[] = {0x48, 0x89, 0xd8, 0xc3};
+    decoder_stress_argument *argument = (decoder_stress_argument *)opaque;
+    int i;
+    for (i = 0; i < argument->iterations; ++i) {
+        xair_module *module = NULL;
+        xair_image image;
+        xair_lift_options options;
+        xair_lift_result result;
+        memset(&options, 0, sizeof(options));
+        options.arch = XAIR_ARCH_X86_64;
+        options.address = UINT64_C(0x1000);
+        options.max_instructions = 4;
+        if (xair_module_create(&module) != XAIR_OK ||
+            xair_image_init(&image, bytes, sizeof(bytes), UINT64_C(0x1000)) != XAIR_OK ||
+            xair_lift_basic_block(module, &image, &options, &result) != XAIR_OK) argument->failures++;
+        xair_module_destroy(module);
+    }
+    return argument->failures;
+}
+
+static void test_concurrent_decoder_initialization_and_diagnostics(void) {
+    enum { THREAD_COUNT = 12 };
+    xair_thread threads[THREAD_COUNT];
+    decoder_stress_argument arguments[THREAD_COUNT];
+    size_t i;
+    for (i = 0; i < THREAD_COUNT; ++i) {
+        arguments[i].iterations = 100;
+        arguments[i].failures = 0;
+        assert(xair_thread_create(&threads[i], decoder_stress_worker, &arguments[i]));
+    }
+    for (i = 0; i < THREAD_COUNT; ++i) {
+        int result = -1;
+        assert(xair_thread_join(&threads[i], &result));
+        assert(result == 0);
+        assert(arguments[i].failures == 0);
+    }
+    {
+        static const uint8_t bytes[] = {0xc3};
+        xair_module *module = NULL;
+        xair_image image;
+        xair_lift_options options;
+        xair_lift_result lift;
+        xair_analysis_result analysis;
+        xair_diagnostic diagnostic;
+        xair_cancel_token *token = NULL;
+        memset(&options, 0, sizeof(options));
+        require_ok(xair_cancel_token_create(&token));
+        xair_cancel_token_request(token);
+        options.analysis.cancel_token = token;
+        options.arch = XAIR_ARCH_X86_64;
+        options.address = UINT64_C(0x2000);
+        require_ok(xair_module_create(&module));
+        require_ok(xair_image_init(&image, bytes, sizeof(bytes), options.address));
+        assert(xair_lift_basic_block_ex(module, &image, &options, &lift, &analysis, &diagnostic) == XAIR_ERR_CANCELED);
+        assert(analysis.state == XAIR_ANALYSIS_CANCELED);
+        assert(diagnostic.status == XAIR_ERR_CANCELED);
+        assert(diagnostic.stage == XAIR_STAGE_LIFT);
+        assert(diagnostic.address == options.address);
+        {
+            static const uint8_t binary_bytes[] = {0x7f, 'E', 'L', 'F'};
+            const char *path = "xair_canceled_loader_test.bin";
+            xair_binary_load_options load_options;
+            xair_binary_view view;
+            write_fixture_file(path, binary_bytes, sizeof(binary_bytes));
+            xair_binary_load_options_init(&load_options);
+            load_options.analysis.cancel_token = token;
+            assert(xair_binary_view_load_path_ex(path, &load_options, &view,
+                &analysis, &diagnostic) == XAIR_ERR_CANCELED);
+            assert(analysis.state == XAIR_ANALYSIS_CANCELED);
+            assert(diagnostic.status == XAIR_ERR_CANCELED);
+            assert(diagnostic.stage == XAIR_STAGE_LOADER);
+            xair_cancel_token_reset(token);
+            load_options.analysis.max_bytes = 1;
+            assert(xair_binary_view_load_path_ex(path, &load_options, &view,
+                &analysis, &diagnostic) == XAIR_ERR_RESOURCE_LIMIT);
+            assert(analysis.state == XAIR_ANALYSIS_LIMITED);
+            assert(diagnostic.status == XAIR_ERR_RESOURCE_LIMIT);
+            assert(diagnostic.stage == XAIR_STAGE_LOADER);
+            remove(path);
+        }
+        xair_cancel_token_destroy(token);
+        xair_module_destroy(module);
+    }
+}
+
 static size_t return_index_for_value(const xair_lift_result *result, xair_value_id value) {
     size_t i;
 
@@ -56,7 +145,7 @@ static size_t return_index_for_value(const xair_lift_result *result, xair_value_
             return i;
         }
     }
-    assert(!"return value not found");
+    assert(0 && "return value not found");
     return 0;
 }
 
@@ -68,7 +157,7 @@ static xair_value_id output_reg_value(const xair_lift_result *result, xair_x86_r
             return result->output_regs[i].value;
         }
     }
-    assert(!"output register not found");
+    assert(0 && "output register not found");
     return XAIR_INVALID_ID;
 }
 
@@ -80,7 +169,7 @@ static xair_value_id input_reg_value(const xair_lift_result *result, xair_x86_re
             return result->input_regs[i].value;
         }
     }
-    assert(!"input register not found");
+    assert(0 && "input register not found");
     return XAIR_INVALID_ID;
 }
 
@@ -636,6 +725,7 @@ static void test_binary_loader_reads_elf_dynamic_init_metadata(void) {
 }
 
 int main(void) {
+    test_concurrent_decoder_initialization_and_diagnostics();
     test_lift_mov_add_ret_executes();
     test_lift_zydis_decoder_explicit_if_available();
     test_lift_jz_metadata_and_condition();

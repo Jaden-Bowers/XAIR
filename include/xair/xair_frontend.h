@@ -56,6 +56,7 @@ typedef struct {
 typedef struct xair_x86_decoder_backend xair_x86_decoder_backend;
 
 typedef struct {
+    xair_analysis_options analysis;
     xair_arch arch;
     uint64_t address;
     uint16_t memory_space;
@@ -110,6 +111,13 @@ xair_status xair_lift_basic_block(
     const xair_image *image,
     const xair_lift_options *options,
     xair_lift_result *out_result);
+xair_status xair_lift_basic_block_ex(
+    xair_module *module,
+    const xair_image *image,
+    const xair_lift_options *options,
+    xair_lift_result *out_result,
+    xair_analysis_result *analysis_result,
+    xair_diagnostic *diagnostic);
 
 xair_status xair_lift_block_body_into(
     xair_module *module,

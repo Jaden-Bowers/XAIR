@@ -1,4 +1,5 @@
 #include "xair/xair_binary.h"
+#include "xair/xair_platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,6 +76,18 @@ static uint64_t read_le64(const uint8_t *bytes, size_t offset) {
 
 static int range_ok(size_t size, size_t offset, size_t need) {
     return offset <= size && need <= size - offset;
+}
+
+static xair_status loader_checkpoint(
+    const xair_analysis_options *options,
+    uint64_t started_ms) {
+    if (options == NULL) return XAIR_OK;
+    if (xair_cancel_token_requested(options->cancel_token)) return XAIR_ERR_CANCELED;
+    if (options->max_wall_time != 0 &&
+        xair_monotonic_milliseconds() - started_ms >= options->max_wall_time) {
+        return XAIR_ERR_RESOURCE_LIMIT;
+    }
+    return XAIR_OK;
 }
 
 static uint64_t max_u64(uint64_t lhs, uint64_t rhs) {
@@ -181,18 +194,14 @@ static xair_status append_segment(
     return XAIR_OK;
 }
 
-static void copy_symbol_name(char out_name[64], const char *name) {
-    size_t i = 0;
-
-    out_name[0] = '\0';
-    if (name == NULL) {
-        return;
-    }
-    while (i + 1u < 64u && name[i] != '\0') {
-        out_name[i] = name[i];
-        ++i;
-    }
-    out_name[i] = '\0';
+static char *copy_symbol_name(const char *name) {
+    size_t length;
+    char *copy;
+    if (name == NULL || name[0] == '\0') return NULL;
+    length = strlen(name);
+    copy = (char *)malloc(length + 1u);
+    if (copy != NULL) memcpy(copy, name, length + 1u);
+    return copy;
 }
 
 static char ascii_lower(char ch) {
@@ -316,12 +325,14 @@ static uint32_t section_for_va(const xair_binary_view *view, uint64_t va) {
     return segment == NULL ? UINT32_MAX : segment->section_id;
 }
 
-static xair_status append_symbol(
+static xair_status append_symbol_details(
     xair_binary_view *view,
     uint64_t va,
     uint64_t size,
     uint32_t flags,
-    const char *name) {
+    const char *name,
+    const char *library,
+    uint32_t ordinal) {
     xair_binary_symbol *next;
     xair_binary_symbol *symbol;
     size_t i;
@@ -336,9 +347,15 @@ static xair_status append_symbol(
         symbol = &view->symbols[i];
         if (symbol->va == va && symbol->flags == flags) {
             symbol->size = max_u64(symbol->size, size);
-            if (symbol->name[0] == '\0') {
-                copy_symbol_name(symbol->name, name);
+            if (symbol->name == NULL && name != NULL) {
+                symbol->name = copy_symbol_name(name);
+                if (symbol->name == NULL) return XAIR_ERR_OOM;
             }
+            if (symbol->library == NULL && library != NULL) {
+                symbol->library = copy_symbol_name(library);
+                if (symbol->library == NULL) return XAIR_ERR_OOM;
+            }
+            if (symbol->ordinal == 0) symbol->ordinal = ordinal;
             return XAIR_OK;
         }
     }
@@ -358,8 +375,26 @@ static xair_status append_symbol(
     symbol->size = size;
     symbol->flags = flags;
     symbol->section_id = section_for_va(view, va);
-    copy_symbol_name(symbol->name, name);
+    symbol->name = copy_symbol_name(name);
+    symbol->library = copy_symbol_name(library);
+    symbol->ordinal = ordinal;
+    if ((name != NULL && name[0] != '\0' && symbol->name == NULL) ||
+        (library != NULL && library[0] != '\0' && symbol->library == NULL)) {
+        free((void *)symbol->name);
+        free((void *)symbol->library);
+        view->symbol_count--;
+        return XAIR_ERR_OOM;
+    }
     return XAIR_OK;
+}
+
+static xair_status append_symbol(
+    xair_binary_view *view,
+    uint64_t va,
+    uint64_t size,
+    uint32_t flags,
+    const char *name) {
+    return append_symbol_details(view, va, size, flags, name, NULL, 0);
 }
 
 static uint32_t pe_section_perms(uint32_t characteristics) {
@@ -792,6 +827,7 @@ static xair_status parse_pe_imports(
             uint64_t thunk;
             uint64_t ordinal_mask;
             const char *name = NULL;
+            uint32_t ordinal = 0;
             uint64_t thunk_va;
             xair_status status;
 
@@ -812,14 +848,18 @@ static xair_status parse_pe_imports(
                     range_ok(size, hint_name_off, 2u)) {
                     name = bounded_string(bytes, size, hint_name_off + 2u);
                 }
+            } else {
+                ordinal = (uint32_t)(thunk & UINT64_C(0xffff));
             }
             thunk_va = view->image_base + first_thunk + thunk_i * ptr_width;
-            status = append_symbol(
+            status = append_symbol_details(
                 view,
                 thunk_va,
                 ptr_width,
                 XAIR_BINARY_SYMBOL_IMPORT | XAIR_BINARY_SYMBOL_EXTERNAL,
-                name);
+                name,
+                dll,
+                ordinal);
             if (status != XAIR_OK) {
                 return status;
             }
@@ -901,7 +941,12 @@ static uint32_t elf_segment_perms(uint32_t flags) {
     return perms;
 }
 
-static xair_status parse_pe_view(const uint8_t *bytes, size_t size, xair_binary_view *out_view) {
+static xair_status parse_pe_view(
+    const uint8_t *bytes,
+    size_t size,
+    xair_binary_view *out_view,
+    const xair_analysis_options *options,
+    uint64_t started_ms) {
     uint32_t pe_offset;
     uint16_t machine;
     uint16_t section_count;
@@ -925,6 +970,8 @@ static xair_status parse_pe_view(const uint8_t *bytes, size_t size, xair_binary_
     xair_pe_section_record *sections;
     xair_status status;
 
+    status = loader_checkpoint(options, started_ms);
+    if (status != XAIR_OK) return status;
     if (!range_ok(size, 0, 0x40u) || bytes[0] != 'M' || bytes[1] != 'Z') {
         return XAIR_ERR_UNSUPPORTED;
     }
@@ -975,6 +1022,8 @@ static xair_status parse_pe_view(const uint8_t *bytes, size_t size, xair_binary_
         uint32_t raw_offset = read_le32(bytes, off + 20u);
         uint32_t characteristics = read_le32(bytes, off + 36u);
 
+        status = loader_checkpoint(options, started_ms);
+        if (status != XAIR_OK) { free(sections); return status; }
         memcpy(sections[i].name, bytes + off, 8u);
         sections[i].name[8] = '\0';
         sections[i].virtual_address = virtual_address;
@@ -1015,10 +1064,19 @@ static xair_status parse_pe_view(const uint8_t *bytes, size_t size, xair_binary_
     }
     status = parse_pe_exports(bytes, size, out_view, sections, section_count, export_rva, export_size);
     if (status == XAIR_OK) {
+        status = loader_checkpoint(options, started_ms);
+    }
+    if (status == XAIR_OK) {
         status = parse_pe_pdata(bytes, size, out_view, sections, section_count, exception_rva, exception_size);
     }
     if (status == XAIR_OK) {
+        status = loader_checkpoint(options, started_ms);
+    }
+    if (status == XAIR_OK) {
         status = parse_pe_imports(bytes, size, out_view, sections, section_count, import_rva, import_size);
+    }
+    if (status == XAIR_OK) {
+        status = loader_checkpoint(options, started_ms);
     }
     if (status == XAIR_OK) {
         status = parse_pe_tls_callbacks(bytes, size, out_view, sections, section_count, tls_rva, tls_size);
@@ -1457,11 +1515,14 @@ static xair_status parse_elf_metadata(
     xair_binary_view *view,
     const xair_elf_section_record *sections,
     size_t section_count,
-    size_t ptr_width) {
+    size_t ptr_width,
+    const xair_analysis_options *options,
+    uint64_t started_ms) {
     size_t i;
 
     for (i = 0; i < section_count; ++i) {
-        xair_status status = XAIR_OK;
+        xair_status status = loader_checkpoint(options, started_ms);
+        if (status != XAIR_OK) return status;
 
         if (sections[i].type == 2u || sections[i].type == 11u) {
             status = parse_elf_symbols(bytes, size, view, sections, section_count, i, ptr_width);
@@ -1481,7 +1542,12 @@ static xair_status parse_elf_metadata(
     return XAIR_OK;
 }
 
-static xair_status parse_elf64_view(const uint8_t *bytes, size_t size, xair_binary_view *out_view) {
+static xair_status parse_elf64_view(
+    const uint8_t *bytes,
+    size_t size,
+    xair_binary_view *out_view,
+    const xair_analysis_options *options,
+    uint64_t started_ms) {
     uint16_t machine;
     uint64_t entry;
     uint64_t phoff;
@@ -1494,6 +1560,8 @@ static xair_status parse_elf64_view(const uint8_t *bytes, size_t size, xair_bina
     xair_elf_section_record *sections = NULL;
     xair_status status;
 
+    status = loader_checkpoint(options, started_ms);
+    if (status != XAIR_OK) return status;
     if (!range_ok(size, 0, 64u)) {
         return XAIR_ERR_RANGE;
     }
@@ -1526,6 +1594,8 @@ static xair_status parse_elf64_view(const uint8_t *bytes, size_t size, xair_bina
         uint64_t filesz = read_le64(bytes, off + 32u);
         uint64_t memsz = read_le64(bytes, off + 40u);
 
+        status = loader_checkpoint(options, started_ms);
+        if (status != XAIR_OK) return status;
         if (type == XAIR_ELF_PT_LOAD) {
             status = append_segment(
                 out_view,
@@ -1549,6 +1619,8 @@ static xair_status parse_elf64_view(const uint8_t *bytes, size_t size, xair_bina
         size_t off = (size_t)phoff + i * (size_t)phentsize;
         uint32_t type = read_le32(bytes, off);
 
+        status = loader_checkpoint(options, started_ms);
+        if (status != XAIR_OK) return status;
         if (type == XAIR_ELF_PT_GNU_EH_FRAME) {
             uint64_t file_offset = read_le64(bytes, off + 8u);
             uint64_t vaddr = read_le64(bytes, off + 16u);
@@ -1578,6 +1650,8 @@ static xair_status parse_elf64_view(const uint8_t *bytes, size_t size, xair_bina
         for (i = 0; i < shnum; ++i) {
             size_t off = (size_t)shoff + i * (size_t)shentsize;
 
+            status = loader_checkpoint(options, started_ms);
+            if (status != XAIR_OK) { free(sections); return status; }
             sections[i].type = read_le32(bytes, off + 4u);
             sections[i].address = read_le64(bytes, off + 16u);
             sections[i].offset = read_le64(bytes, off + 24u);
@@ -1585,7 +1659,7 @@ static xair_status parse_elf64_view(const uint8_t *bytes, size_t size, xair_bina
             sections[i].link = read_le32(bytes, off + 40u);
             sections[i].entry_size = read_le64(bytes, off + 56u);
         }
-        status = parse_elf_metadata(bytes, size, out_view, sections, shnum, 8u);
+        status = parse_elf_metadata(bytes, size, out_view, sections, shnum, 8u, options, started_ms);
         free(sections);
         if (status != XAIR_OK) {
             return status;
@@ -1594,7 +1668,12 @@ static xair_status parse_elf64_view(const uint8_t *bytes, size_t size, xair_bina
     return XAIR_OK;
 }
 
-static xair_status parse_elf32_view(const uint8_t *bytes, size_t size, xair_binary_view *out_view) {
+static xair_status parse_elf32_view(
+    const uint8_t *bytes,
+    size_t size,
+    xair_binary_view *out_view,
+    const xair_analysis_options *options,
+    uint64_t started_ms) {
     uint16_t machine;
     uint32_t entry;
     uint32_t phoff;
@@ -1607,6 +1686,8 @@ static xair_status parse_elf32_view(const uint8_t *bytes, size_t size, xair_bina
     xair_elf_section_record *sections = NULL;
     xair_status status;
 
+    status = loader_checkpoint(options, started_ms);
+    if (status != XAIR_OK) return status;
     if (!range_ok(size, 0, 52u)) {
         return XAIR_ERR_RANGE;
     }
@@ -1638,6 +1719,8 @@ static xair_status parse_elf32_view(const uint8_t *bytes, size_t size, xair_bina
         uint32_t memsz = read_le32(bytes, off + 20u);
         uint32_t flags = read_le32(bytes, off + 24u);
 
+        status = loader_checkpoint(options, started_ms);
+        if (status != XAIR_OK) return status;
         if (type == XAIR_ELF_PT_LOAD) {
             status = append_segment(
                 out_view,
@@ -1661,6 +1744,8 @@ static xair_status parse_elf32_view(const uint8_t *bytes, size_t size, xair_bina
         size_t off = (size_t)phoff + i * (size_t)phentsize;
         uint32_t type = read_le32(bytes, off);
 
+        status = loader_checkpoint(options, started_ms);
+        if (status != XAIR_OK) return status;
         if (type == XAIR_ELF_PT_GNU_EH_FRAME) {
             uint32_t file_offset = read_le32(bytes, off + 4u);
             uint32_t vaddr = read_le32(bytes, off + 8u);
@@ -1690,6 +1775,8 @@ static xair_status parse_elf32_view(const uint8_t *bytes, size_t size, xair_bina
         for (i = 0; i < shnum; ++i) {
             size_t off = (size_t)shoff + i * (size_t)shentsize;
 
+            status = loader_checkpoint(options, started_ms);
+            if (status != XAIR_OK) { free(sections); return status; }
             sections[i].type = read_le32(bytes, off + 4u);
             sections[i].address = read_le32(bytes, off + 12u);
             sections[i].offset = read_le32(bytes, off + 16u);
@@ -1697,7 +1784,7 @@ static xair_status parse_elf32_view(const uint8_t *bytes, size_t size, xair_bina
             sections[i].link = read_le32(bytes, off + 24u);
             sections[i].entry_size = read_le32(bytes, off + 36u);
         }
-        status = parse_elf_metadata(bytes, size, out_view, sections, shnum, 4u);
+        status = parse_elf_metadata(bytes, size, out_view, sections, shnum, 4u, options, started_ms);
         free(sections);
         if (status != XAIR_OK) {
             return status;
@@ -1706,16 +1793,21 @@ static xair_status parse_elf32_view(const uint8_t *bytes, size_t size, xair_bina
     return XAIR_OK;
 }
 
-static xair_status parse_elf_view(const uint8_t *bytes, size_t size, xair_binary_view *out_view) {
+static xair_status parse_elf_view(
+    const uint8_t *bytes,
+    size_t size,
+    xair_binary_view *out_view,
+    const xair_analysis_options *options,
+    uint64_t started_ms) {
     if (!range_ok(size, 0, 16u) || bytes[0] != 0x7fu || bytes[1] != 'E' ||
         bytes[2] != 'L' || bytes[3] != 'F' || bytes[5] != 1u) {
         return XAIR_ERR_UNSUPPORTED;
     }
     if (bytes[4] == 1u) {
-        return parse_elf32_view(bytes, size, out_view);
+        return parse_elf32_view(bytes, size, out_view, options, started_ms);
     }
     if (bytes[4] == 2u) {
-        return parse_elf64_view(bytes, size, out_view);
+        return parse_elf64_view(bytes, size, out_view, options, started_ms);
     }
     return XAIR_ERR_UNSUPPORTED;
 }
@@ -1732,27 +1824,95 @@ const char *xair_binary_format_name(xair_binary_format format) {
 }
 
 xair_status xair_binary_view_load_path(const char *path, xair_binary_view *out_view) {
+    xair_binary_load_options options;
+    xair_binary_load_options_init(&options);
+    return xair_binary_view_load_path_ex(path, &options, out_view, NULL, NULL);
+}
+
+void xair_binary_load_options_init(xair_binary_load_options *options) {
+    if (options != NULL) {
+        memset(options, 0, sizeof(*options));
+        xair_analysis_options_init(&options->analysis);
+    }
+}
+
+xair_status xair_binary_view_load_path_ex(
+    const char *path,
+    const xair_binary_load_options *options,
+    xair_binary_view *out_view,
+    xair_analysis_result *result,
+    xair_diagnostic *diagnostic) {
     uint8_t *file_bytes = NULL;
     size_t file_size = 0;
     xair_status status;
+    uint64_t started = xair_monotonic_milliseconds();
+    xair_binary_load_options defaults;
+    const xair_analysis_options *limits;
 
     if (path == NULL || out_view == NULL) {
+        xair_diagnostic_set(diagnostic, XAIR_ERR_BAD_ARG, XAIR_STAGE_INPUT, 0, 0,
+            XAIR_INVALID_ID, XAIR_INVALID_ID, "loader requires a path and output view");
         return XAIR_ERR_BAD_ARG;
+    }
+    if (options == NULL) {
+        xair_binary_load_options_init(&defaults);
+        options = &defaults;
+    }
+    limits = &options->analysis;
+    if (result != NULL) {
+        memset(result, 0, sizeof(*result));
+        result->state = XAIR_ANALYSIS_FAILED;
+    }
+    xair_diagnostic_init(diagnostic);
+    if (xair_cancel_token_requested(limits->cancel_token)) {
+        if (result != NULL) { result->state = XAIR_ANALYSIS_CANCELED; result->reason = XAIR_ERR_CANCELED; }
+        xair_diagnostic_set(diagnostic, XAIR_ERR_CANCELED, XAIR_STAGE_LOADER, 0, 0,
+            XAIR_INVALID_ID, XAIR_INVALID_ID, "binary loading canceled before parsing");
+        return XAIR_ERR_CANCELED;
     }
     memset(out_view, 0, sizeof(*out_view));
     out_view->format = XAIR_BINARY_FORMAT_UNKNOWN;
     status = read_file(path, &file_bytes, &file_size);
     if (status != XAIR_OK) {
+        xair_diagnostic_set(diagnostic, status, XAIR_STAGE_INPUT, 0, 0,
+            XAIR_INVALID_ID, XAIR_INVALID_ID, "unable to read binary input");
         return status;
     }
-    status = parse_elf_view(file_bytes, file_size, out_view);
+    if ((limits->max_bytes != 0 && file_size > limits->max_bytes) ||
+        (limits->max_memory != 0 && file_size > limits->max_memory)) {
+        free(file_bytes);
+        if (result != NULL) { result->state = XAIR_ANALYSIS_LIMITED; result->reason = XAIR_ERR_RESOURCE_LIMIT; }
+        xair_diagnostic_set(diagnostic, XAIR_ERR_RESOURCE_LIMIT, XAIR_STAGE_LOADER, 0, 0,
+            XAIR_INVALID_ID, XAIR_INVALID_ID, "binary byte or memory budget exceeded");
+        return XAIR_ERR_RESOURCE_LIMIT;
+    }
+    if (limits->progress_callback != NULL) limits->progress_callback(XAIR_STAGE_LOADER, 0, file_size, limits->progress_user);
+    status = parse_elf_view(file_bytes, file_size, out_view, limits, started);
     if (status == XAIR_ERR_UNSUPPORTED) {
-        status = parse_pe_view(file_bytes, file_size, out_view);
+        status = parse_pe_view(file_bytes, file_size, out_view, limits, started);
     }
     free(file_bytes);
+    if (status == XAIR_OK && ((limits->max_segments != 0 && out_view->segment_count > limits->max_segments) ||
+        (limits->max_symbols != 0 && out_view->symbol_count > limits->max_symbols))) {
+        status = XAIR_ERR_RESOURCE_LIMIT;
+    }
+    if (status == XAIR_OK && xair_cancel_token_requested(limits->cancel_token)) status = XAIR_ERR_CANCELED;
+    if (status == XAIR_OK && limits->max_wall_time != 0 &&
+        xair_monotonic_milliseconds() - started >= limits->max_wall_time) status = XAIR_ERR_RESOURCE_LIMIT;
     if (status != XAIR_OK) {
         xair_binary_view_destroy(out_view);
+        if (result != NULL) {
+            result->state = status == XAIR_ERR_CANCELED ? XAIR_ANALYSIS_CANCELED :
+                status == XAIR_ERR_RESOURCE_LIMIT ? XAIR_ANALYSIS_LIMITED : XAIR_ANALYSIS_FAILED;
+            result->reason = status;
+        }
+        xair_diagnostic_set(diagnostic, status, XAIR_STAGE_LOADER, 0, 0,
+            XAIR_INVALID_ID, XAIR_INVALID_ID, xair_status_name(status));
+    } else {
+        if (limits->progress_callback != NULL) limits->progress_callback(XAIR_STAGE_LOADER, file_size, file_size, limits->progress_user);
+        if (result != NULL) { result->state = XAIR_ANALYSIS_COMPLETE; result->reason = XAIR_OK; result->completed = file_size; result->total = file_size; }
     }
+    if (result != NULL) result->elapsed_ms = xair_monotonic_milliseconds() - started;
     return status;
 }
 
@@ -1764,6 +1924,10 @@ void xair_binary_view_destroy(xair_binary_view *view) {
     }
     for (i = 0; i < view->segment_count; ++i) {
         free(view->segments[i].bytes);
+    }
+    for (i = 0; i < view->symbol_count; ++i) {
+        free((void *)view->symbols[i].name);
+        free((void *)view->symbols[i].library);
     }
     free(view->segments);
     free(view->symbols);

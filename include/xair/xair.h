@@ -23,8 +23,80 @@ typedef enum {
     XAIR_ERR_BAD_ARG,
     XAIR_ERR_RANGE,
     XAIR_ERR_VERIFY,
-    XAIR_ERR_UNSUPPORTED
+    XAIR_ERR_UNSUPPORTED,
+    XAIR_ERR_MALFORMED_BINARY,
+    XAIR_ERR_RESOURCE_LIMIT,
+    XAIR_ERR_UNSUPPORTED_ARCH,
+    XAIR_ERR_UNSUPPORTED_INSTRUCTION,
+    XAIR_ERR_INCOMPLETE,
+    XAIR_ERR_SOLVER_TIMEOUT,
+    XAIR_ERR_SOLVER_UNKNOWN,
+    XAIR_ERR_CANCELED,
+    XAIR_ERR_INTERNAL
 } xair_status;
+
+typedef enum {
+    XAIR_STAGE_NONE = 0,
+    XAIR_STAGE_INPUT,
+    XAIR_STAGE_LOADER,
+    XAIR_STAGE_DECODE,
+    XAIR_STAGE_LIFT,
+    XAIR_STAGE_CFG,
+    XAIR_STAGE_VERIFY,
+    XAIR_STAGE_SYMBOLIC,
+    XAIR_STAGE_SOLVER,
+    XAIR_STAGE_EXECUTION
+} xair_stage;
+
+typedef enum {
+    XAIR_ANALYSIS_COMPLETE = 0,
+    XAIR_ANALYSIS_PARTIAL,
+    XAIR_ANALYSIS_LIMITED,
+    XAIR_ANALYSIS_CANCELED,
+    XAIR_ANALYSIS_FAILED
+} xair_analysis_state;
+
+typedef struct xair_cancel_token xair_cancel_token;
+
+typedef struct {
+    xair_status status;
+    xair_stage stage;
+    uint64_t address;
+    uint32_t instruction_id;
+    xair_block_id block;
+    xair_op_id op;
+    const char *message;
+    char message_storage[256];
+} xair_diagnostic;
+
+typedef void (*xair_progress_callback)(
+    xair_stage stage,
+    uint64_t completed,
+    uint64_t total,
+    void *user);
+
+typedef struct {
+    uint64_t max_bytes;
+    size_t max_segments;
+    size_t max_symbols;
+    size_t max_functions;
+    size_t max_blocks;
+    size_t max_edges;
+    size_t max_ir_values;
+    size_t max_memory;
+    uint64_t max_wall_time;
+    const xair_cancel_token *cancel_token;
+    xair_progress_callback progress_callback;
+    void *progress_user;
+} xair_analysis_options;
+
+typedef struct {
+    xair_analysis_state state;
+    xair_status reason;
+    uint64_t elapsed_ms;
+    uint64_t completed;
+    uint64_t total;
+} xair_analysis_result;
 
 typedef enum {
     XAIR_TYPE_INVALID = 0,
@@ -199,6 +271,24 @@ int xair_type_equal(xair_type lhs, xair_type rhs);
 int xair_type_is_valid(xair_type type);
 
 const char *xair_status_name(xair_status status);
+const char *xair_stage_name(xair_stage stage);
+const char *xair_analysis_state_name(xair_analysis_state state);
+void xair_diagnostic_init(xair_diagnostic *diagnostic);
+void xair_diagnostic_set(
+    xair_diagnostic *diagnostic,
+    xair_status status,
+    xair_stage stage,
+    uint64_t address,
+    uint32_t instruction_id,
+    xair_block_id block,
+    xair_op_id op,
+    const char *message);
+void xair_analysis_options_init(xair_analysis_options *options);
+xair_status xair_cancel_token_create(xair_cancel_token **out_token);
+void xair_cancel_token_destroy(xair_cancel_token *token);
+void xair_cancel_token_request(xair_cancel_token *token);
+void xair_cancel_token_reset(xair_cancel_token *token);
+int xair_cancel_token_requested(const xair_cancel_token *token);
 const char *xair_opcode_name(xair_opcode opcode);
 const char *xair_ir_version_string(void);
 uint32_t xair_ir_version_u32(void);
