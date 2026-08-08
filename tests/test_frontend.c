@@ -789,6 +789,12 @@ static void test_binary_loader_reads_elf_dynamic_init_metadata(void) {
 
 static void test_lift_win64_call_is_first_class_and_provenanced(void) {
     static const uint8_t bytes[] = {0xe8, 0x10, 0x00, 0x00, 0x00, 0xc3};
+    const uint64_t argument_registers = (UINT64_C(1) << XAIR_X86_RCX) |
+        (UINT64_C(1) << XAIR_X86_RDX) | (UINT64_C(1) << XAIR_X86_R8) |
+        (UINT64_C(1) << XAIR_X86_R9);
+    const uint64_t caller_saved_registers = argument_registers |
+        (UINT64_C(1) << XAIR_X86_RAX) | (UINT64_C(1) << XAIR_X86_R10) |
+        (UINT64_C(1) << XAIR_X86_R11);
     xair_image image;
     xair_lift_options options;
     xair_lift_result lift;
@@ -814,12 +820,95 @@ static void test_lift_win64_call_is_first_class_and_provenanced(void) {
     assert(attributes.kind == XAIR_ATTR_CALL);
     assert(attributes.calling_convention == XAIR_CC_WIN64);
     assert(attributes.direct_target == 0x140001015);
-    assert((attributes.effects & XAIR_EFFECT_WRITE_MEMORY) != 0);
+    assert(attributes.register_reads == argument_registers);
+    assert(attributes.register_writes == caller_saved_registers);
+    assert((attributes.effects & (XAIR_EFFECT_READ_MEMORY | XAIR_EFFECT_WRITE_MEMORY |
+        XAIR_EFFECT_WRITE_FLAGS | XAIR_EFFECT_MAY_FAULT)) ==
+        (XAIR_EFFECT_READ_MEMORY | XAIR_EFFECT_WRITE_MEMORY |
+        XAIR_EFFECT_WRITE_FLAGS | XAIR_EFFECT_MAY_FAULT));
     require_ok(xair_op_sources(module, 0, &sources, &source_count));
     assert(source_count == 1);
     require_ok(xair_module_get_source(module, sources[0], &source));
     assert(source.location.instruction_va == image.base);
     assert(source.location.instruction_length == 5);
+    require_ok(xair_verify_module(module, NULL));
+    xair_module_destroy(module);
+}
+
+static void test_lift_sysv_and_x86_calls_use_selected_abi(void) {
+    static const uint8_t bytes[] = {0xe8, 0x10, 0x00, 0x00, 0x00, 0xc3};
+    static const uint8_t indirect_bytes[] = {0xff, 0xd0};
+    xair_image image;
+    xair_image indirect_image;
+    xair_lift_options options;
+    xair_lift_result lift;
+    xair_module *module = NULL;
+    xair_op_view_v3 call;
+    xair_op_attributes attributes;
+    uint64_t sysv_args = (UINT64_C(1) << XAIR_X86_RDI) |
+        (UINT64_C(1) << XAIR_X86_RSI) | (UINT64_C(1) << XAIR_X86_RDX) |
+        (UINT64_C(1) << XAIR_X86_RCX) | (UINT64_C(1) << XAIR_X86_R8) |
+        (UINT64_C(1) << XAIR_X86_R9);
+    uint64_t sysv_clobbers = sysv_args | (UINT64_C(1) << XAIR_X86_RAX) |
+        (UINT64_C(1) << XAIR_X86_R10) | (UINT64_C(1) << XAIR_X86_R11);
+
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x401000));
+    memset(&options, 0, sizeof(options));
+    options.arch = XAIR_ARCH_X86_64;
+    options.address = image.base;
+    options.calling_convention = XAIR_CC_SYSV_X64;
+    require_ok(xair_module_create(&module));
+    require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    require_ok(xair_module_get_op_v3(module, 0, &call));
+    require_ok(xair_op_attributes_get(module, 0, &attributes));
+    assert(call.opcode == XAIR_OP_CALL);
+    assert(call.input_count == 7 && call.result_count == 10);
+    assert(attributes.calling_convention == XAIR_CC_SYSV_X64);
+    assert((attributes.register_reads & sysv_args) == sysv_args);
+    assert((attributes.register_writes & sysv_clobbers) == sysv_clobbers);
+    assert((attributes.effects & (XAIR_EFFECT_READ_MEMORY |
+                                  XAIR_EFFECT_WRITE_MEMORY)) ==
+           (XAIR_EFFECT_READ_MEMORY | XAIR_EFFECT_WRITE_MEMORY));
+    require_ok(xair_verify_module(module, NULL));
+    xair_module_destroy(module);
+
+    module = NULL;
+    require_ok(xair_image_init(&indirect_image, indirect_bytes,
+                               sizeof(indirect_bytes), 0x402000));
+    memset(&options, 0, sizeof(options));
+    options.arch = XAIR_ARCH_X86_64;
+    options.address = indirect_image.base;
+    options.calling_convention = XAIR_CC_SYSV_X64;
+    require_ok(xair_module_create(&module));
+    require_ok(xair_lift_basic_block(module, &indirect_image, &options, &lift));
+    require_ok(xair_module_get_op_v3(module, 0, &call));
+    require_ok(xair_op_attributes_get(module, 0, &attributes));
+    assert(call.opcode == XAIR_OP_CALL);
+    assert(call.input_count == 8 && call.result_count == 10);
+    assert(attributes.call_kind == XAIR_CALL_INDIRECT);
+    assert(attributes.calling_convention == XAIR_CC_SYSV_X64);
+    assert(attributes.direct_target == 0);
+    assert((attributes.register_reads & sysv_args) == sysv_args);
+    assert((attributes.register_writes & sysv_clobbers) == sysv_clobbers);
+    require_ok(xair_verify_module(module, NULL));
+    xair_module_destroy(module);
+
+    module = NULL;
+    memset(&options, 0, sizeof(options));
+    options.arch = XAIR_ARCH_X86_32;
+    options.address = image.base;
+    options.calling_convention = XAIR_CC_CDECL_X86;
+    require_ok(xair_module_create(&module));
+    require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    require_ok(xair_module_get_op_v3(module, 0, &call));
+    require_ok(xair_op_attributes_get(module, 0, &attributes));
+    assert(call.input_count == 1 && call.result_count == 4);
+    assert(attributes.calling_convention == XAIR_CC_CDECL_X86);
+    assert(attributes.register_reads == 0);
+    assert(attributes.register_writes ==
+           ((UINT64_C(1) << XAIR_X86_RAX) |
+            (UINT64_C(1) << XAIR_X86_RCX) |
+            (UINT64_C(1) << XAIR_X86_RDX)));
     require_ok(xair_verify_module(module, NULL));
     xair_module_destroy(module);
 }
@@ -1299,6 +1388,7 @@ int main(void) {
     test_lift_x86_32_mov_add_ret_executes();
     test_lift_block_body_into_existing_block();
     test_lift_win64_call_is_first_class_and_provenanced();
+    test_lift_sysv_and_x86_calls_use_selected_abi();
     test_canonical_decoder_records_aliases_effects_and_errors();
     test_canonical_decoder_all_conditions();
     test_partial_register_aliases_execute_exactly();

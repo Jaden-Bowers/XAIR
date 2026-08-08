@@ -2,6 +2,7 @@
 #include "xair/xair_platform.h"
 
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -40,6 +41,14 @@
 #define XAIR_PE_SCN_MEM_EXECUTE 0x20000000u
 #define XAIR_PE_SCN_MEM_READ 0x40000000u
 #define XAIR_PE_SCN_MEM_WRITE 0x80000000u
+
+#define XAIR_BINARY_DEFAULT_MAX_BYTES (UINT64_C(512) * 1024u * 1024u)
+#define XAIR_BINARY_DEFAULT_MAX_SEGMENTS 65536u
+#define XAIR_BINARY_DEFAULT_MAX_SYMBOLS 1000000u
+#define XAIR_BINARY_DEFAULT_MAX_METADATA 2000000u
+#define XAIR_BINARY_DEFAULT_MAX_DIRECTORY_ENTRIES 1000000u
+#define XAIR_BINARY_DEFAULT_MAX_STRING_BYTES (1024u * 1024u)
+#define XAIR_BINARY_DEFAULT_MAX_MEMORY ((size_t)1024u * 1024u * 1024u)
 
 typedef struct {
     uint32_t virtual_address;
@@ -98,7 +107,84 @@ static uint64_t min_u64(uint64_t lhs, uint64_t rhs) {
     return lhs < rhs ? lhs : rhs;
 }
 
-static xair_status read_file(const char *path, uint8_t **out_bytes, size_t *out_size) {
+static int add_u64_ok(uint64_t lhs, uint64_t rhs, uint64_t *out) {
+    if (rhs > UINT64_MAX - lhs) return 0;
+    *out = lhs + rhs;
+    return 1;
+}
+
+static xair_status account_memory(xair_binary_view *view, size_t amount) {
+    if (amount > SIZE_MAX - view->_memory_used ||
+        (view->_memory_limit != 0 && amount > view->_memory_limit - view->_memory_used)) {
+        return XAIR_ERR_RESOURCE_LIMIT;
+    }
+    view->_memory_used += amount;
+    return XAIR_OK;
+}
+
+static char *copy_metadata_string(xair_binary_view *view, const char *text) {
+    size_t length;
+    char *copy;
+    if (text == NULL || text[0] == '\0') return NULL;
+    length = strlen(text);
+    if (length > view->_string_limit || account_memory(view, length + 1u) != XAIR_OK) return NULL;
+    copy = (char *)malloc(length + 1u);
+    if (copy != NULL) memcpy(copy, text, length + 1u);
+    return copy;
+}
+
+static xair_status append_metadata(
+    xair_binary_view *view,
+    xair_binary_metadata_kind kind,
+    xair_binary_metadata_source source,
+    xair_binary_metadata_confidence confidence,
+    uint32_t flags,
+    uint32_t section_id,
+    uint64_t va,
+    uint64_t item_size,
+    uint64_t file_offset,
+    uint64_t auxiliary,
+    uint32_t ordinal,
+    const char *name,
+    const char *module,
+    const char *forwarder) {
+    xair_binary_metadata *next;
+    xair_binary_metadata *item;
+    if (view->metadata_count >= view->_metadata_limit ||
+        view->metadata_count >= (size_t)UINT32_MAX || view->metadata_count == SIZE_MAX) {
+        return XAIR_ERR_RESOURCE_LIMIT;
+    }
+    if (account_memory(view, sizeof(*item)) != XAIR_OK) return XAIR_ERR_RESOURCE_LIMIT;
+    next = (xair_binary_metadata *)realloc(
+        view->metadata, (view->metadata_count + 1u) * sizeof(*view->metadata));
+    if (next == NULL) return XAIR_ERR_OOM;
+    view->metadata = next;
+    item = &view->metadata[view->metadata_count];
+    memset(item, 0, sizeof(*item));
+    item->id = (uint32_t)view->metadata_count;
+    view->metadata_count++;
+    item->kind = kind;
+    item->source = source;
+    item->confidence = confidence;
+    item->flags = flags;
+    item->section_id = section_id;
+    item->va = va;
+    item->size = item_size;
+    item->file_offset = file_offset;
+    item->auxiliary = auxiliary;
+    item->ordinal = ordinal;
+    item->name = copy_metadata_string(view, name);
+    item->module = copy_metadata_string(view, module);
+    item->forwarder = copy_metadata_string(view, forwarder);
+    if ((name != NULL && name[0] != '\0' && item->name == NULL) ||
+        (module != NULL && module[0] != '\0' && item->module == NULL) ||
+        (forwarder != NULL && forwarder[0] != '\0' && item->forwarder == NULL)) {
+        return XAIR_ERR_RESOURCE_LIMIT;
+    }
+    return XAIR_OK;
+}
+
+static xair_status read_file(const char *path, uint64_t max_bytes, uint8_t **out_bytes, size_t *out_size) {
     FILE *file;
     long file_size;
     uint8_t *bytes;
@@ -119,6 +205,11 @@ static xair_status read_file(const char *path, uint8_t **out_bytes, size_t *out_
     if (file_size < 0) {
         fclose(file);
         return XAIR_ERR_BAD_ARG;
+    }
+    if ((uint64_t)file_size > (uint64_t)SIZE_MAX ||
+        (max_bytes != 0 && (uint64_t)file_size > max_bytes)) {
+        fclose(file);
+        return XAIR_ERR_RESOURCE_LIMIT;
     }
     if (fseek(file, 0, SEEK_SET) != 0) {
         fclose(file);
@@ -158,12 +249,16 @@ static xair_status append_segment(
     if (mem_size == 0) {
         return XAIR_OK;
     }
+    if (view->segment_count >= view->_segment_limit) return XAIR_ERR_RESOURCE_LIMIT;
     if (file_offset > (uint64_t)SIZE_MAX || segment_file_size > (uint64_t)SIZE_MAX) {
         return XAIR_ERR_RANGE;
     }
     segment_size = (size_t)segment_file_size;
     if (!range_ok(file_size, (size_t)file_offset, segment_size)) {
         return XAIR_ERR_RANGE;
+    }
+    if (account_memory(view, sizeof(*segment) + segment_size) != XAIR_OK) {
+        return XAIR_ERR_RESOURCE_LIMIT;
     }
     if (view->segment_count == (size_t)UINT32_MAX || view->segment_count == SIZE_MAX) {
         return XAIR_ERR_RANGE;
@@ -194,13 +289,22 @@ static xair_status append_segment(
     return XAIR_OK;
 }
 
-static char *copy_symbol_name(const char *name) {
+static char *copy_symbol_name(
+    xair_binary_view *view,
+    const char *name,
+    xair_status *out_status) {
     size_t length;
     char *copy;
+    if (out_status != NULL) *out_status = XAIR_OK;
     if (name == NULL || name[0] == '\0') return NULL;
     length = strlen(name);
+    if (length > view->_string_limit || account_memory(view, length + 1u) != XAIR_OK) {
+        if (out_status != NULL) *out_status = XAIR_ERR_RESOURCE_LIMIT;
+        return NULL;
+    }
     copy = (char *)malloc(length + 1u);
     if (copy != NULL) memcpy(copy, name, length + 1u);
+    else if (out_status != NULL) *out_status = XAIR_ERR_OOM;
     return copy;
 }
 
@@ -298,6 +402,19 @@ static const char *bounded_string(const uint8_t *bytes, size_t size, size_t offs
     return NULL;
 }
 
+static const char *bounded_string_span(
+    const uint8_t *bytes,
+    size_t size,
+    size_t offset,
+    size_t span) {
+    size_t i;
+    if (!range_ok(size, offset, span)) return NULL;
+    for (i = 0; i < span; ++i) {
+        if (bytes[offset + i] == 0) return (const char *)(bytes + offset);
+    }
+    return NULL;
+}
+
 static const xair_binary_segment *find_segment_any(
     const xair_binary_view *view,
     uint64_t va) {
@@ -336,6 +453,9 @@ static xair_status append_symbol_details(
     xair_binary_symbol *next;
     xair_binary_symbol *symbol;
     size_t i;
+    xair_status copy_status = XAIR_OK;
+
+    if (view->symbol_count >= view->_symbol_limit) return XAIR_ERR_RESOURCE_LIMIT;
 
     if (symbol_name_is_no_return(name)) {
         flags |= XAIR_BINARY_SYMBOL_NO_RETURN;
@@ -348,12 +468,12 @@ static xair_status append_symbol_details(
         if (symbol->va == va && symbol->flags == flags) {
             symbol->size = max_u64(symbol->size, size);
             if (symbol->name == NULL && name != NULL) {
-                symbol->name = copy_symbol_name(name);
-                if (symbol->name == NULL) return XAIR_ERR_OOM;
+                symbol->name = copy_symbol_name(view, name, &copy_status);
+                if (symbol->name == NULL && name[0] != '\0') return copy_status;
             }
             if (symbol->library == NULL && library != NULL) {
-                symbol->library = copy_symbol_name(library);
-                if (symbol->library == NULL) return XAIR_ERR_OOM;
+                symbol->library = copy_symbol_name(view, library, &copy_status);
+                if (symbol->library == NULL && library[0] != '\0') return copy_status;
             }
             if (symbol->ordinal == 0) symbol->ordinal = ordinal;
             return XAIR_OK;
@@ -362,6 +482,7 @@ static xair_status append_symbol_details(
     if (view->symbol_count == SIZE_MAX || view->symbol_count == (size_t)UINT32_MAX) {
         return XAIR_ERR_RANGE;
     }
+    if (account_memory(view, sizeof(*symbol)) != XAIR_OK) return XAIR_ERR_RESOURCE_LIMIT;
     next = (xair_binary_symbol *)realloc(
         view->symbols,
         (view->symbol_count + 1u) * sizeof(*view->symbols));
@@ -375,15 +496,19 @@ static xair_status append_symbol_details(
     symbol->size = size;
     symbol->flags = flags;
     symbol->section_id = section_for_va(view, va);
-    symbol->name = copy_symbol_name(name);
-    symbol->library = copy_symbol_name(library);
+    symbol->name = copy_symbol_name(view, name, &copy_status);
+    if (symbol->name == NULL && name != NULL && name[0] != '\0') {
+        view->symbol_count--;
+        return copy_status;
+    }
+    symbol->library = copy_symbol_name(view, library, &copy_status);
     symbol->ordinal = ordinal;
     if ((name != NULL && name[0] != '\0' && symbol->name == NULL) ||
         (library != NULL && library[0] != '\0' && symbol->library == NULL)) {
         free((void *)symbol->name);
         free((void *)symbol->library);
         view->symbol_count--;
-        return XAIR_ERR_OOM;
+        return copy_status;
     }
     return XAIR_OK;
 }
@@ -440,6 +565,10 @@ static int pe_rva_to_file(
     return 0;
 }
 
+static int pe_rva_to_va(const xair_binary_view *view, uint32_t rva, uint64_t *out_va) {
+    return add_u64_ok(view->image_base, rva, out_va);
+}
+
 static xair_status parse_pe_exports(
     const uint8_t *bytes,
     size_t size,
@@ -451,36 +580,37 @@ static xair_status parse_pe_exports(
     size_t dir_off;
     uint32_t function_count;
     uint32_t name_count;
+    uint32_t ordinal_base;
     uint32_t functions_rva;
     uint32_t names_rva;
     uint32_t ordinals_rva;
     size_t functions_off;
     size_t i;
 
-    if (export_rva == 0 || export_size == 0 ||
-        !pe_rva_to_file(sections, section_count, export_rva, &dir_off) ||
-        !range_ok(size, dir_off, 40u)) {
-        return XAIR_OK;
-    }
+    if (export_rva == 0 || export_size == 0) return XAIR_OK;
+    if (!pe_rva_to_file(sections, section_count, export_rva, &dir_off) ||
+        !range_ok(size, dir_off, 40u)) return XAIR_ERR_MALFORMED_BINARY;
+    ordinal_base = read_le32(bytes, dir_off + 16u);
     function_count = read_le32(bytes, dir_off + 20u);
     name_count = read_le32(bytes, dir_off + 24u);
     functions_rva = read_le32(bytes, dir_off + 28u);
     names_rva = read_le32(bytes, dir_off + 32u);
     ordinals_rva = read_le32(bytes, dir_off + 36u);
-    if (function_count > 100000u ||
+    if (function_count > view->_directory_entry_limit || name_count > view->_directory_entry_limit ||
         !pe_rva_to_file(sections, section_count, functions_rva, &functions_off) ||
         !range_ok(size, functions_off, (size_t)function_count * 4u)) {
-        return XAIR_OK;
+        return XAIR_ERR_MALFORMED_BINARY;
     }
     for (i = 0; i < function_count; ++i) {
         uint32_t func_rva = read_le32(bytes, functions_off + i * 4u);
-        uint64_t va = view->image_base + func_rva;
+        uint64_t va;
         const char *name = NULL;
+        const char *forwarder = NULL;
+        uint32_t ordinal = ordinal_base + (uint32_t)i;
+        xair_status metadata_status;
 
-        if (func_rva == 0 || (func_rva >= export_rva && func_rva - export_rva < export_size) ||
-            !view_va_is_executable(view, va)) {
-            continue;
-        }
+        if (func_rva == 0) continue;
+        if (!pe_rva_to_va(view, func_rva, &va)) return XAIR_ERR_MALFORMED_BINARY;
         if (name_count <= 100000u && names_rva != 0 && ordinals_rva != 0) {
             size_t names_off;
             size_t ordinals_off;
@@ -491,9 +621,9 @@ static xair_status parse_pe_exports(
                 range_ok(size, names_off, (size_t)name_count * 4u) &&
                 range_ok(size, ordinals_off, (size_t)name_count * 2u)) {
                 for (j = 0; j < name_count; ++j) {
-                    uint16_t ordinal = read_le16(bytes, ordinals_off + j * 2u);
+                    uint16_t ordinal_index = read_le16(bytes, ordinals_off + j * 2u);
 
-                    if ((size_t)ordinal == i) {
+                    if ((size_t)ordinal_index == i) {
                         uint32_t name_rva = read_le32(bytes, names_off + j * 4u);
                         size_t name_off;
 
@@ -505,7 +635,19 @@ static xair_status parse_pe_exports(
                 }
             }
         }
-        {
+        if (func_rva >= export_rva && func_rva - export_rva < export_size) {
+            size_t forwarder_off;
+            if (!pe_rva_to_file(sections, section_count, func_rva, &forwarder_off) ||
+                (forwarder = bounded_string(bytes, size, forwarder_off)) == NULL) {
+                return XAIR_ERR_MALFORMED_BINARY;
+            }
+        }
+        metadata_status = append_metadata(
+            view, XAIR_BINARY_META_EXPORT, XAIR_BINARY_META_SOURCE_PE_DIRECTORY,
+            XAIR_BINARY_CONFIDENCE_EXACT, 0, section_for_va(view, va),
+            forwarder == NULL ? va : 0, 0, 0, 0, ordinal, name, NULL, forwarder);
+        if (metadata_status != XAIR_OK) return metadata_status;
+        if (forwarder == NULL && view_va_is_executable(view, va)) {
             xair_status status = append_symbol(
                 view,
                 va,
@@ -533,24 +675,35 @@ static xair_status parse_pe_pdata(
     size_t count;
     size_t i;
 
-    if (view->arch != XAIR_ARCH_X86_64 || pdata_rva == 0 || pdata_size < 12u ||
-        !pe_rva_to_file(sections, section_count, pdata_rva, &pdata_off)) {
-        return XAIR_OK;
-    }
-    count = (size_t)min_u64((uint64_t)(pdata_size / 12u), UINT64_C(100000));
+    if (pdata_rva == 0 || pdata_size == 0) return XAIR_OK;
+    if (view->arch != XAIR_ARCH_X86_64) return XAIR_ERR_UNSUPPORTED;
+    if (pdata_size < 12u || !pe_rva_to_file(sections, section_count, pdata_rva, &pdata_off))
+        return XAIR_ERR_MALFORMED_BINARY;
+    count = (size_t)min_u64((uint64_t)(pdata_size / 12u), view->_directory_entry_limit);
+    if ((uint64_t)(pdata_size / 12u) > view->_directory_entry_limit) return XAIR_ERR_RESOURCE_LIMIT;
     if (!range_ok(size, pdata_off, count * 12u)) {
-        return XAIR_OK;
+        return XAIR_ERR_MALFORMED_BINARY;
     }
     for (i = 0; i < count; ++i) {
         uint32_t begin_rva = read_le32(bytes, pdata_off + i * 12u);
         uint32_t end_rva = read_le32(bytes, pdata_off + i * 12u + 4u);
-        uint64_t begin = view->image_base + begin_rva;
+        uint32_t unwind_rva = read_le32(bytes, pdata_off + i * 12u + 8u);
+        uint64_t begin;
+        uint64_t unwind;
         uint64_t func_size = end_rva > begin_rva ? (uint64_t)(end_rva - begin_rva) : 0;
         xair_status status;
 
-        if (begin_rva == 0 || !view_va_is_executable(view, begin)) {
+        if (!pe_rva_to_va(view, begin_rva, &begin) ||
+            !pe_rva_to_va(view, unwind_rva, &unwind)) return XAIR_ERR_MALFORMED_BINARY;
+        if (begin_rva == 0 || end_rva <= begin_rva || !view_va_is_executable(view, begin)) {
             continue;
         }
+        status = append_metadata(
+            view, XAIR_BINARY_META_FUNCTION_RANGE, XAIR_BINARY_META_SOURCE_PE_DIRECTORY,
+            XAIR_BINARY_CONFIDENCE_EXACT, 0, section_for_va(view, begin), begin,
+            func_size, pdata_off + i * 12u, unwind, 0,
+            ".pdata", NULL, NULL);
+        if (status != XAIR_OK) return status;
         status = append_symbol(
             view,
             begin,
@@ -793,12 +946,13 @@ static xair_status parse_pe_imports(
     size_t desc_off;
     size_t desc_i;
     size_t ptr_width = view->arch == XAIR_ARCH_X86_64 ? 8u : 4u;
+    int descriptors_terminated = 0;
 
-    if (import_rva == 0 || import_size < 20u ||
-        !pe_rva_to_file(sections, section_count, import_rva, &desc_off)) {
-        return XAIR_OK;
-    }
-    for (desc_i = 0; desc_i < 4096u && range_ok(size, desc_off + desc_i * 20u, 20u); ++desc_i) {
+    if (import_rva == 0 || import_size == 0) return XAIR_OK;
+    if (import_size < 20u || !pe_rva_to_file(sections, section_count, import_rva, &desc_off) ||
+        !range_ok(size, desc_off, import_size)) return XAIR_ERR_MALFORMED_BINARY;
+    for (desc_i = 0; desc_i < view->_directory_entry_limit &&
+        desc_i < import_size / 20u && range_ok(size, desc_off + desc_i * 20u, 20u); ++desc_i) {
         size_t off = desc_off + desc_i * 20u;
         uint32_t original_first_thunk = read_le32(bytes, off);
         uint32_t name_rva = read_le32(bytes, off + 12u);
@@ -807,8 +961,10 @@ static xair_status parse_pe_imports(
         const char *dll = NULL;
         size_t lookup_off;
         size_t thunk_i;
+        int thunks_terminated = 0;
 
         if (original_first_thunk == 0 && name_rva == 0 && first_thunk == 0) {
+            descriptors_terminated = 1;
             break;
         }
         if (name_rva != 0) {
@@ -816,14 +972,15 @@ static xair_status parse_pe_imports(
 
             if (pe_rva_to_file(sections, section_count, name_rva, &dll_off)) {
                 dll = bounded_string(bytes, size, dll_off);
-                (void)dll;
             }
         }
+        if (dll == NULL) return XAIR_ERR_MALFORMED_BINARY;
         if (lookup_rva == 0 || first_thunk == 0 ||
             !pe_rva_to_file(sections, section_count, lookup_rva, &lookup_off)) {
-            continue;
+            return XAIR_ERR_MALFORMED_BINARY;
         }
-        for (thunk_i = 0; thunk_i < 4096u && range_ok(size, lookup_off + thunk_i * ptr_width, ptr_width); ++thunk_i) {
+        for (thunk_i = 0; thunk_i < view->_directory_entry_limit &&
+            range_ok(size, lookup_off + thunk_i * ptr_width, ptr_width); ++thunk_i) {
             uint64_t thunk;
             uint64_t ordinal_mask;
             const char *name = NULL;
@@ -839,6 +996,7 @@ static xair_status parse_pe_imports(
                 ordinal_mask = UINT64_C(0x80000000);
             }
             if (thunk == 0) {
+                thunks_terminated = 1;
                 break;
             }
             if ((thunk & ordinal_mask) == 0) {
@@ -851,7 +1009,16 @@ static xair_status parse_pe_imports(
             } else {
                 ordinal = (uint32_t)(thunk & UINT64_C(0xffff));
             }
-            thunk_va = view->image_base + first_thunk + thunk_i * ptr_width;
+            if (thunk_i > (UINT64_MAX - first_thunk) / ptr_width ||
+                !add_u64_ok(view->image_base, (uint64_t)first_thunk + thunk_i * ptr_width, &thunk_va)) {
+                return XAIR_ERR_MALFORMED_BINARY;
+            }
+            status = append_metadata(
+                view, XAIR_BINARY_META_IMPORT, XAIR_BINARY_META_SOURCE_PE_DIRECTORY,
+                XAIR_BINARY_CONFIDENCE_EXACT, ordinal != 0 ? XAIR_BINARY_META_BY_ORDINAL : 0,
+                section_for_va(view, thunk_va), thunk_va, ptr_width,
+                lookup_off + thunk_i * ptr_width, 0, ordinal, name, dll, NULL);
+            if (status != XAIR_OK) return status;
             status = append_symbol_details(
                 view,
                 thunk_va,
@@ -864,6 +1031,14 @@ static xair_status parse_pe_imports(
                 return status;
             }
         }
+        if (!thunks_terminated) {
+            return thunk_i >= view->_directory_entry_limit ?
+                XAIR_ERR_RESOURCE_LIMIT : XAIR_ERR_MALFORMED_BINARY;
+        }
+    }
+    if (!descriptors_terminated) {
+        return desc_i >= view->_directory_entry_limit ?
+            XAIR_ERR_RESOURCE_LIMIT : XAIR_ERR_MALFORMED_BINARY;
     }
     return XAIR_OK;
 }
@@ -881,38 +1056,43 @@ static xair_status parse_pe_tls_callbacks(
     uint64_t callbacks_va;
     size_t callbacks_off;
     size_t i;
+    int terminated = 0;
 
-    if (tls_rva == 0 || tls_size == 0 ||
-        !pe_rva_to_file(sections, section_count, tls_rva, &tls_off)) {
-        return XAIR_OK;
-    }
+    if (tls_rva == 0 || tls_size == 0) return XAIR_OK;
+    if (!pe_rva_to_file(sections, section_count, tls_rva, &tls_off)) return XAIR_ERR_MALFORMED_BINARY;
     if (view->arch == XAIR_ARCH_X86_64) {
         if (!range_ok(size, tls_off, 32u)) {
-            return XAIR_OK;
+            return XAIR_ERR_MALFORMED_BINARY;
         }
         callbacks_va = read_le64(bytes, tls_off + 24u);
     } else {
         if (!range_ok(size, tls_off, 24u)) {
-            return XAIR_OK;
+            return XAIR_ERR_MALFORMED_BINARY;
         }
         callbacks_va = read_le32(bytes, tls_off + 12u);
     }
     if (callbacks_va < view->image_base ||
         !pe_rva_to_file(sections, section_count, (uint32_t)(callbacks_va - view->image_base), &callbacks_off)) {
-        return XAIR_OK;
+        return XAIR_ERR_MALFORMED_BINARY;
     }
-    for (i = 0; i < 4096u && range_ok(size, callbacks_off + i * ptr_width, ptr_width); ++i) {
+    for (i = 0; i < view->_directory_entry_limit && range_ok(size, callbacks_off + i * ptr_width, ptr_width); ++i) {
         uint64_t callback = ptr_width == 8u ?
             read_le64(bytes, callbacks_off + i * ptr_width) :
             read_le32(bytes, callbacks_off + i * ptr_width);
         xair_status status;
 
         if (callback == 0) {
+            terminated = 1;
             break;
         }
         if (!view_va_is_executable(view, callback)) {
             continue;
         }
+        status = append_metadata(
+            view, XAIR_BINARY_META_TLS_CALLBACK, XAIR_BINARY_META_SOURCE_PE_DIRECTORY,
+            XAIR_BINARY_CONFIDENCE_EXACT, 0, section_for_va(view, callback), callback,
+            0, callbacks_off + i * ptr_width, 0, 0, "tls_callback", NULL, NULL);
+        if (status != XAIR_OK) return status;
         status = append_symbol(
             view,
             callback,
@@ -923,7 +1103,201 @@ static xair_status parse_pe_tls_callbacks(
             return status;
         }
     }
+    if (!terminated) return i >= view->_directory_entry_limit ?
+        XAIR_ERR_RESOURCE_LIMIT : XAIR_ERR_MALFORMED_BINARY;
     return XAIR_OK;
+}
+
+static int pe_delay_value_to_rva(
+    const xair_binary_view *view, uint32_t attributes, uint32_t value, uint32_t *out_rva) {
+    if ((attributes & 1u) != 0) {
+        *out_rva = value;
+        return 1;
+    }
+    if ((uint64_t)value < view->image_base || (uint64_t)value - view->image_base > UINT32_MAX) return 0;
+    *out_rva = (uint32_t)((uint64_t)value - view->image_base);
+    return 1;
+}
+
+static xair_status parse_pe_delay_imports(
+    const uint8_t *bytes, size_t size, xair_binary_view *view,
+    const xair_pe_section_record *sections, size_t section_count,
+    uint32_t directory_rva, uint32_t directory_size) {
+    size_t directory_offset;
+    size_t descriptor_count;
+    size_t descriptor_index;
+    int descriptors_terminated = 0;
+    size_t ptr_width = view->arch == XAIR_ARCH_X86_64 ? 8u : 4u;
+    if (directory_rva == 0 || directory_size == 0) return XAIR_OK;
+    if (directory_size < 32u || !pe_rva_to_file(sections, section_count, directory_rva, &directory_offset) ||
+        !range_ok(size, directory_offset, directory_size)) return XAIR_ERR_MALFORMED_BINARY;
+    descriptor_count = directory_size / 32u;
+    if (descriptor_count > view->_directory_entry_limit) return XAIR_ERR_RESOURCE_LIMIT;
+    for (descriptor_index = 0; descriptor_index < descriptor_count; ++descriptor_index) {
+        size_t off = directory_offset + descriptor_index * 32u;
+        uint32_t attributes = read_le32(bytes, off);
+        uint32_t name_value = read_le32(bytes, off + 4u);
+        uint32_t iat_value = read_le32(bytes, off + 12u);
+        uint32_t int_value = read_le32(bytes, off + 16u);
+        uint32_t name_rva, iat_rva, int_rva;
+        size_t name_off, lookup_off;
+        const char *module;
+        size_t thunk_index;
+        int thunks_terminated = 0;
+        if (attributes == 0 && name_value == 0 && iat_value == 0 && int_value == 0) {
+            descriptors_terminated = 1;
+            break;
+        }
+        if (!pe_delay_value_to_rva(view, attributes, name_value, &name_rva) ||
+            !pe_delay_value_to_rva(view, attributes, iat_value, &iat_rva) ||
+            !pe_delay_value_to_rva(view, attributes, int_value != 0 ? int_value : iat_value, &int_rva) ||
+            !pe_rva_to_file(sections, section_count, name_rva, &name_off) ||
+            !pe_rva_to_file(sections, section_count, int_rva, &lookup_off) ||
+            (module = bounded_string(bytes, size, name_off)) == NULL) return XAIR_ERR_MALFORMED_BINARY;
+        for (thunk_index = 0; thunk_index < view->_directory_entry_limit &&
+            range_ok(size, lookup_off + thunk_index * ptr_width, ptr_width); ++thunk_index) {
+            uint64_t thunk = ptr_width == 8u ? read_le64(bytes, lookup_off + thunk_index * ptr_width) :
+                read_le32(bytes, lookup_off + thunk_index * ptr_width);
+            uint64_t ordinal_mask = ptr_width == 8u ? UINT64_C(0x8000000000000000) : UINT64_C(0x80000000);
+            uint32_t ordinal = 0;
+            const char *name = NULL;
+            uint64_t iat_va;
+            xair_status status;
+            if (thunk == 0) { thunks_terminated = 1; break; }
+            if ((thunk & ordinal_mask) != 0) ordinal = (uint32_t)(thunk & 0xffffu);
+            else {
+                size_t hint_off;
+                if (thunk > UINT32_MAX || !pe_rva_to_file(sections, section_count, (uint32_t)thunk, &hint_off) ||
+                    !range_ok(size, hint_off, 2u) || (name = bounded_string(bytes, size, hint_off + 2u)) == NULL)
+                    return XAIR_ERR_MALFORMED_BINARY;
+            }
+            if (!add_u64_ok(view->image_base, (uint64_t)iat_rva + thunk_index * ptr_width, &iat_va))
+                return XAIR_ERR_MALFORMED_BINARY;
+            status = append_metadata(view, XAIR_BINARY_META_IMPORT, XAIR_BINARY_META_SOURCE_PE_DIRECTORY,
+                XAIR_BINARY_CONFIDENCE_EXACT, XAIR_BINARY_META_DELAY_IMPORT |
+                    (ordinal != 0 ? XAIR_BINARY_META_BY_ORDINAL : 0),
+                section_for_va(view, iat_va), iat_va, ptr_width,
+                lookup_off + thunk_index * ptr_width, 0, ordinal, name, module, NULL);
+            if (status != XAIR_OK) return status;
+            status = append_symbol_details(view, iat_va, ptr_width,
+                XAIR_BINARY_SYMBOL_IMPORT | XAIR_BINARY_SYMBOL_EXTERNAL, name, module, ordinal);
+            if (status != XAIR_OK) return status;
+        }
+        if (!thunks_terminated) return thunk_index >= view->_directory_entry_limit ?
+            XAIR_ERR_RESOURCE_LIMIT : XAIR_ERR_MALFORMED_BINARY;
+    }
+    return descriptors_terminated ? XAIR_OK : XAIR_ERR_MALFORMED_BINARY;
+}
+
+static xair_status parse_pe_relocations(
+    const uint8_t *bytes, size_t size, xair_binary_view *view,
+    const xair_pe_section_record *sections, size_t section_count,
+    uint32_t directory_rva, uint32_t directory_size) {
+    size_t directory_offset;
+    size_t cursor = 0;
+    size_t entries = 0;
+    if (directory_rva == 0 || directory_size == 0) return XAIR_OK;
+    if (!pe_rva_to_file(sections, section_count, directory_rva, &directory_offset) ||
+        !range_ok(size, directory_offset, directory_size)) return XAIR_ERR_MALFORMED_BINARY;
+    while (cursor < directory_size) {
+        uint32_t page_rva, block_size;
+        size_t i, count;
+        if (!range_ok(directory_size, cursor, 8u)) return XAIR_ERR_MALFORMED_BINARY;
+        page_rva = read_le32(bytes, directory_offset + cursor);
+        block_size = read_le32(bytes, directory_offset + cursor + 4u);
+        if (block_size < 8u || (block_size & 1u) != 0 || !range_ok(directory_size, cursor, block_size))
+            return XAIR_ERR_MALFORMED_BINARY;
+        count = (block_size - 8u) / 2u;
+        if (count > view->_directory_entry_limit - entries) return XAIR_ERR_RESOURCE_LIMIT;
+        for (i = 0; i < count; ++i) {
+            uint16_t raw = read_le16(bytes, directory_offset + cursor + 8u + i * 2u);
+            uint32_t type = raw >> 12u;
+            uint32_t offset = raw & 0xfffu;
+            uint64_t va;
+            xair_status status;
+            if (type == 0) continue;
+            if (!add_u64_ok(view->image_base, (uint64_t)page_rva + offset, &va))
+                return XAIR_ERR_MALFORMED_BINARY;
+            status = append_metadata(view, XAIR_BINARY_META_RELOCATION,
+                XAIR_BINARY_META_SOURCE_PE_DIRECTORY, XAIR_BINARY_CONFIDENCE_EXACT,
+                type, section_for_va(view, va), va, type == 10u ? 8u : 4u,
+                directory_offset + cursor + 8u + i * 2u, 0, 0, NULL, NULL, NULL);
+            if (status != XAIR_OK) return status;
+        }
+        entries += count;
+        cursor += block_size;
+    }
+    return XAIR_OK;
+}
+
+static xair_status parse_pe_load_config(
+    const uint8_t *bytes, size_t size, xair_binary_view *view,
+    const xair_pe_section_record *sections, size_t section_count,
+    uint32_t directory_rva, uint32_t directory_size) {
+    size_t off;
+    uint32_t declared_size;
+    size_t table_offset_field = view->arch == XAIR_ARCH_X86_64 ? 128u : 80u;
+    size_t count_field = view->arch == XAIR_ARCH_X86_64 ? 136u : 84u;
+    size_t flags_field = view->arch == XAIR_ARCH_X86_64 ? 144u : 88u;
+    size_t pointer_width = view->arch == XAIR_ARCH_X86_64 ? 8u : 4u;
+    uint64_t table_va, count;
+    uint32_t guard_flags;
+    size_t table_file;
+    size_t i;
+    xair_status status;
+    uint64_t directory_va;
+    if (directory_rva == 0 || directory_size == 0) return XAIR_OK;
+    if (!pe_rva_to_file(sections, section_count, directory_rva, &off) || !range_ok(size, off, 4u))
+        return XAIR_ERR_MALFORMED_BINARY;
+    declared_size = read_le32(bytes, off);
+    if (declared_size < 4u || declared_size > directory_size || !range_ok(size, off, declared_size))
+        return XAIR_ERR_MALFORMED_BINARY;
+    if (!pe_rva_to_va(view, directory_rva, &directory_va)) return XAIR_ERR_MALFORMED_BINARY;
+    status = append_metadata(view, XAIR_BINARY_META_LOAD_CONFIG, XAIR_BINARY_META_SOURCE_PE_DIRECTORY,
+        XAIR_BINARY_CONFIDENCE_EXACT, 0, section_for_va(view, directory_va),
+        directory_va, declared_size, off, 0, 0, "load_config", NULL, NULL);
+    if (status != XAIR_OK) return status;
+    if (declared_size < flags_field + 4u) return XAIR_OK;
+    table_va = pointer_width == 8u ? read_le64(bytes, off + table_offset_field) : read_le32(bytes, off + table_offset_field);
+    count = pointer_width == 8u ? read_le64(bytes, off + count_field) : read_le32(bytes, off + count_field);
+    guard_flags = read_le32(bytes, off + flags_field);
+    if (table_va == 0 || count == 0) return XAIR_OK;
+    if (count > view->_directory_entry_limit || table_va < view->image_base ||
+        table_va - view->image_base > UINT32_MAX ||
+        !pe_rva_to_file(sections, section_count, (uint32_t)(table_va - view->image_base), &table_file))
+        return count > view->_directory_entry_limit ? XAIR_ERR_RESOURCE_LIMIT : XAIR_ERR_MALFORMED_BINARY;
+    {
+        size_t entry_size = 4u + ((guard_flags >> 28u) & 0x0fu);
+        if (count > SIZE_MAX / entry_size || !range_ok(size, table_file, (size_t)count * entry_size))
+            return XAIR_ERR_MALFORMED_BINARY;
+        for (i = 0; i < (size_t)count; ++i) {
+            uint32_t target_rva = read_le32(bytes, table_file + i * entry_size);
+            uint64_t target;
+            if (!add_u64_ok(view->image_base, target_rva, &target)) return XAIR_ERR_MALFORMED_BINARY;
+            status = append_metadata(view, XAIR_BINARY_META_GUARD_CF_TARGET,
+                XAIR_BINARY_META_SOURCE_PE_DIRECTORY, XAIR_BINARY_CONFIDENCE_EXACT, guard_flags,
+                section_for_va(view, target), target, 0, table_file + i * entry_size, 0, 0,
+                "guard_cf", NULL, NULL);
+            if (status != XAIR_OK) return status;
+            if (view_va_is_executable(view, target)) {
+                status = append_symbol(view, target, 0, XAIR_BINARY_SYMBOL_FUNCTION, "guard_cf");
+                if (status != XAIR_OK) return status;
+            }
+        }
+    }
+    return XAIR_OK;
+}
+
+static xair_status pe_directory_result(xair_binary_view *view, size_t index, xair_status status) {
+    if (status == XAIR_ERR_MALFORMED_BINARY) {
+        view->pe_directory_status[index] = XAIR_BINARY_METADATA_MALFORMED;
+        return XAIR_OK;
+    }
+    if (status == XAIR_ERR_UNSUPPORTED) {
+        view->pe_directory_status[index] = XAIR_BINARY_METADATA_UNSUPPORTED;
+        return XAIR_OK;
+    }
+    return status;
 }
 
 static uint32_t elf_segment_perms(uint32_t flags) {
@@ -959,14 +1333,30 @@ static xair_status parse_pe_view(
     size_t section_offset;
     size_t i;
     size_t data_dir_offset;
+    size_t data_dir_relative;
+    size_t data_dir_available;
+    uint32_t data_dir_count = 0;
+    uint32_t data_dir_rva[16] = {0};
+    uint32_t data_dir_size[16] = {0};
     uint32_t export_rva = 0;
     uint32_t export_size = 0;
     uint32_t import_rva = 0;
     uint32_t import_size = 0;
     uint32_t exception_rva = 0;
     uint32_t exception_size = 0;
+    uint32_t resource_rva = 0;
+    uint32_t resource_size = 0;
+    uint32_t security_offset = 0;
+    uint32_t security_size = 0;
+    uint32_t reloc_rva = 0;
+    uint32_t reloc_size = 0;
     uint32_t tls_rva = 0;
     uint32_t tls_size = 0;
+    uint32_t load_config_rva = 0;
+    uint32_t load_config_size = 0;
+    uint32_t delay_import_rva = 0;
+    uint32_t delay_import_size = 0;
+    uint64_t maximum_raw_end = 0;
     xair_pe_section_record *sections;
     xair_status status;
 
@@ -1005,11 +1395,13 @@ static xair_status parse_pe_view(
     }
     out_view->format = XAIR_BINARY_FORMAT_PE;
     out_view->image_base = image_base;
-    out_view->entry = image_base + entry_rva;
+    if (!add_u64_ok(image_base, entry_rva, &out_view->entry)) return XAIR_ERR_MALFORMED_BINARY;
     section_offset = optional_offset + optional_size;
     if (!range_ok(size, section_offset, (size_t)section_count * 40u)) {
         return XAIR_ERR_RANGE;
     }
+    if (account_memory(out_view, (section_count == 0 ? 1u : (size_t)section_count) * sizeof(*sections)) != XAIR_OK)
+        return XAIR_ERR_RESOURCE_LIMIT;
     sections = (xair_pe_section_record *)calloc(section_count == 0 ? 1u : section_count, sizeof(*sections));
     if (sections == NULL) {
         return XAIR_ERR_OOM;
@@ -1031,16 +1423,82 @@ static xair_status parse_pe_view(
         sections[i].raw_offset = raw_offset;
         sections[i].raw_size = raw_size;
         sections[i].characteristics = characteristics;
-        status = append_segment(
-            out_view,
-            bytes,
-            size,
-            image_base + virtual_address,
-            max_u64(virtual_size, raw_size),
-            raw_offset,
-            raw_size,
-            pe_section_perms(characteristics),
-            (uint32_t)i);
+        {
+            uint32_t metadata_flags = 0;
+            uint64_t section_va;
+            uint64_t raw_end;
+            if (!add_u64_ok(image_base, virtual_address, &section_va) ||
+                !add_u64_ok(raw_offset, raw_size, &raw_end)) {
+                free(sections);
+                return XAIR_ERR_MALFORMED_BINARY;
+            }
+            if ((characteristics & XAIR_PE_SCN_MEM_EXECUTE) != 0) metadata_flags |= XAIR_BINARY_META_EXECUTABLE;
+            if ((characteristics & XAIR_PE_SCN_MEM_WRITE) != 0) metadata_flags |= XAIR_BINARY_META_WRITABLE;
+            if (virtual_size == 0 && raw_size == 0) metadata_flags |= XAIR_BINARY_META_ZERO_SIZED;
+            maximum_raw_end = max_u64(maximum_raw_end, raw_end);
+            status = append_metadata(out_view, XAIR_BINARY_META_SECTION,
+                XAIR_BINARY_META_SOURCE_PE_SECTION, XAIR_BINARY_CONFIDENCE_EXACT,
+                metadata_flags, (uint32_t)i, section_va, max_u64(virtual_size, raw_size),
+                raw_offset, characteristics, 0, sections[i].name, NULL, NULL);
+            if (status != XAIR_OK) { free(sections); return status; }
+            if ((metadata_flags & XAIR_BINARY_META_EXECUTABLE) != 0 &&
+                ((metadata_flags & XAIR_BINARY_META_WRITABLE) != 0 || raw_size == 0)) {
+                status = append_metadata(out_view, XAIR_BINARY_META_ANOMALY,
+                    XAIR_BINARY_META_SOURCE_INFERENCE, XAIR_BINARY_CONFIDENCE_EXACT,
+                    metadata_flags | (raw_size == 0 ? XAIR_BINARY_META_ZERO_SIZED : 0),
+                    (uint32_t)i, section_va, max_u64(virtual_size, raw_size), raw_offset,
+                    characteristics, 0, "executable_section", NULL, NULL);
+                if (status != XAIR_OK) { free(sections); return status; }
+            }
+        }
+        {
+            size_t j;
+            for (j = 0; j < i; ++j) {
+                uint64_t a_raw_end = (uint64_t)sections[j].raw_offset + sections[j].raw_size;
+                uint64_t b_raw_end = (uint64_t)raw_offset + raw_size;
+                uint64_t a_va_end = (uint64_t)sections[j].virtual_address +
+                    max_u64(sections[j].virtual_size, sections[j].raw_size);
+                uint64_t b_va_end = (uint64_t)virtual_address + max_u64(virtual_size, raw_size);
+                uint32_t anomaly_flags = 0;
+                if (sections[j].name[0] != '\0' && strcmp(sections[j].name, sections[i].name) == 0)
+                    anomaly_flags |= XAIR_BINARY_META_DUPLICATE;
+                if (raw_size != 0 && sections[j].raw_size != 0 && raw_offset < a_raw_end && sections[j].raw_offset < b_raw_end)
+                    anomaly_flags |= XAIR_BINARY_META_OVERLAP;
+                if (max_u64(virtual_size, raw_size) != 0 &&
+                    max_u64(sections[j].virtual_size, sections[j].raw_size) != 0 &&
+                    virtual_address < a_va_end && sections[j].virtual_address < b_va_end)
+                    anomaly_flags |= XAIR_BINARY_META_OVERLAP;
+                if (anomaly_flags != 0) {
+                    uint64_t anomaly_va;
+                    if (!add_u64_ok(image_base, virtual_address, &anomaly_va)) {
+                        free(sections);
+                        return XAIR_ERR_MALFORMED_BINARY;
+                    }
+                    status = append_metadata(out_view, XAIR_BINARY_META_ANOMALY,
+                        XAIR_BINARY_META_SOURCE_INFERENCE, XAIR_BINARY_CONFIDENCE_EXACT,
+                        anomaly_flags, (uint32_t)i, anomaly_va,
+                        max_u64(virtual_size, raw_size), raw_offset, j, 0, sections[i].name, NULL, NULL);
+                    if (status != XAIR_OK) { free(sections); return status; }
+                }
+            }
+        }
+        {
+            uint64_t section_va;
+            if (!add_u64_ok(image_base, virtual_address, &section_va)) {
+                free(sections);
+                return XAIR_ERR_MALFORMED_BINARY;
+            }
+            status = append_segment(
+                out_view,
+                bytes,
+                size,
+                section_va,
+                max_u64(virtual_size, raw_size),
+                raw_offset,
+                raw_size,
+                pe_section_perms(characteristics),
+                (uint32_t)i);
+        }
         if (status != XAIR_OK) {
             free(sections);
             return status;
@@ -1050,36 +1508,100 @@ static xair_status parse_pe_view(
         free(sections);
         return XAIR_ERR_RANGE;
     }
-    data_dir_offset = optional_offset + (magic == 0x20bu ? 112u : 96u);
-    if (optional_size >= (data_dir_offset - optional_offset) + 16u * 8u &&
-        range_ok(size, data_dir_offset, 16u * 8u)) {
-        export_rva = read_le32(bytes, data_dir_offset);
-        export_size = read_le32(bytes, data_dir_offset + 4u);
-        import_rva = read_le32(bytes, data_dir_offset + 8u);
-        import_size = read_le32(bytes, data_dir_offset + 12u);
-        exception_rva = read_le32(bytes, data_dir_offset + 24u);
-        exception_size = read_le32(bytes, data_dir_offset + 28u);
-        tls_rva = read_le32(bytes, data_dir_offset + 72u);
-        tls_size = read_le32(bytes, data_dir_offset + 76u);
+    data_dir_relative = magic == 0x20bu ? 112u : 96u;
+    data_dir_offset = optional_offset + data_dir_relative;
+    if (optional_size >= data_dir_relative) {
+        data_dir_available = (optional_size - data_dir_relative) / 8u;
+        data_dir_count = read_le32(bytes, optional_offset + data_dir_relative - 4u);
+        if ((size_t)data_dir_count > data_dir_available) {
+            free(sections);
+            return XAIR_ERR_MALFORMED_BINARY;
+        }
+        for (i = 0; i < min_u64(data_dir_count, 16u); ++i) {
+            data_dir_rva[i] = read_le32(bytes, data_dir_offset + i * 8u);
+            data_dir_size[i] = read_le32(bytes, data_dir_offset + i * 8u + 4u);
+            out_view->pe_directory_status[i] = data_dir_rva[i] == 0 || data_dir_size[i] == 0 ?
+                XAIR_BINARY_METADATA_ABSENT : XAIR_BINARY_METADATA_PRESENT;
+        }
     }
-    status = parse_pe_exports(bytes, size, out_view, sections, section_count, export_rva, export_size);
+    export_rva = data_dir_rva[0]; export_size = data_dir_size[0];
+    import_rva = data_dir_rva[1]; import_size = data_dir_size[1];
+    resource_rva = data_dir_rva[2]; resource_size = data_dir_size[2];
+    exception_rva = data_dir_rva[3]; exception_size = data_dir_size[3];
+    security_offset = data_dir_rva[4]; security_size = data_dir_size[4];
+    reloc_rva = data_dir_rva[5]; reloc_size = data_dir_size[5];
+    tls_rva = data_dir_rva[9]; tls_size = data_dir_size[9];
+    load_config_rva = data_dir_rva[10]; load_config_size = data_dir_size[10];
+    delay_import_rva = data_dir_rva[13]; delay_import_size = data_dir_size[13];
+    status = append_metadata(out_view, XAIR_BINARY_META_ENTRY_POINT, XAIR_BINARY_META_SOURCE_HEADER,
+        XAIR_BINARY_CONFIDENCE_EXACT, 0, section_for_va(out_view, out_view->entry), out_view->entry,
+        0, 0, 0, 0, "entry_point", NULL, NULL);
+    if (status != XAIR_OK) { free(sections); return status; }
+    if (resource_rva != 0 && resource_size != 0) {
+        size_t resource_off;
+        uint64_t resource_va;
+        if (!pe_rva_to_file(sections, section_count, resource_rva, &resource_off) ||
+            !range_ok(size, resource_off, resource_size) ||
+            !pe_rva_to_va(out_view, resource_rva, &resource_va)) out_view->pe_directory_status[2] = XAIR_BINARY_METADATA_MALFORMED;
+        else {
+            status = append_metadata(out_view, XAIR_BINARY_META_RESOURCE_BOUNDS,
+                XAIR_BINARY_META_SOURCE_PE_DIRECTORY, XAIR_BINARY_CONFIDENCE_EXACT, 0,
+                section_for_va(out_view, resource_va), resource_va,
+                resource_size, resource_off, 0, 0, ".rsrc", NULL, NULL);
+            if (status != XAIR_OK) { free(sections); return status; }
+        }
+    }
+    if (security_offset != 0 && security_size != 0) {
+        if (!range_ok(size, security_offset, security_size)) out_view->pe_directory_status[4] = XAIR_BINARY_METADATA_MALFORMED;
+        else {
+            status = append_metadata(out_view, XAIR_BINARY_META_SECURITY_BOUNDS,
+                XAIR_BINARY_META_SOURCE_PE_DIRECTORY, XAIR_BINARY_CONFIDENCE_EXACT, 0,
+                UINT32_MAX, 0, security_size, security_offset, 0, 0, "authenticode", NULL, NULL);
+            if (status != XAIR_OK) { free(sections); return status; }
+        }
+    }
+    if (maximum_raw_end < size) {
+        status = append_metadata(out_view, XAIR_BINARY_META_OVERLAY,
+            XAIR_BINARY_META_SOURCE_INFERENCE, XAIR_BINARY_CONFIDENCE_DERIVED, 0,
+            UINT32_MAX, 0, size - maximum_raw_end, maximum_raw_end, 0, 0, "overlay", NULL, NULL);
+        if (status != XAIR_OK) { free(sections); return status; }
+    }
+    status = pe_directory_result(out_view, 0,
+        parse_pe_exports(bytes, size, out_view, sections, section_count, export_rva, export_size));
     if (status == XAIR_OK) {
         status = loader_checkpoint(options, started_ms);
     }
     if (status == XAIR_OK) {
-        status = parse_pe_pdata(bytes, size, out_view, sections, section_count, exception_rva, exception_size);
+        status = pe_directory_result(out_view, 3,
+            parse_pe_pdata(bytes, size, out_view, sections, section_count, exception_rva, exception_size));
     }
     if (status == XAIR_OK) {
         status = loader_checkpoint(options, started_ms);
     }
     if (status == XAIR_OK) {
-        status = parse_pe_imports(bytes, size, out_view, sections, section_count, import_rva, import_size);
+        status = pe_directory_result(out_view, 1,
+            parse_pe_imports(bytes, size, out_view, sections, section_count, import_rva, import_size));
     }
     if (status == XAIR_OK) {
         status = loader_checkpoint(options, started_ms);
     }
     if (status == XAIR_OK) {
-        status = parse_pe_tls_callbacks(bytes, size, out_view, sections, section_count, tls_rva, tls_size);
+        status = pe_directory_result(out_view, 9,
+            parse_pe_tls_callbacks(bytes, size, out_view, sections, section_count, tls_rva, tls_size));
+    }
+    if (status == XAIR_OK) {
+        status = pe_directory_result(out_view, 5,
+            parse_pe_relocations(bytes, size, out_view, sections, section_count, reloc_rva, reloc_size));
+    }
+    if (status == XAIR_OK) {
+        status = pe_directory_result(out_view, 10,
+            parse_pe_load_config(bytes, size, out_view, sections, section_count,
+                load_config_rva, load_config_size));
+    }
+    if (status == XAIR_OK) {
+        status = pe_directory_result(out_view, 13,
+            parse_pe_delay_imports(bytes, size, out_view, sections, section_count,
+                delay_import_rva, delay_import_size));
     }
     free(sections);
     return status;
@@ -1111,6 +1633,12 @@ static xair_status append_elf_dynamic_function(
     if (target == 0 || !view_va_is_executable(view, target)) {
         return XAIR_OK;
     }
+    {
+        xair_status status = append_metadata(view, XAIR_BINARY_META_INITIALIZER,
+            XAIR_BINARY_META_SOURCE_ELF_PROGRAM_HEADER, XAIR_BINARY_CONFIDENCE_EXACT,
+            0, section_for_va(view, target), target, 0, 0, 0, 0, name, NULL, NULL);
+        if (status != XAIR_OK) return status;
+    }
     return append_symbol(
         view,
         target,
@@ -1128,9 +1656,10 @@ static xair_status append_elf_dynamic_array(
     uint64_t count;
     uint64_t i;
 
-    if (array_va == 0 || array_size == 0 || ptr_width == 0 || array_size / ptr_width > UINT64_C(100000)) {
+    if (array_va == 0 || array_size == 0 || ptr_width == 0) {
         return XAIR_OK;
     }
+    if (array_size / ptr_width > view->_directory_entry_limit) return XAIR_ERR_RESOURCE_LIMIT;
     count = array_size / ptr_width;
     for (i = 0; i < count; ++i) {
         uint64_t entry_va;
@@ -1177,9 +1706,7 @@ static xair_status parse_elf_dynamic(
         dynamic_offset > (uint64_t)SIZE_MAX ||
         dynamic_size > (uint64_t)SIZE_MAX ||
         !range_ok(size, (size_t)dynamic_offset, (size_t)dynamic_size) ||
-        dynamic_size / entsize > UINT64_C(100000)) {
-        return XAIR_OK;
-    }
+        dynamic_size / entsize > view->_directory_entry_limit) return XAIR_ERR_MALFORMED_BINARY;
     count = (size_t)(dynamic_size / entsize);
     for (i = 0; i < count; ++i) {
         size_t off = (size_t)dynamic_offset + i * entsize;
@@ -1252,24 +1779,26 @@ static xair_status parse_elf_symbols(
     const xair_elf_section_record *symtab = &sections[sym_index];
     const xair_elf_section_record *strtab;
     size_t entsize = (size_t)symtab->entry_size;
+    size_t minimum_entsize = ptr_width == 8u ? 24u : 16u;
     size_t count;
     size_t i;
 
     if (symtab->link >= section_count || symtab->offset > (uint64_t)SIZE_MAX ||
         symtab->size > (uint64_t)SIZE_MAX) {
-        return XAIR_OK;
+        return XAIR_ERR_MALFORMED_BINARY;
     }
     strtab = &sections[symtab->link];
     if (strtab->offset > (uint64_t)SIZE_MAX || strtab->size > (uint64_t)SIZE_MAX ||
         !range_ok(size, (size_t)strtab->offset, (size_t)strtab->size)) {
-        return XAIR_OK;
+        return XAIR_ERR_MALFORMED_BINARY;
     }
     if (entsize == 0) {
         entsize = ptr_width == 8u ? 24u : 16u;
     }
-    if (entsize == 0 || symtab->size / entsize > 200000u ||
+    if (entsize < minimum_entsize || symtab->size % entsize != 0 ||
+        symtab->size / entsize > view->_directory_entry_limit ||
         !range_ok(size, (size_t)symtab->offset, (size_t)symtab->size)) {
-        return XAIR_OK;
+        return XAIR_ERR_MALFORMED_BINARY;
     }
     count = (size_t)(symtab->size / entsize);
     for (i = 0; i < count; ++i) {
@@ -1310,13 +1839,23 @@ static xair_status parse_elf_symbols(
             continue;
         }
         if ((uint64_t)name_off < strtab->size) {
-            name = bounded_string(bytes, size, (size_t)strtab->offset + (size_t)name_off);
+            name = bounded_string_span(bytes, size,
+                (size_t)strtab->offset + (size_t)name_off,
+                (size_t)(strtab->size - name_off));
+            if (name == NULL) return XAIR_ERR_MALFORMED_BINARY;
         }
         if (symtab->type == 11u) {
             flags |= XAIR_BINARY_SYMBOL_DYNAMIC;
         }
         if (bind == 1u || bind == 2u) {
             flags |= XAIR_BINARY_SYMBOL_EXPORT;
+        }
+        if ((flags & XAIR_BINARY_SYMBOL_EXPORT) != 0) {
+            status = append_metadata(view, XAIR_BINARY_META_EXPORT,
+                XAIR_BINARY_META_SOURCE_ELF_SECTION, XAIR_BINARY_CONFIDENCE_EXACT,
+                0, section_for_va(view, value), value, sym_size, off, 0, 0,
+                name, NULL, NULL);
+            if (status != XAIR_OK) return status;
         }
         status = append_symbol(view, value, sym_size, flags, name);
         if (status != XAIR_OK) {
@@ -1337,7 +1876,7 @@ static xair_status parse_elf_init_array(
     size_t i;
 
     if (section->offset > (uint64_t)SIZE_MAX || section->size > (uint64_t)SIZE_MAX ||
-        ptr_width == 0 || section->size / ptr_width > 100000u ||
+        ptr_width == 0 || section->size / ptr_width > view->_directory_entry_limit ||
         !range_ok(size, (size_t)section->offset, (size_t)section->size)) {
         return XAIR_OK;
     }
@@ -1375,6 +1914,7 @@ static const char *elf_symbol_name_for_index(
     const xair_elf_section_record *symtab;
     const xair_elf_section_record *strtab;
     size_t entsize;
+    size_t minimum_entsize = ptr_width == 8u ? 24u : 16u;
     size_t symbol_i;
     size_t off;
     uint32_t name_off;
@@ -1394,12 +1934,12 @@ static const char *elf_symbol_name_for_index(
         return NULL;
     }
     entsize = (size_t)symtab->entry_size;
-    if (entsize == 0) {
-        entsize = ptr_width == 8u ? 24u : 16u;
-    }
+    if (entsize == 0) entsize = minimum_entsize;
     symbol_i = (size_t)symbol_index;
-    if (entsize == 0 || symbol_i > (size_t)UINT32_MAX ||
+    if (entsize < minimum_entsize || symtab->size % entsize != 0 ||
+        symbol_i > (size_t)UINT32_MAX ||
         symbol_i > (size_t)SIZE_MAX / entsize ||
+        symbol_i >= (size_t)(symtab->size / entsize) ||
         symtab->offset > (uint64_t)SIZE_MAX ||
         !range_ok(size, (size_t)symtab->offset, (size_t)symtab->size)) {
         return NULL;
@@ -1421,7 +1961,9 @@ static const char *elf_symbol_name_for_index(
     if ((uint64_t)name_off >= strtab->size) {
         return NULL;
     }
-    return bounded_string(bytes, size, (size_t)strtab->offset + (size_t)name_off);
+    return bounded_string_span(bytes, size,
+        (size_t)strtab->offset + (size_t)name_off,
+        (size_t)(strtab->size - name_off));
 }
 
 static xair_status parse_elf_import_relocations(
@@ -1434,13 +1976,14 @@ static xair_status parse_elf_import_relocations(
     size_t ptr_width) {
     const xair_elf_section_record *reltab = &sections[reloc_index];
     size_t entsize = (size_t)reltab->entry_size;
+    size_t minimum_entsize;
     size_t count;
     size_t i;
 
     if (reltab->link >= section_count || reltab->offset > (uint64_t)SIZE_MAX ||
         reltab->size > (uint64_t)SIZE_MAX ||
         !range_ok(size, (size_t)reltab->offset, (size_t)reltab->size)) {
-        return XAIR_OK;
+        return XAIR_ERR_MALFORMED_BINARY;
     }
     if (entsize == 0) {
         if (ptr_width == 8u) {
@@ -1449,8 +1992,11 @@ static xair_status parse_elf_import_relocations(
             entsize = reltab->type == 4u ? 12u : 8u;
         }
     }
-    if (entsize == 0 || reltab->size / entsize > 200000u) {
-        return XAIR_OK;
+    minimum_entsize = ptr_width == 8u ? (reltab->type == 4u ? 24u : 16u) :
+        (reltab->type == 4u ? 12u : 8u);
+    if (entsize < minimum_entsize || reltab->size % entsize != 0 ||
+        reltab->size / entsize > view->_directory_entry_limit) {
+        return XAIR_ERR_MALFORMED_BINARY;
     }
     count = (size_t)(reltab->size / entsize);
     for (i = 0; i < count; ++i) {
@@ -1496,6 +2042,17 @@ static xair_status parse_elf_import_relocations(
         if (name == NULL || name[0] == '\0' || shndx != 0) {
             continue;
         }
+        status = append_metadata(view, XAIR_BINARY_META_RELOCATION,
+            XAIR_BINARY_META_SOURCE_ELF_SECTION, XAIR_BINARY_CONFIDENCE_EXACT,
+            (uint32_t)(info & (ptr_width == 8u ? UINT64_C(0xffffffff) : UINT64_C(0xff))),
+            section_for_va(view, reloc_va), reloc_va, ptr_width, off, symbol_index, 0,
+            name, NULL, NULL);
+        if (status != XAIR_OK) return status;
+        status = append_metadata(view, XAIR_BINARY_META_IMPORT,
+            XAIR_BINARY_META_SOURCE_ELF_SECTION, XAIR_BINARY_CONFIDENCE_EXACT,
+            0, section_for_va(view, reloc_va), reloc_va, ptr_width, off, 0, 0,
+            name, NULL, NULL);
+        if (status != XAIR_OK) return status;
         status = append_symbol(
             view,
             reloc_va,
@@ -1549,13 +2106,16 @@ static xair_status parse_elf64_view(
     const xair_analysis_options *options,
     uint64_t started_ms) {
     uint16_t machine;
+    uint16_t elf_type;
     uint64_t entry;
     uint64_t phoff;
     uint64_t shoff;
     uint16_t phentsize;
-    uint16_t phnum;
+    uint16_t phnum_raw;
     uint16_t shentsize;
-    uint16_t shnum;
+    uint16_t shnum_raw;
+    size_t phnum;
+    size_t shnum;
     size_t i;
     xair_elf_section_record *sections = NULL;
     xair_status status;
@@ -1570,12 +2130,33 @@ static xair_status parse_elf64_view(
         return XAIR_ERR_UNSUPPORTED;
     }
     entry = read_le64(bytes, 24u);
+    elf_type = read_le16(bytes, 16u);
     phoff = read_le64(bytes, 32u);
     shoff = read_le64(bytes, 40u);
     phentsize = read_le16(bytes, 54u);
-    phnum = read_le16(bytes, 56u);
+    phnum_raw = read_le16(bytes, 56u);
     shentsize = read_le16(bytes, 58u);
-    shnum = read_le16(bytes, 60u);
+    shnum_raw = read_le16(bytes, 60u);
+    phnum = phnum_raw;
+    shnum = shnum_raw;
+    if (shnum_raw == 0u || phnum_raw == 0xffffu) {
+        if (shoff == 0) {
+            if (phnum_raw == 0xffffu) return XAIR_ERR_MALFORMED_BINARY;
+        } else if (shentsize < 64u || shoff > (uint64_t)SIZE_MAX ||
+            !range_ok(size, (size_t)shoff, 64u)) {
+            return XAIR_ERR_MALFORMED_BINARY;
+        } else {
+        if (shnum_raw == 0u) {
+            uint64_t extended = read_le64(bytes, (size_t)shoff + 32u);
+            if (extended == 0) return XAIR_ERR_MALFORMED_BINARY;
+            if (extended > SIZE_MAX) return XAIR_ERR_RESOURCE_LIMIT;
+            shnum = (size_t)extended;
+        }
+        if (phnum_raw == 0xffffu) phnum = read_le32(bytes, (size_t)shoff + 44u);
+        }
+    }
+    if (phnum > out_view->_segment_limit || shnum > out_view->_directory_entry_limit)
+        return XAIR_ERR_RESOURCE_LIMIT;
     if (phoff > (uint64_t)SIZE_MAX || phentsize < 56u ||
         (size_t)phnum > SIZE_MAX / (size_t)phentsize ||
         !range_ok(size, (size_t)phoff, (size_t)phentsize * (size_t)phnum)) {
@@ -1585,6 +2166,7 @@ static xair_status parse_elf64_view(
     out_view->arch = XAIR_ARCH_X86_64;
     out_view->entry = entry;
     out_view->image_base = 0;
+    if (elf_type == 3u) out_view->flags |= XAIR_BINARY_FLAG_POSITION_INDEPENDENT;
     for (i = 0; i < phnum; ++i) {
         size_t off = (size_t)phoff + i * (size_t)phentsize;
         uint32_t type = read_le32(bytes, off);
@@ -1597,6 +2179,15 @@ static xair_status parse_elf64_view(
         status = loader_checkpoint(options, started_ms);
         if (status != XAIR_OK) return status;
         if (type == XAIR_ELF_PT_LOAD) {
+            size_t existing;
+            uint64_t end;
+            if (filesz > memsz || !add_u64_ok(vaddr, memsz, &end)) return XAIR_ERR_MALFORMED_BINARY;
+            for (existing = 0; existing < out_view->segment_count; ++existing) {
+                const xair_binary_segment *other = &out_view->segments[existing];
+                uint64_t other_end;
+                if (!add_u64_ok(other->va, other->mem_size, &other_end)) return XAIR_ERR_MALFORMED_BINARY;
+                if (vaddr < other_end && other->va < end) return XAIR_ERR_MALFORMED_BINARY;
+            }
             status = append_segment(
                 out_view,
                 bytes,
@@ -1615,6 +2206,10 @@ static xair_status parse_elf64_view(
     if (out_view->segment_count == 0) {
         return XAIR_ERR_RANGE;
     }
+    status = append_metadata(out_view, XAIR_BINARY_META_ENTRY_POINT, XAIR_BINARY_META_SOURCE_HEADER,
+        XAIR_BINARY_CONFIDENCE_EXACT, 0, section_for_va(out_view, entry), entry, 0, 0, 0, 0,
+        "entry_point", NULL, NULL);
+    if (status != XAIR_OK) return status;
     for (i = 0; i < phnum; ++i) {
         size_t off = (size_t)phoff + i * (size_t)phentsize;
         uint32_t type = read_le32(bytes, off);
@@ -1640,9 +2235,12 @@ static xair_status parse_elf64_view(
             }
         }
     }
-    if (shoff <= (uint64_t)SIZE_MAX && shentsize >= 64u && shnum != 0 &&
-        (size_t)shnum <= SIZE_MAX / (size_t)shentsize &&
-        range_ok(size, (size_t)shoff, (size_t)shentsize * (size_t)shnum)) {
+    if (shnum != 0) {
+        if (shoff > (uint64_t)SIZE_MAX || shentsize < 64u ||
+            shnum > SIZE_MAX / (size_t)shentsize ||
+            !range_ok(size, (size_t)shoff, (size_t)shentsize * shnum))
+            return XAIR_ERR_MALFORMED_BINARY;
+        if (account_memory(out_view, shnum * sizeof(*sections)) != XAIR_OK) return XAIR_ERR_RESOURCE_LIMIT;
         sections = (xair_elf_section_record *)calloc(shnum, sizeof(*sections));
         if (sections == NULL) {
             return XAIR_ERR_OOM;
@@ -1675,13 +2273,16 @@ static xair_status parse_elf32_view(
     const xair_analysis_options *options,
     uint64_t started_ms) {
     uint16_t machine;
+    uint16_t elf_type;
     uint32_t entry;
     uint32_t phoff;
     uint32_t shoff;
     uint16_t phentsize;
-    uint16_t phnum;
+    uint16_t phnum_raw;
     uint16_t shentsize;
-    uint16_t shnum;
+    uint16_t shnum_raw;
+    size_t phnum;
+    size_t shnum;
     size_t i;
     xair_elf_section_record *sections = NULL;
     xair_status status;
@@ -1696,12 +2297,30 @@ static xair_status parse_elf32_view(
         return XAIR_ERR_UNSUPPORTED;
     }
     entry = read_le32(bytes, 24u);
+    elf_type = read_le16(bytes, 16u);
     phoff = read_le32(bytes, 28u);
     shoff = read_le32(bytes, 32u);
     phentsize = read_le16(bytes, 42u);
-    phnum = read_le16(bytes, 44u);
+    phnum_raw = read_le16(bytes, 44u);
     shentsize = read_le16(bytes, 46u);
-    shnum = read_le16(bytes, 48u);
+    shnum_raw = read_le16(bytes, 48u);
+    phnum = phnum_raw;
+    shnum = shnum_raw;
+    if (shnum_raw == 0u || phnum_raw == 0xffffu) {
+        if (shoff == 0) {
+            if (phnum_raw == 0xffffu) return XAIR_ERR_MALFORMED_BINARY;
+        } else if (shentsize < 40u || !range_ok(size, shoff, 40u)) {
+            return XAIR_ERR_MALFORMED_BINARY;
+        } else {
+            if (shnum_raw == 0u) {
+                shnum = read_le32(bytes, shoff + 20u);
+                if (shnum == 0) return XAIR_ERR_MALFORMED_BINARY;
+            }
+            if (phnum_raw == 0xffffu) phnum = read_le32(bytes, shoff + 28u);
+        }
+    }
+    if (phnum > out_view->_segment_limit || shnum > out_view->_directory_entry_limit)
+        return XAIR_ERR_RESOURCE_LIMIT;
     if (phentsize < 32u || (size_t)phnum > SIZE_MAX / (size_t)phentsize ||
         !range_ok(size, phoff, (size_t)phentsize * (size_t)phnum)) {
         return XAIR_ERR_RANGE;
@@ -1710,6 +2329,7 @@ static xair_status parse_elf32_view(
     out_view->arch = XAIR_ARCH_X86_32;
     out_view->entry = entry;
     out_view->image_base = 0;
+    if (elf_type == 3u) out_view->flags |= XAIR_BINARY_FLAG_POSITION_INDEPENDENT;
     for (i = 0; i < phnum; ++i) {
         size_t off = (size_t)phoff + i * (size_t)phentsize;
         uint32_t type = read_le32(bytes, off);
@@ -1722,6 +2342,15 @@ static xair_status parse_elf32_view(
         status = loader_checkpoint(options, started_ms);
         if (status != XAIR_OK) return status;
         if (type == XAIR_ELF_PT_LOAD) {
+            size_t existing;
+            uint64_t end;
+            if (filesz > memsz || !add_u64_ok(vaddr, memsz, &end)) return XAIR_ERR_MALFORMED_BINARY;
+            for (existing = 0; existing < out_view->segment_count; ++existing) {
+                const xair_binary_segment *other = &out_view->segments[existing];
+                uint64_t other_end;
+                if (!add_u64_ok(other->va, other->mem_size, &other_end)) return XAIR_ERR_MALFORMED_BINARY;
+                if (vaddr < other_end && other->va < end) return XAIR_ERR_MALFORMED_BINARY;
+            }
             status = append_segment(
                 out_view,
                 bytes,
@@ -1740,6 +2369,10 @@ static xair_status parse_elf32_view(
     if (out_view->segment_count == 0) {
         return XAIR_ERR_RANGE;
     }
+    status = append_metadata(out_view, XAIR_BINARY_META_ENTRY_POINT, XAIR_BINARY_META_SOURCE_HEADER,
+        XAIR_BINARY_CONFIDENCE_EXACT, 0, section_for_va(out_view, entry), entry, 0, 0, 0, 0,
+        "entry_point", NULL, NULL);
+    if (status != XAIR_OK) return status;
     for (i = 0; i < phnum; ++i) {
         size_t off = (size_t)phoff + i * (size_t)phentsize;
         uint32_t type = read_le32(bytes, off);
@@ -1765,9 +2398,11 @@ static xair_status parse_elf32_view(
             }
         }
     }
-    if (shentsize >= 40u && shnum != 0 &&
-        (size_t)shnum <= SIZE_MAX / (size_t)shentsize &&
-        range_ok(size, shoff, (size_t)shentsize * (size_t)shnum)) {
+    if (shnum != 0) {
+        if (shentsize < 40u || shnum > SIZE_MAX / (size_t)shentsize ||
+            !range_ok(size, shoff, (size_t)shentsize * shnum))
+            return XAIR_ERR_MALFORMED_BINARY;
+        if (account_memory(out_view, shnum * sizeof(*sections)) != XAIR_OK) return XAIR_ERR_RESOURCE_LIMIT;
         sections = (xair_elf_section_record *)calloc(shnum, sizeof(*sections));
         if (sections == NULL) {
             return XAIR_ERR_OOM;
@@ -1823,6 +2458,148 @@ const char *xair_binary_format_name(xair_binary_format format) {
     }
 }
 
+const char *xair_binary_metadata_kind_name(xair_binary_metadata_kind kind) {
+    static const char *const names[] = {
+        "section", "import", "export", "relocation", "function_range", "tls_callback",
+        "entry_point", "load_config", "guard_cf_target", "initializer", "overlay",
+        "resource_bounds", "security_bounds", "anomaly"
+    };
+    return (unsigned)kind < sizeof(names) / sizeof(names[0]) ? names[kind] : "unknown";
+}
+
+const char *xair_binary_metadata_status_name(xair_binary_metadata_status status) {
+    static const char *const names[] = {"absent", "present", "malformed", "unsupported"};
+    return (unsigned)status < sizeof(names) / sizeof(names[0]) ? names[status] : "unknown";
+}
+
+typedef struct { char *data; size_t size; size_t cap; } xair_json_buffer;
+
+static int json_reserve(xair_json_buffer *buffer, size_t extra) {
+    char *next;
+    size_t cap = buffer->cap == 0 ? 1024u : buffer->cap;
+    if (extra > SIZE_MAX - buffer->size - 1u) return 0;
+    while (cap < buffer->size + extra + 1u) {
+        if (cap > SIZE_MAX / 2u) return 0;
+        cap *= 2u;
+    }
+    if (cap == buffer->cap) return 1;
+    next = (char *)realloc(buffer->data, cap);
+    if (next == NULL) return 0;
+    buffer->data = next;
+    buffer->cap = cap;
+    return 1;
+}
+
+static int json_appendf(xair_json_buffer *buffer, const char *format, ...) {
+    va_list arguments;
+    va_list copy;
+    int needed;
+    va_start(arguments, format);
+    va_copy(copy, arguments);
+    needed = vsnprintf(NULL, 0, format, copy);
+    va_end(copy);
+    if (needed < 0 || !json_reserve(buffer, (size_t)needed)) { va_end(arguments); return 0; }
+    (void)vsnprintf(buffer->data + buffer->size, buffer->cap - buffer->size, format, arguments);
+    va_end(arguments);
+    buffer->size += (size_t)needed;
+    return 1;
+}
+
+static size_t json_utf8_sequence_length(const unsigned char *cursor) {
+    unsigned char c0 = cursor[0];
+    if (c0 < 0x80u) return 1u;
+    if (c0 >= 0xc2u && c0 <= 0xdfu && cursor[1] >= 0x80u && cursor[1] <= 0xbfu)
+        return 2u;
+    if (c0 == 0xe0u && cursor[1] >= 0xa0u && cursor[1] <= 0xbfu &&
+        cursor[2] >= 0x80u && cursor[2] <= 0xbfu) return 3u;
+    if (((c0 >= 0xe1u && c0 <= 0xecu) || (c0 >= 0xeeu && c0 <= 0xefu)) &&
+        cursor[1] >= 0x80u && cursor[1] <= 0xbfu && cursor[2] >= 0x80u && cursor[2] <= 0xbfu)
+        return 3u;
+    if (c0 == 0xedu && cursor[1] >= 0x80u && cursor[1] <= 0x9fu &&
+        cursor[2] >= 0x80u && cursor[2] <= 0xbfu) return 3u;
+    if (c0 == 0xf0u && cursor[1] >= 0x90u && cursor[1] <= 0xbfu &&
+        cursor[2] >= 0x80u && cursor[2] <= 0xbfu && cursor[3] >= 0x80u && cursor[3] <= 0xbfu)
+        return 4u;
+    if (c0 >= 0xf1u && c0 <= 0xf3u && cursor[1] >= 0x80u && cursor[1] <= 0xbfu &&
+        cursor[2] >= 0x80u && cursor[2] <= 0xbfu && cursor[3] >= 0x80u && cursor[3] <= 0xbfu)
+        return 4u;
+    if (c0 == 0xf4u && cursor[1] >= 0x80u && cursor[1] <= 0x8fu &&
+        cursor[2] >= 0x80u && cursor[2] <= 0xbfu && cursor[3] >= 0x80u && cursor[3] <= 0xbfu)
+        return 4u;
+    return 0u;
+}
+
+static int json_string(xair_json_buffer *buffer, const char *text) {
+    const unsigned char *cursor = (const unsigned char *)(text == NULL ? "" : text);
+    if (!json_appendf(buffer, "\"")) return 0;
+    while (*cursor != 0) {
+        if (*cursor == '"' || *cursor == '\\') {
+            if (!json_appendf(buffer, "\\%c", *cursor)) return 0;
+        } else if (*cursor < 0x20u) {
+            if (!json_appendf(buffer, "\\u%04x", (unsigned)*cursor)) return 0;
+        } else if (*cursor < 0x80u) {
+            if (!json_appendf(buffer, "%c", *cursor)) return 0;
+        } else {
+            size_t utf8_length = json_utf8_sequence_length(cursor);
+            size_t i;
+            if (utf8_length == 0u) {
+                if (!json_appendf(buffer, "\\u%04x", (unsigned)*cursor)) return 0;
+                ++cursor;
+                continue;
+            }
+            if (!json_reserve(buffer, utf8_length)) return 0;
+            for (i = 0; i < utf8_length; ++i) buffer->data[buffer->size++] = (char)cursor[i];
+            buffer->data[buffer->size] = '\0';
+            cursor += utf8_length;
+            continue;
+        }
+        ++cursor;
+    }
+    return json_appendf(buffer, "\"");
+}
+
+xair_status xair_binary_view_serialize_json(
+    const xair_binary_view *view, char **out_json, size_t *out_size) {
+    xair_json_buffer buffer = {0};
+    size_t i;
+    if (view == NULL || out_json == NULL || out_size == NULL) return XAIR_ERR_BAD_ARG;
+    if (!json_appendf(&buffer, "{\"schema\":\"xair-binary-metadata-v1\",\"format\":") ||
+        !json_string(&buffer, xair_binary_format_name(view->format)) ||
+        !json_appendf(&buffer, ",\"arch\":%u,\"entry\":%llu,\"image_base\":%llu,\"flags\":%u,",
+            (unsigned)view->arch, (unsigned long long)view->entry,
+            (unsigned long long)view->image_base, view->flags) ||
+        !json_appendf(&buffer, "\"pe_directories\":[")) goto oom;
+    for (i = 0; i < 16u; ++i) {
+        if (i != 0 && !json_appendf(&buffer, ",")) goto oom;
+        if (!json_string(&buffer, xair_binary_metadata_status_name(view->pe_directory_status[i]))) goto oom;
+    }
+    if (!json_appendf(&buffer, "],\"metadata\":[")) goto oom;
+    for (i = 0; i < view->metadata_count; ++i) {
+        const xair_binary_metadata *item = &view->metadata[i];
+        if (i != 0 && !json_appendf(&buffer, ",")) goto oom;
+        if (!json_appendf(&buffer, "{\"kind\":") ||
+            !json_string(&buffer, xair_binary_metadata_kind_name(item->kind)) ||
+            !json_appendf(&buffer,
+                ",\"id\":%u,\"source\":%u,\"confidence\":%u,\"flags\":%u,\"section\":%u,"
+                "\"va\":%llu,\"size\":%llu,\"file_offset\":%llu,\"auxiliary\":%llu,\"ordinal\":%u,\"name\":",
+                item->id, (unsigned)item->source, (unsigned)item->confidence, item->flags, item->section_id,
+                (unsigned long long)item->va, (unsigned long long)item->size,
+                (unsigned long long)item->file_offset, (unsigned long long)item->auxiliary, item->ordinal) ||
+            !json_string(&buffer, item->name) || !json_appendf(&buffer, ",\"module\":") ||
+            !json_string(&buffer, item->module) || !json_appendf(&buffer, ",\"forwarder\":") ||
+            !json_string(&buffer, item->forwarder) || !json_appendf(&buffer, "}")) goto oom;
+    }
+    if (!json_appendf(&buffer, "]}")) goto oom;
+    *out_json = buffer.data;
+    *out_size = buffer.size;
+    return XAIR_OK;
+oom:
+    free(buffer.data);
+    return XAIR_ERR_OOM;
+}
+
+void xair_binary_serialized_destroy(void *buffer) { free(buffer); }
+
 xair_status xair_binary_view_load_path(const char *path, xair_binary_view *out_view) {
     xair_binary_load_options options;
     xair_binary_load_options_init(&options);
@@ -1833,6 +2610,13 @@ void xair_binary_load_options_init(xair_binary_load_options *options) {
     if (options != NULL) {
         memset(options, 0, sizeof(*options));
         xair_analysis_options_init(&options->analysis);
+        options->analysis.max_bytes = XAIR_BINARY_DEFAULT_MAX_BYTES;
+        options->analysis.max_segments = XAIR_BINARY_DEFAULT_MAX_SEGMENTS;
+        options->analysis.max_symbols = XAIR_BINARY_DEFAULT_MAX_SYMBOLS;
+        options->analysis.max_memory = XAIR_BINARY_DEFAULT_MAX_MEMORY;
+        options->max_metadata_records = XAIR_BINARY_DEFAULT_MAX_METADATA;
+        options->max_directory_entries = XAIR_BINARY_DEFAULT_MAX_DIRECTORY_ENTRIES;
+        options->max_string_bytes = XAIR_BINARY_DEFAULT_MAX_STRING_BYTES;
     }
 }
 
@@ -1845,10 +2629,21 @@ xair_status xair_binary_view_load_path_ex(
     uint8_t *file_bytes = NULL;
     size_t file_size = 0;
     xair_status status;
-    uint64_t started = xair_monotonic_milliseconds();
     xair_binary_load_options defaults;
     const xair_analysis_options *limits;
+    uint64_t started = xair_monotonic_milliseconds();
+    uint64_t read_limit;
 
+    if (result != NULL) {
+        memset(result, 0, sizeof(*result));
+        result->state = XAIR_ANALYSIS_FAILED;
+        result->reason = XAIR_ERR_BAD_ARG;
+    }
+    xair_diagnostic_init(diagnostic);
+    if (out_view != NULL) {
+        memset(out_view, 0, sizeof(*out_view));
+        out_view->format = XAIR_BINARY_FORMAT_UNKNOWN;
+    }
     if (path == NULL || out_view == NULL) {
         xair_diagnostic_set(diagnostic, XAIR_ERR_BAD_ARG, XAIR_STAGE_INPUT, 0, 0,
             XAIR_INVALID_ID, XAIR_INVALID_ID, "loader requires a path and output view");
@@ -1859,43 +2654,83 @@ xair_status xair_binary_view_load_path_ex(
         options = &defaults;
     }
     limits = &options->analysis;
-    if (result != NULL) {
-        memset(result, 0, sizeof(*result));
-        result->state = XAIR_ANALYSIS_FAILED;
-    }
-    xair_diagnostic_init(diagnostic);
     if (xair_cancel_token_requested(limits->cancel_token)) {
-        if (result != NULL) { result->state = XAIR_ANALYSIS_CANCELED; result->reason = XAIR_ERR_CANCELED; }
+        if (result != NULL) {
+            result->state = XAIR_ANALYSIS_CANCELED;
+            result->reason = XAIR_ERR_CANCELED;
+            result->elapsed_ms = xair_monotonic_milliseconds() - started;
+        }
         xair_diagnostic_set(diagnostic, XAIR_ERR_CANCELED, XAIR_STAGE_LOADER, 0, 0,
-            XAIR_INVALID_ID, XAIR_INVALID_ID, "binary loading canceled before parsing");
+            XAIR_INVALID_ID, XAIR_INVALID_ID, "binary loading canceled before input read");
         return XAIR_ERR_CANCELED;
     }
-    memset(out_view, 0, sizeof(*out_view));
-    out_view->format = XAIR_BINARY_FORMAT_UNKNOWN;
-    status = read_file(path, &file_bytes, &file_size);
+    read_limit = limits->max_bytes;
+    if (limits->max_memory != 0 &&
+        (read_limit == 0 || (uint64_t)limits->max_memory < read_limit)) {
+        read_limit = (uint64_t)limits->max_memory;
+    }
+    status = read_file(path, read_limit, &file_bytes, &file_size);
     if (status != XAIR_OK) {
-        xair_diagnostic_set(diagnostic, status, XAIR_STAGE_INPUT, 0, 0,
-            XAIR_INVALID_ID, XAIR_INVALID_ID, "unable to read binary input");
+        if (result != NULL) {
+            result->state = status == XAIR_ERR_RESOURCE_LIMIT ?
+                XAIR_ANALYSIS_LIMITED : XAIR_ANALYSIS_FAILED;
+            result->reason = status;
+            result->elapsed_ms = xair_monotonic_milliseconds() - started;
+        }
+        xair_diagnostic_set(diagnostic, status,
+            status == XAIR_ERR_RESOURCE_LIMIT ? XAIR_STAGE_LOADER : XAIR_STAGE_INPUT, 0, 0,
+            XAIR_INVALID_ID, XAIR_INVALID_ID,
+            status == XAIR_ERR_RESOURCE_LIMIT ?
+                "binary byte or memory budget exceeded" : "unable to read binary input");
         return status;
     }
-    if ((limits->max_bytes != 0 && file_size > limits->max_bytes) ||
-        (limits->max_memory != 0 && file_size > limits->max_memory)) {
-        free(file_bytes);
-        if (result != NULL) { result->state = XAIR_ANALYSIS_LIMITED; result->reason = XAIR_ERR_RESOURCE_LIMIT; }
-        xair_diagnostic_set(diagnostic, XAIR_ERR_RESOURCE_LIMIT, XAIR_STAGE_LOADER, 0, 0,
-            XAIR_INVALID_ID, XAIR_INVALID_ID, "binary byte or memory budget exceeded");
-        return XAIR_ERR_RESOURCE_LIMIT;
-    }
-    if (limits->progress_callback != NULL) limits->progress_callback(XAIR_STAGE_LOADER, 0, file_size, limits->progress_user);
-    status = parse_elf_view(file_bytes, file_size, out_view, limits, started);
-    if (status == XAIR_ERR_UNSUPPORTED) {
-        status = parse_pe_view(file_bytes, file_size, out_view, limits, started);
-    }
+    status = xair_binary_view_load_bytes_ex(
+        file_bytes, file_size, options, out_view, result, diagnostic);
     free(file_bytes);
-    if (status == XAIR_OK && ((limits->max_segments != 0 && out_view->segment_count > limits->max_segments) ||
-        (limits->max_symbols != 0 && out_view->symbol_count > limits->max_symbols))) {
-        status = XAIR_ERR_RESOURCE_LIMIT;
-    }
+    return status;
+}
+
+xair_status xair_binary_view_load_bytes(
+    const void *bytes, size_t size, xair_binary_view *out_view) {
+    xair_binary_load_options options;
+    xair_binary_load_options_init(&options);
+    return xair_binary_view_load_bytes_ex(bytes, size, &options, out_view, NULL, NULL);
+}
+
+xair_status xair_binary_view_load_bytes_ex(
+    const void *bytes,
+    size_t size,
+    const xair_binary_load_options *options,
+    xair_binary_view *out_view,
+    xair_analysis_result *result,
+    xair_diagnostic *diagnostic) {
+    xair_binary_load_options defaults;
+    const xair_analysis_options *limits;
+    uint64_t started = xair_monotonic_milliseconds();
+    xair_status status;
+    if ((bytes == NULL && size != 0) || out_view == NULL) return XAIR_ERR_BAD_ARG;
+    if (options == NULL) { xair_binary_load_options_init(&defaults); options = &defaults; }
+    limits = &options->analysis;
+    if (result != NULL) { memset(result, 0, sizeof(*result)); result->state = XAIR_ANALYSIS_FAILED; }
+    xair_diagnostic_init(diagnostic);
+    if (xair_cancel_token_requested(limits->cancel_token)) status = XAIR_ERR_CANCELED;
+    else if ((limits->max_bytes != 0 && size > limits->max_bytes) ||
+        (limits->max_memory != 0 && size > limits->max_memory)) status = XAIR_ERR_RESOURCE_LIMIT;
+    else status = XAIR_OK;
+    memset(out_view, 0, sizeof(*out_view));
+    out_view->format = XAIR_BINARY_FORMAT_UNKNOWN;
+    out_view->_memory_limit = limits->max_memory;
+    out_view->_memory_used = size;
+    out_view->_segment_limit = limits->max_segments != 0 ? limits->max_segments : XAIR_BINARY_DEFAULT_MAX_SEGMENTS;
+    out_view->_symbol_limit = limits->max_symbols != 0 ? limits->max_symbols : XAIR_BINARY_DEFAULT_MAX_SYMBOLS;
+    out_view->_metadata_limit = options->max_metadata_records != 0 ? options->max_metadata_records : XAIR_BINARY_DEFAULT_MAX_METADATA;
+    out_view->_directory_entry_limit = options->max_directory_entries != 0 ? options->max_directory_entries : XAIR_BINARY_DEFAULT_MAX_DIRECTORY_ENTRIES;
+    out_view->_string_limit = options->max_string_bytes != 0 ? options->max_string_bytes : XAIR_BINARY_DEFAULT_MAX_STRING_BYTES;
+    if (status == XAIR_OK && limits->progress_callback != NULL)
+        limits->progress_callback(XAIR_STAGE_LOADER, 0, size, limits->progress_user);
+    if (status == XAIR_OK) status = parse_elf_view((const uint8_t *)bytes, size, out_view, limits, started);
+    if (status == XAIR_ERR_UNSUPPORTED)
+        status = parse_pe_view((const uint8_t *)bytes, size, out_view, limits, started);
     if (status == XAIR_OK && xair_cancel_token_requested(limits->cancel_token)) status = XAIR_ERR_CANCELED;
     if (status == XAIR_OK && limits->max_wall_time != 0 &&
         xair_monotonic_milliseconds() - started >= limits->max_wall_time) status = XAIR_ERR_RESOURCE_LIMIT;
@@ -1909,8 +2744,12 @@ xair_status xair_binary_view_load_path_ex(
         xair_diagnostic_set(diagnostic, status, XAIR_STAGE_LOADER, 0, 0,
             XAIR_INVALID_ID, XAIR_INVALID_ID, xair_status_name(status));
     } else {
-        if (limits->progress_callback != NULL) limits->progress_callback(XAIR_STAGE_LOADER, file_size, file_size, limits->progress_user);
-        if (result != NULL) { result->state = XAIR_ANALYSIS_COMPLETE; result->reason = XAIR_OK; result->completed = file_size; result->total = file_size; }
+        if (limits->progress_callback != NULL)
+            limits->progress_callback(XAIR_STAGE_LOADER, size, size, limits->progress_user);
+        if (result != NULL) {
+            result->state = XAIR_ANALYSIS_COMPLETE; result->reason = XAIR_OK;
+            result->completed = size; result->total = size;
+        }
     }
     if (result != NULL) result->elapsed_ms = xair_monotonic_milliseconds() - started;
     return status;
@@ -1929,8 +2768,14 @@ void xair_binary_view_destroy(xair_binary_view *view) {
         free((void *)view->symbols[i].name);
         free((void *)view->symbols[i].library);
     }
+    for (i = 0; i < view->metadata_count; ++i) {
+        free((void *)view->metadata[i].name);
+        free((void *)view->metadata[i].module);
+        free((void *)view->metadata[i].forwarder);
+    }
     free(view->segments);
     free(view->symbols);
+    free(view->metadata);
     memset(view, 0, sizeof(*view));
 }
 

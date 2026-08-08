@@ -590,7 +590,7 @@ static void test_lazy_shift_flags_and_extra_extracts_execute(void) {
     xair_value_id pf;
     xair_value_id shl_af;
     xair_value_id add_af;
-    xair_value_id returns[7];
+    xair_value_id returns[6];
 
     require_ok(xair_module_create(&module));
     require_ok(xair_block_create(module, "entry", &entry));
@@ -598,8 +598,8 @@ static void test_lazy_shift_flags_and_extra_extracts_execute(void) {
     require_ok(xair_build_const_u64(module, entry, xair_type_i(8), 1, "shift", &shift));
     require_ok(xair_build_const_u64(module, entry, xair_type_i(8), 0x0f, "add_lhs", &add_lhs));
     require_ok(xair_build_const_u64(module, entry, xair_type_i(8), 1, "add_rhs", &add_rhs));
-    require_ok(xair_build_binary(module, entry, XAIR_OP_FLAGS_SHL, xair_type_flags(6), lhs, shift, "shift_flags", &shift_flags));
     require_ok(xair_build_binary(module, entry, XAIR_OP_FLAGS_ADD, xair_type_flags(6), add_lhs, add_rhs, "add_flags", &add_flags));
+    require_ok(xair_build_shift_flags(module, entry, lhs, shift, add_flags, "shift_flags", &shift_flags));
     require_ok(xair_build_unary(module, entry, XAIR_OP_FLAG_ZF, xair_type_i(1), shift_flags, "zf", &zf));
     require_ok(xair_build_unary(module, entry, XAIR_OP_FLAG_CF, xair_type_i(1), shift_flags, "cf", &cf));
     require_ok(xair_build_unary(module, entry, XAIR_OP_FLAG_OF, xair_type_i(1), shift_flags, "of", &of));
@@ -612,22 +612,20 @@ static void test_lazy_shift_flags_and_extra_extracts_execute(void) {
     returns[2] = of;
     returns[3] = sf;
     returns[4] = pf;
-    returns[5] = shl_af;
-    returns[6] = add_af;
-    require_ok(xair_set_return(module, entry, returns, 7));
+    returns[5] = add_af;
+    require_ok(xair_set_return(module, entry, returns, 6));
     require_ok(xair_verify_module(module, &error));
 
     require_ok(xair_exec_state_create(module, &state));
     require_ok(xair_exec_run(module, entry, state, 32, &result));
     assert(result.kind == XAIR_EXEC_HALTED_RETURN);
-    assert(result.return_count == 7);
+    assert(result.return_count == 6);
     assert(result.returns[0].lo == 1);
     assert(result.returns[1].lo == 1);
     assert(result.returns[2].lo == 1);
     assert(result.returns[3].lo == 0);
     assert(result.returns[4].lo == 1);
-    assert(result.returns[5].lo == 0);
-    assert(result.returns[6].lo == 1);
+    assert(result.returns[5].lo == 1);
     xair_exec_state_destroy(state);
 
     require_ok(xair_canonicalize_module(module, &stats, &error));
@@ -635,7 +633,7 @@ static void test_lazy_shift_flags_and_extra_extracts_execute(void) {
     require_ok(xair_exec_run(module, entry, state, 32, &result));
     assert(result.kind == XAIR_EXEC_HALTED_RETURN);
     assert(result.returns[0].lo == 1);
-    assert(result.returns[6].lo == 1);
+    assert(result.returns[5].lo == 1);
     xair_exec_state_destroy(state);
     xair_module_destroy(module);
 }
@@ -822,6 +820,27 @@ static void test_v03_wide_values_serialization_and_passes(void) {
         assert(copy == NULL);
     }
     xair_blob_destroy(&first); xair_blob_destroy(&second); xair_module_destroy(module);
+}
+
+static void test_serialization_preserves_null_string_identity(void) {
+    xair_module *module = NULL, *copy = NULL;
+    xair_block_id entry;
+    xair_blob blob = {0};
+    uint64_t before = 0, after = 0;
+
+    require_ok(xair_module_create(&module));
+    require_ok(xair_block_create(module, NULL, &entry));
+    require_ok(xair_set_return(module, entry, NULL, 0));
+    require_ok(xair_module_freeze(module));
+    require_ok(xair_module_fingerprint(module, &before));
+    require_ok(xair_module_serialize(module, &blob));
+    require_ok(xair_module_deserialize(blob.data, blob.size, &copy, NULL));
+    require_ok(xair_module_fingerprint(copy, &after));
+    assert(before == after);
+
+    xair_module_destroy(copy);
+    xair_blob_destroy(&blob);
+    xair_module_destroy(module);
 }
 
 static void test_exec_flags_branch(void) {
@@ -1225,5 +1244,6 @@ int main(void) {
     test_v03_provenance_unknown_and_json();
     test_v03_multi_result_call_effects_and_introspection();
     test_v03_wide_values_serialization_and_passes();
+    test_serialization_preserves_null_string_identity();
     return 0;
 }

@@ -294,6 +294,7 @@ typedef struct {
     xair_arch arch;
     uint64_t address;
     uint16_t memory_space;
+    xair_calling_convention calling_convention;
     size_t max_instructions;
     const char *block_name;
     const xair_x86_decoder_backend *decoder;

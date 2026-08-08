@@ -1,0 +1,71 @@
+name: Coverage qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      cfg_repository:
+        required: true
+        type: string
+      sym_repository:
+        required: true
+        type: string
+      component_ref:
+        required: false
+        default: AIRCE-prep
+        type: string
+
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: suite/xair
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.cfg_repository }}
+          ref: ${{ inputs.component_ref }}
+          path: suite/xair_cfg
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.sym_repository }}
+          ref: ${{ inputs.component_ref }}
+          path: suite/xair_sym
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install gcovr==8.3
+      - name: Configure coverage build
+        run: >-
+          cmake -S suite/xair -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_C_COMPILER=gcc
+          -DCMAKE_CXX_COMPILER=g++
+          -DCMAKE_C_FLAGS=--coverage
+          -DCMAKE_CXX_FLAGS=--coverage
+          -DCMAKE_EXE_LINKER_FLAGS=--coverage
+          -DXAIR_BUILD_ALL=ON
+          -DXAIR_BUILD_TESTS=ON
+          -DXAIR_BUILD_TOOLS=ON
+          -DXAIR_STRICT_WARNINGS=ON
+      - run: cmake --build build --parallel 4
+      - run: ctest --test-dir build --output-on-failure
+      - name: Generate and enforce critical coverage
+        run: |
+          printf '{"xair":"%s","xair_cfg":"%s","xair_sym":"%s"}\n' \
+            "$(git -C suite/xair rev-parse HEAD)" \
+            "$(git -C suite/xair_cfg rev-parse HEAD)" \
+            "$(git -C suite/xair_sym rev-parse HEAD)" > source-commits.json
+          gcovr --root suite --json coverage-raw.json build
+          python suite/xair/tools/check_coverage.py \
+            --gcovr-json coverage-raw.json \
+            --source-commits source-commits.json \
+            --output coverage.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-coverage
+          path: |
+            coverage.json
+            coverage-raw.json
+            source-commits.json

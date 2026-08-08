@@ -1438,12 +1438,37 @@ xair_status xair_build_binary(
     xair_value_id *out_value) {
     xair_value_id srcs[2];
 
-    if (!valid_value(module, lhs) || !valid_value(module, rhs)) {
+    if (!valid_value(module, lhs) || !valid_value(module, rhs) || opcode == XAIR_OP_FLAGS_SHL) {
         return XAIR_ERR_BAD_ARG;
     }
     srcs[0] = lhs;
     srcs[1] = rhs;
     return add_op(module, block, opcode, result_type, srcs, 2, 0, XAIR_ENDIAN_LE, name, out_value);
+}
+
+xair_status xair_build_shift_flags(
+    xair_module *module,
+    xair_block_id block,
+    xair_value_id value,
+    xair_value_id count,
+    xair_value_id prior_flags,
+    const char *name,
+    xair_value_id *out_value) {
+    xair_value_id inputs[3];
+    xair_type result_type = xair_type_flags(6);
+    xair_op_spec_v3 spec;
+    const char *names[1];
+
+    if (!valid_value(module, value) || !valid_value(module, count) ||
+        !valid_value(module, prior_flags)) return XAIR_ERR_BAD_ARG;
+    inputs[0] = value; inputs[1] = count; inputs[2] = prior_flags;
+    names[0] = name;
+    memset(&spec, 0, sizeof(spec));
+    spec.opcode = XAIR_OP_FLAGS_SHL;
+    spec.inputs = inputs; spec.input_count = 3u;
+    spec.result_types = &result_type; spec.result_names = names; spec.result_count = 1u;
+    spec.source = module->current_source;
+    return xair_build_op_v3(module, block, &spec, out_value);
 }
 
 xair_status xair_build_extract(
@@ -1889,9 +1914,16 @@ static xair_status verify_binary_op(const xair_module *module, const xair_op_rec
         return XAIR_OK;
     case XAIR_OP_FLAGS_ADD:
     case XAIR_OP_FLAGS_SUB:
-    case XAIR_OP_FLAGS_SHL:
         if (!xair_type_equal(lhs, rhs) || !is_int(lhs) || !is_flags(out)) {
             return set_error(error, block, op->dst, "%s requires matching integer operands and flags result", xair_opcode_name(op->opcode));
+        }
+        return XAIR_OK;
+    case XAIR_OP_FLAGS_SHL:
+        if (!xair_type_equal(lhs, rhs) || !is_int(lhs) || !is_flags(out) ||
+            op->src_count != 3u || !is_flags(module->values[op->src[2]].type) ||
+            !xair_type_equal(out, module->values[op->src[2]].type)) {
+            return set_error(error, block, op->dst,
+                "flags_shl requires matching integer value/count and explicit prior flags");
         }
         return XAIR_OK;
     default:
@@ -2068,6 +2100,12 @@ static xair_status verify_op(const xair_module *module, const xair_op_rec *op, x
             return set_error(error, block, op->dst, "select has wrong source count");
         }
         return verify_select_op(module, op, block, error);
+    case XAIR_OP_FLAGS_SHL:
+        if (op->src_count != 3) {
+            return set_error(error, block, op->dst,
+                "flags_shl requires value, count and prior-flags operands");
+        }
+        return verify_binary_op(module, op, block, error);
     case XAIR_OP_LOAD:
         if (op->src_count != 2) {
             return set_error(error, block, op->dst, "load has wrong source count");
@@ -2688,7 +2726,10 @@ static int compute_flag_extract(
     } else if (flags_op->opcode == XAIR_OP_FLAGS_SUB) {
         result = (lhs - rhs) & mask;
     } else if (flags_op->opcode == XAIR_OP_FLAGS_SHL) {
-        if (rhs == 0 || rhs >= bits) {
+        if (rhs == 0) {
+            return compute_flag_extract(module, extract_opcode, flags_op->src[2], out_value);
+        }
+        if (rhs >= bits) {
             return 0;
         }
         result = (lhs << rhs) & mask;
@@ -2735,7 +2776,7 @@ static int compute_flag_extract(
         return 1;
     case XAIR_OP_FLAG_AF:
         if (flags_op->opcode == XAIR_OP_FLAGS_LOGIC || flags_op->opcode == XAIR_OP_FLAGS_SHL) {
-            *out_value = 0;
+            return 0;
         } else {
             *out_value = bool_u64(((lhs ^ rhs ^ result) & 0x10u) != 0);
         }
@@ -3619,8 +3660,10 @@ static xair_status blob_u64(xair_blob_writer *w, uint64_t v) {
     return blob_write(w, b, 8u);
 }
 static xair_status blob_string(xair_blob_writer *w, const char *text) {
-    size_t length = text == NULL ? 0 : strlen(text);
+    size_t length;
     xair_status status;
+    if (text == NULL) return blob_u32(w, UINT32_MAX);
+    length = strlen(text);
     if (length > UINT32_MAX) return XAIR_ERR_RANGE;
     status = blob_u32(w, (uint32_t)length); if (status != XAIR_OK) return status;
     return blob_write(w, text, length);
@@ -3721,7 +3764,9 @@ static int read_u64(xair_blob_reader *r, uint64_t *v) {
     return 1;
 }
 static int read_string(xair_blob_reader *r, char **out) {
-    uint32_t n; char *s; if (!read_u32(r, &n) || n > r->size - r->offset) return 0;
+    uint32_t n; char *s; if (!read_u32(r, &n)) return 0;
+    if (n == UINT32_MAX) { *out = NULL; return 1; }
+    if (n > r->size - r->offset) return 0;
     s = (char *)malloc((size_t)n + 1u); if (s == NULL) return 0;
     if (!read_bytes(r, s, n)) { free(s); return 0; } s[n] = '\0'; *out = s; return 1;
 }
@@ -4662,6 +4707,18 @@ static xair_status exec_unary_op(
         result = bool_u64((src.lo & flag) != 0);
         break;
     case XAIR_OP_FLAG_AF:
+        {
+            xair_op_id source_op_id = state->module->values[op->src[0]].op;
+            if (source_op_id != XAIR_INVALID_ID && source_op_id < state->module->op_count) {
+                const xair_op_rec *source_op = &state->module->ops[source_op_id];
+                if (source_op->opcode == XAIR_OP_FLAGS_LOGIC ||
+                    (source_op->opcode == XAIR_OP_FLAGS_SHL &&
+                     state->values[source_op->src[1]].lo != 0)) {
+                    state->defined[op->dst] = 2u;
+                    return XAIR_OK;
+                }
+            }
+        }
         flag = XAIR_EXEC_FLAG_AF;
         result = bool_u64((src.lo & flag) != 0);
         break;
@@ -4804,6 +4861,20 @@ static xair_status exec_op(xair_exec_state *state, const xair_op_rec *op) {
             return status;
         }
         return exec_unary_op(state, op, out, src);
+    }
+    if (op->opcode == XAIR_OP_FLAGS_SHL && op->src_count == 3) {
+        xair_exec_value lhs;
+        xair_exec_value rhs;
+        xair_exec_value prior;
+
+        status = exec_read_value(state, op->src[0], &lhs);
+        if (status != XAIR_OK) return status;
+        status = exec_read_value(state, op->src[1], &rhs);
+        if (status != XAIR_OK) return status;
+        status = exec_read_value(state, op->src[2], &prior);
+        if (status != XAIR_OK) return status;
+        if (rhs.lo == 0) return exec_define_value(state, op->dst, prior);
+        return exec_binary_op(state, op, out, lhs, rhs);
     }
     if (op->src_count == 2) {
         xair_exec_value lhs;

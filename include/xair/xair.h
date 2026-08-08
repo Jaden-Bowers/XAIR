@@ -538,6 +538,17 @@ xair_status xair_build_binary(
     const char *name,
     xair_value_id *out_value);
 
+/* FLAGS_SHL has an explicit third dependency because a masked count of zero
+ * preserves the incoming architectural flags. */
+xair_status xair_build_shift_flags(
+    xair_module *module,
+    xair_block_id block,
+    xair_value_id value,
+    xair_value_id count,
+    xair_value_id prior_flags,
+    const char *name,
+    xair_value_id *out_value);
+
 xair_status xair_build_extract(
     xair_module *module,
     xair_block_id block,
@@ -668,7 +679,7 @@ xair_status xair_format_module(const xair_module *module, char *buffer, size_t b
 xair_status xair_format_module_json(const xair_module *module, char *buffer, size_t buffer_size);
 
 #define XAIR_SERIALIZATION_MAGIC UINT32_C(0x52494158)
-#define XAIR_SERIALIZATION_SCHEMA 3u
+#define XAIR_SERIALIZATION_SCHEMA 4u
 typedef struct {
     uint8_t *data;
     size_t size;

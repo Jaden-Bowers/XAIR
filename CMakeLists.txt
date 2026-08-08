@@ -14,6 +14,21 @@ else()
 endif()
 option(XAIR_BUILD_ALL "Build xair_cfg and xair_sym from the top-level project" ${XAIR_BUILD_ALL_DEFAULT})
 option(XAIR_USE_ZYDIS "Build the x86 decoder boundary with upstream Zydis" ON)
+set(XAIR_ZYDIS_RELEASE_VERSION "5.0.0" CACHE STRING
+    "Zydis version reported in release metadata")
+set(XAIR_Z3_RELEASE_VERSION "5.0.0" CACHE STRING
+    "Z3 version reported in release metadata")
+set(XAIR_CFG_RELEASE_VERSION "0.2.0" CACHE STRING
+    "XA IR CFG component version reported in release metadata")
+set(XAIR_SEMANTICS_RELEASE_VERSION "1.2.0" CACHE STRING
+    "Semantic contract version reported in release metadata")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/docs/semantics.md" XAIR_SEMANTICS_DOCUMENT)
+string(REGEX MATCH "Contract version: \\*\\*([0-9]+\\.[0-9]+\\.[0-9]+)\\*\\*"
+    XAIR_SEMANTICS_VERSION_MATCH "${XAIR_SEMANTICS_DOCUMENT}")
+if(NOT CMAKE_MATCH_1 STREQUAL XAIR_SEMANTICS_RELEASE_VERSION)
+    message(FATAL_ERROR
+        "XAIR_SEMANTICS_RELEASE_VERSION (${XAIR_SEMANTICS_RELEASE_VERSION}) must match docs/semantics.md (${CMAKE_MATCH_1})")
+endif()
 set(XAIR_ZYDIS_ROOT
     ""
     CACHE PATH
@@ -129,6 +144,14 @@ add_test(
         ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_semantic_contract.py
         ${XAIR_SEMANTIC_CONTRACT_ARGS}
 )
+add_test(
+    NAME xair_release_readiness_checker
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_release_readiness.py
+)
+add_test(
+    NAME xair_qualification_tools
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qualification_tools.py
+)
 
 if(BUILD_TESTING AND XAIR_BUILD_TESTS)
 add_executable(xair_core_tests
@@ -151,6 +174,22 @@ xair_keep_asserts(xair_frontend_tests)
 
 add_test(NAME xair_frontend_tests COMMAND xair_frontend_tests)
 
+add_executable(xair_binary_tests
+    tests/test_binary.c
+)
+target_link_libraries(xair_binary_tests PRIVATE xair)
+xair_apply_warnings(xair_binary_tests)
+xair_keep_asserts(xair_binary_tests)
+add_test(NAME xair_binary_tests COMMAND xair_binary_tests)
+set_tests_properties(xair_binary_tests PROPERTIES LABELS "phase4;loader")
+
+add_executable(xair_loader_fuzz_smoke_tests tests/test_loader_fuzz_smoke.c)
+target_link_libraries(xair_loader_fuzz_smoke_tests PRIVATE xair)
+xair_apply_warnings(xair_loader_fuzz_smoke_tests)
+xair_keep_asserts(xair_loader_fuzz_smoke_tests)
+add_test(NAME xair_loader_fuzz_smoke_tests COMMAND xair_loader_fuzz_smoke_tests)
+set_tests_properties(xair_loader_fuzz_smoke_tests PROPERTIES LABELS "phase4;loader;fuzz-smoke")
+
 if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND
    (CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$" OR MSVC))
 add_executable(xair_native_differential_tests
@@ -161,13 +200,46 @@ xair_apply_warnings(xair_native_differential_tests)
 xair_keep_asserts(xair_native_differential_tests)
 add_test(NAME xair_native_differential_tests COMMAND xair_native_differential_tests)
 set_tests_properties(xair_native_differential_tests PROPERTIES TIMEOUT 180 LABELS "phase3;native")
-add_custom_target(xair_tests DEPENDS xair_core_tests xair_frontend_tests xair_native_differential_tests)
+add_custom_target(xair_tests DEPENDS xair_core_tests xair_frontend_tests xair_binary_tests xair_loader_fuzz_smoke_tests xair_native_differential_tests)
 else()
-add_custom_target(xair_tests DEPENDS xair_core_tests xair_frontend_tests)
+add_custom_target(xair_tests DEPENDS xair_core_tests xair_frontend_tests xair_binary_tests xair_loader_fuzz_smoke_tests)
 endif()
+
+endif()
+
+if(XAIR_BUILD_FUZZERS)
+    if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "XAIR_BUILD_FUZZERS requires Clang/libFuzzer")
+    endif()
+    foreach(loader_format pe elf)
+        add_executable(xair_fuzz_${loader_format}_loader fuzz/fuzz_${loader_format}_loader.c)
+        target_link_libraries(xair_fuzz_${loader_format}_loader PRIVATE xair)
+        target_compile_options(xair_fuzz_${loader_format}_loader PRIVATE
+            -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+        target_link_options(xair_fuzz_${loader_format}_loader PRIVATE
+            -fsanitize=fuzzer,address,undefined)
+    endforeach()
+    foreach(ir_target deserializer verifier canonicalizer)
+        add_executable(xair_fuzz_ir_${ir_target} tests/fuzz/fuzz_ir_${ir_target}.c)
+        target_link_libraries(xair_fuzz_ir_${ir_target} PRIVATE xair)
+        target_compile_options(xair_fuzz_ir_${ir_target} PRIVATE
+            -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+        target_link_options(xair_fuzz_ir_${ir_target} PRIVATE
+            -fsanitize=fuzzer,address,undefined)
+    endforeach()
+    add_executable(xair_fuzz_zydis_boundary fuzz/fuzz_zydis_boundary.c)
+    target_link_libraries(xair_fuzz_zydis_boundary PRIVATE xair)
+    target_compile_options(xair_fuzz_zydis_boundary PRIVATE
+        -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+    target_link_options(xair_fuzz_zydis_boundary PRIVATE
+        -fsanitize=fuzzer,address,undefined)
 endif()
 
 if(XAIR_BUILD_TOOLS)
+add_executable(xair_generate_fuzz_seed tools/xair_generate_fuzz_seed.c)
+target_link_libraries(xair_generate_fuzz_seed PRIVATE xair)
+xair_apply_warnings(xair_generate_fuzz_seed)
+
 add_executable(xair_lift_raw
     tools/xair_lift_raw.c
 )
@@ -244,4 +316,41 @@ if(XAIR_BUILD_ALL)
     endif()
     add_subdirectory("${XAIR_CFG_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/xair_cfg")
     add_subdirectory("${XAIR_SYM_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/xair_sym")
+endif()
+
+if(XAIR_BUILD_ALL AND XAIR_BUILD_TOOLS)
+    set(XAIR_CONFIG_MSVC_STATIC_RUNTIME 0)
+    if(MSVC AND XAIR_STATIC_MSVC_RUNTIME)
+        set(XAIR_CONFIG_MSVC_STATIC_RUNTIME 1)
+    endif()
+    add_executable(xair_cli tools/xair_cli.c)
+    set_target_properties(xair_cli PROPERTIES OUTPUT_NAME xair)
+    target_link_libraries(xair_cli PRIVATE xair_sym)
+    target_compile_definitions(xair_cli PRIVATE
+        XAIR_CONFIG_ZYDIS_VERSION="${XAIR_ZYDIS_RELEASE_VERSION}"
+        XAIR_CONFIG_Z3_VERSION="${XAIR_Z3_RELEASE_VERSION}"
+        XAIR_CONFIG_CFG_VERSION="${XAIR_CFG_RELEASE_VERSION}"
+        XAIR_CONFIG_SEMANTICS_VERSION="${XAIR_SEMANTICS_RELEASE_VERSION}"
+        XAIR_CONFIG_ZYDIS_STATIC=1
+        XAIR_CONFIG_Z3_STATIC=1
+        XAIR_CONFIG_MSVC_STATIC_RUNTIME=${XAIR_CONFIG_MSVC_STATIC_RUNTIME})
+    xair_apply_warnings(xair_cli)
+    install(TARGETS xair_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
+install(FILES
+    LICENSE
+    REUSE.toml
+    THIRD_PARTY_NOTICES.md
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/xair)
+install(DIRECTORY LICENSES/ DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/xair/LICENSES)
+if(EXISTS "${XAIR_ZYDIS_ROOT}/LICENSE")
+    install(FILES "${XAIR_ZYDIS_ROOT}/LICENSE"
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/xair/third-party
+        RENAME Zydis-LICENSE.txt)
+endif()
+if(EXISTS "${XAIR_ZYDIS_ROOT}/dependencies/zycore/LICENSE")
+    install(FILES "${XAIR_ZYDIS_ROOT}/dependencies/zycore/LICENSE"
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/xair/third-party
+        RENAME Zycore-LICENSE.txt)
 endif()

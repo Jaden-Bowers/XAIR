@@ -10,9 +10,14 @@ out/
 *.ilk
 *.idb
 *.user
+__pycache__/
+*.pyc
 .vs/
 .vscode/
 CMakeUserPresets.json
+/qualification/results/
+/qualification/build-options.json
+/.z3-trace
 docs/*
 !docs/AIRECE_READINESS_PLAN.md
 !docs/semantics.md
@@ -22,3 +27,5 @@ docs/*
 !docs/building.md
 !docs/thread-safety.md
 !docs/diagnostics-and-limits.md
+!docs/binary-loader-v1.md
+!docs/release-qualification.md

@@ -20,6 +20,7 @@ typedef struct {
     uint16_t addr_bits;
     uint64_t stack_bytes;
     uint16_t memory_space;
+    xair_calling_convention calling_convention;
     size_t instructions;
     xair_value_id regs[XAIR_X86_REG_COUNT];
     uint8_t written_regs[XAIR_X86_REG_COUNT];
@@ -812,52 +813,82 @@ static int x86_has_wide_vector_operand(const xair_x86_decoded_inst *inst) {
 
 static xair_status x86_lift_call(
     x86_lift_state *state, uint64_t target, xair_value_id indirect_target) {
-    static const xair_x86_reg caller_saved[] = {
+    static const xair_x86_reg win64_saved[] = {
         XAIR_X86_RAX, XAIR_X86_RCX, XAIR_X86_RDX, XAIR_X86_R8,
         XAIR_X86_R9, XAIR_X86_R10, XAIR_X86_R11
     };
-    xair_value_id inputs[6];
-    xair_value_id results[8];
-    xair_type result_types[8];
-    const char *result_names[8] = {
-        "call_rax", "call_rcx", "call_rdx", "call_r8", "call_r9",
-        "call_r10", "call_r11", "call_memory"
+    static const xair_x86_reg sysv_saved[] = {
+        XAIR_X86_RAX, XAIR_X86_RCX, XAIR_X86_RDX, XAIR_X86_RSI,
+        XAIR_X86_RDI, XAIR_X86_R8, XAIR_X86_R9, XAIR_X86_R10, XAIR_X86_R11
     };
+    static const xair_x86_reg x86_saved[] = {
+        XAIR_X86_RAX, XAIR_X86_RCX, XAIR_X86_RDX
+    };
+    static const xair_x86_reg win64_args[] = {
+        XAIR_X86_RCX, XAIR_X86_RDX, XAIR_X86_R8, XAIR_X86_R9
+    };
+    static const xair_x86_reg sysv_args[] = {
+        XAIR_X86_RDI, XAIR_X86_RSI, XAIR_X86_RDX, XAIR_X86_RCX,
+        XAIR_X86_R8, XAIR_X86_R9
+    };
+    const xair_x86_reg *caller_saved = x86_saved;
+    const xair_x86_reg *argument_regs = NULL;
+    size_t caller_saved_count = 3u, argument_count = 0;
+    xair_value_id inputs[sizeof(sysv_args) / sizeof(sysv_args[0]) + 2u];
+    xair_value_id results[10];
+    xair_type result_types[10];
+    static const char *const win64_names[] = {
+        "call_rax", "call_rcx", "call_rdx", "call_r8", "call_r9",
+        "call_r10", "call_r11", "call_memory"};
+    static const char *const sysv_names[] = {
+        "call_rax", "call_rcx", "call_rdx", "call_rsi", "call_rdi",
+        "call_r8", "call_r9", "call_r10", "call_r11", "call_memory"};
+    static const char *const x86_names[] = {
+        "call_eax", "call_ecx", "call_edx", "call_memory"};
+    const char *const *result_names = x86_names;
     xair_op_attributes attributes;
     xair_status status;
     size_t i;
-    for (i = 0; i < 4u; ++i) {
-        status = x86_ensure_reg(state, (xair_x86_reg[]){XAIR_X86_RCX, XAIR_X86_RDX,
-            XAIR_X86_R8, XAIR_X86_R9}[i], &inputs[i]);
-        if (status != XAIR_OK) return status;
+    uint64_t register_reads = 0, register_writes = 0;
+    if (state->calling_convention == XAIR_CC_WIN64) {
+        caller_saved = win64_saved; caller_saved_count = 7u;
+        argument_regs = win64_args; argument_count = 4u;
+        result_names = win64_names;
+    } else if (state->calling_convention == XAIR_CC_SYSV_X64) {
+        caller_saved = sysv_saved; caller_saved_count = 9u;
+        argument_regs = sysv_args; argument_count = 6u;
+        result_names = sysv_names;
     }
-    status = x86_ensure_memory(state, &inputs[4]);
+    for (i = 0; i < argument_count; ++i) {
+        status = x86_ensure_reg(state, argument_regs[i], &inputs[i]);
+        if (status != XAIR_OK) return status;
+        register_reads |= UINT64_C(1) << argument_regs[i];
+    }
+    status = x86_ensure_memory(state, &inputs[argument_count]);
     if (status != XAIR_OK) return status;
-    if (indirect_target != XAIR_INVALID_ID) inputs[5] = indirect_target;
-    for (i = 0; i < 7u; ++i) result_types[i] = x86_reg_type(state);
-    result_types[7] = xair_type_mem(state->memory_space, state->addr_bits);
+    if (indirect_target != XAIR_INVALID_ID) inputs[argument_count + 1u] = indirect_target;
+    for (i = 0; i < caller_saved_count; ++i) {
+        result_types[i] = x86_reg_type(state);
+        register_writes |= UINT64_C(1) << caller_saved[i];
+    }
+    result_types[caller_saved_count] = xair_type_mem(state->memory_space, state->addr_bits);
     memset(&attributes, 0, sizeof(attributes));
     attributes.kind = XAIR_ATTR_CALL;
     attributes.effects = XAIR_EFFECT_READ_MEMORY | XAIR_EFFECT_WRITE_MEMORY |
         XAIR_EFFECT_WRITE_FLAGS | XAIR_EFFECT_MAY_FAULT;
     attributes.call_kind = indirect_target == XAIR_INVALID_ID ? XAIR_CALL_DIRECT_INTERNAL : XAIR_CALL_INDIRECT;
-    attributes.calling_convention = XAIR_CC_WIN64;
+    attributes.calling_convention = state->calling_convention;
     attributes.direct_target = indirect_target == XAIR_INVALID_ID ? target : 0;
-    attributes.register_reads = (UINT64_C(1) << XAIR_X86_RCX) |
-        (UINT64_C(1) << XAIR_X86_RDX) | (UINT64_C(1) << XAIR_X86_R8) |
-        (UINT64_C(1) << XAIR_X86_R9);
-    attributes.register_writes = (UINT64_C(1) << XAIR_X86_RAX) |
-        (UINT64_C(1) << XAIR_X86_RCX) | (UINT64_C(1) << XAIR_X86_RDX) |
-        (UINT64_C(1) << XAIR_X86_R8) | (UINT64_C(1) << XAIR_X86_R9) |
-        (UINT64_C(1) << XAIR_X86_R10) | (UINT64_C(1) << XAIR_X86_R11);
+    attributes.register_reads = register_reads;
+    attributes.register_writes = register_writes;
     attributes.confidence = XAIR_CONFIDENCE_HIGH;
     status = xair_build_call(state->module, state->block, inputs,
-        indirect_target == XAIR_INVALID_ID ? 5u : 6u,
-        result_types, result_names, 8u, &attributes, results);
+        argument_count + 1u + (indirect_target == XAIR_INVALID_ID ? 0u : 1u),
+        result_types, result_names, caller_saved_count + 1u, &attributes, results);
     if (status != XAIR_OK) return status;
-    for (i = 0; i < 7u; ++i) x86_write_reg(state, caller_saved[i], results[i]);
-    state->memory = results[7];
-    state->result->memory_out = results[7];
+    for (i = 0; i < caller_saved_count; ++i) x86_write_reg(state, caller_saved[i], results[i]);
+    state->memory = results[caller_saved_count];
+    state->result->memory_out = results[caller_saved_count];
     state->has_memory = 1;
     return XAIR_OK;
 }
@@ -2284,6 +2315,10 @@ static xair_status lift_x86_basic_block(
     state.addr_bits = state.reg_bits;
     state.stack_bytes = options->arch == XAIR_ARCH_X86_64 ? 8u : 4u;
     state.memory_space = options->memory_space;
+    state.calling_convention = options->calling_convention;
+    if (state.calling_convention == XAIR_CC_UNKNOWN)
+        state.calling_convention = options->arch == XAIR_ARCH_X86_64
+            ? XAIR_CC_WIN64 : XAIR_CC_CDECL_X86;
     state.memory = XAIR_INVALID_ID;
     state.zf = XAIR_INVALID_ID;
 

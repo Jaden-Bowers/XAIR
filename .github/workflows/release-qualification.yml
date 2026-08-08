@@ -1,0 +1,165 @@
+name: Release qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      cfg_repository:
+        description: GitHub repository containing xair_cfg
+        required: true
+        type: string
+      sym_repository:
+        description: GitHub repository containing xair_sym
+        required: true
+        type: string
+      component_ref:
+        description: Shared component branch or tag
+        required: false
+        default: AIRCE-prep
+        type: string
+
+jobs:
+  build-fuzzers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: suite/xair
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.cfg_repository }}
+          ref: ${{ inputs.component_ref }}
+          path: suite/xair_cfg
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.sym_repository }}
+          ref: ${{ inputs.component_ref }}
+          path: suite/xair_sym
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Configure sanitizer fuzz build
+        run: >-
+          cmake -S suite/xair -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_CXX_COMPILER=clang++
+          -DXAIR_BUILD_ALL=ON
+          -DXAIR_BUILD_TESTS=OFF
+          -DXAIR_BUILD_TOOLS=OFF
+          -DXAIR_BUILD_FUZZERS=ON
+          -DXAIR_ENABLE_SANITIZERS=ON
+          -DXAIR_STRICT_WARNINGS=ON
+      - run: cmake --build build --parallel 4
+      - name: Collect fuzz executables
+        run: |
+          mkdir fuzz-bin
+          find build -type f -name 'xair_fuzz_*' -exec cp '{}' fuzz-bin/ ';'
+          test "$(find fuzz-bin -type f | wc -l)" -eq 9
+          printf '{"xair":"%s","xair_cfg":"%s","xair_sym":"%s"}\n' \
+            "$(git -C suite/xair rev-parse HEAD)" \
+            "$(git -C suite/xair_cfg rev-parse HEAD)" \
+            "$(git -C suite/xair_sym rev-parse HEAD)" > fuzz-bin/source-commits.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sanitizer-fuzzers
+          path: fuzz-bin
+          retention-days: 2
+
+  fuzz-shard:
+    needs: build-fuzzers
+    timeout-minutes: 300
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - pe_loader=xair_fuzz_pe_loader
+          - elf_loader=xair_fuzz_elf_loader
+          - zydis_boundary=xair_fuzz_zydis_boundary
+          - cfg_builder=xair_fuzz_cfg_builder
+          - ir_deserializer=xair_fuzz_ir_deserializer
+          - ir_verifier=xair_fuzz_ir_verifier
+          - canonicalizer=xair_fuzz_ir_canonicalizer
+          - snapshot_loader=xair_fuzz_snapshot_loader
+          - expression_builder=xair_fuzz_expression_builder
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: suite/xair
+      - uses: actions/download-artifact@v4
+        with:
+          name: sanitizer-fuzzers
+          path: fuzz-bin
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run measured 12-CPU-hour shard
+        shell: bash
+        run: |
+          chmod +x fuzz-bin/*
+          target='${{ matrix.target }}'
+          name="${target%%=*}"
+          executable="${target#*=}"
+          mkdir -p "fuzz-corpus/${name}"
+          case "$name" in
+            pe_loader) printf 'MZ' > "fuzz-corpus/${name}/minimal" ;;
+            elf_loader) printf '\177ELF' > "fuzz-corpus/${name}/minimal" ;;
+            zydis_boundary|cfg_builder) printf '\220\303' > "fuzz-corpus/${name}/minimal" ;;
+            *) printf '\000\001\002\003' > "fuzz-corpus/${name}/minimal" ;;
+          esac
+          python suite/xair/tools/run_fuzz_qualification.py \
+            --target "${name}=fuzz-bin/${executable}" \
+            --corpus-root fuzz-corpus \
+            --artifact-root fuzz-artifacts \
+            --hours 12 \
+            --jobs 4 \
+            --run-id "${GITHUB_SHA}-${name}-${{ matrix.shard }}" \
+            --source-commits fuzz-bin/source-commits.json \
+            --output "fuzz-${name}-${{ matrix.shard }}.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fuzz-evidence-${{ matrix.shard }}-${{ matrix.target }}
+          path: |
+            fuzz-*.json
+            fuzz-artifacts
+          retention-days: 30
+
+  merge-fuzz-evidence:
+    needs: fuzz-shard
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fuzz-evidence-*
+          path: evidence
+          merge-multiple: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Merge and enforce aggregate duration
+        shell: bash
+        run: |
+          args=()
+          while IFS= read -r file; do args+=(--input "$file"); done < <(find evidence -name 'fuzz-*.json' -type f | sort)
+          python tools/merge_fuzz_evidence.py "${args[@]}" --output fuzz.json
+          python - <<'PY'
+          import json
+          report = json.load(open("fuzz.json", encoding="utf-8"))
+          assert report["schema"] == 2 and report["errors"] == []
+          assert len(report["targets"]) == 9
+          for name, target in report["targets"].items():
+              assert target["aggregate_cpu_hours"] >= 24.0, (name, target)
+              assert target["sanitizers"] == ["address", "undefined"], (name, target)
+              assert target["all_processes_exited_zero"] is True, (name, target)
+              assert target["timeout_behavior_clean"] is True, (name, target)
+              assert target["oom_behavior_clean"] is True, (name, target)
+              assert target["outstanding_reproducible_crashes"] == 0, (name, target)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-fuzz-evidence
+          path: fuzz.json

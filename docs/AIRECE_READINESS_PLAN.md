@@ -25,9 +25,20 @@ This file is the shared implementation plan for `xair`, `xair_cfg`, and `xair_sy
 - [x] FE-001: publish one canonical Zydis decoded-instruction boundary and make CFG consume it, with mini-classifier parity and decoder fuzz tests.
 - [x] FE-002: model x86 GPR aliases, high-byte registers, zero-extending 32-bit writes, partial writes, FS/GS bases and vector register identities.
 - [x] FE-003: model CF/PF/AF/ZF/SF/OF, all sixteen condition codes, undefined flags, shared Jcc/SETcc/CMOVcc conditions and symbolic flag extraction.
-- [ ] FE-004: exact/partial coverage expanded from 16 to 107 mnemonics; multiply/divide, indirect-call modeling, cross-unit memory bit operations and legacy SSE exact semantics remain release gates.
-- [ ] FE-005: deterministic 50,000-case scalar differential coverage and 10,000-sequence decoder fuzzing are checked in; isolated native-child execution and dual-platform CI remain release gates.
-- [ ] Phase 4 and later work remains governed by the source requirements below.
+- [x] FE-004: exact/partial coverage expanded from 16 to 107 mnemonics, including multiply/divide, indirect-call modeling, cross-unit memory bit operations and legacy SSE exact semantics.
+- [x] FE-005: deterministic scalar differential coverage, decoder fuzzing, isolated native-child execution and dual-platform test paths are implemented.
+- [x] BIN-001: structured loader metadata, compatibility symbols, metadata provenance/status and deterministic JSON are implemented.
+- [x] BIN-002: PE32/PE32+ malware-relevant directories, GuardCF roots, bounds and anomalies have focused fixtures.
+- [ ] BIN-003: bounded PE/ELF in-memory loaders, extended ELF indexes, regression smoke tests and separate ASan/UBSan libFuzzer targets are implemented; the required 24 aggregate CPU-hours per loader remains a release-qualification gate.
+- [x] CFG-001 through CFG-006: recovery, calls, provenance, indirect-flow records, bounded graph analyses and deterministic cache/operational behavior are implemented and independently reviewed.
+- [x] SYM-001 through SYM-008: opcode parity, sparse memory, persistent bounded solving, call models, ABI startup, parallel exploration, taint provenance and self-contained snapshots are implemented and independently reviewed.
+- [ ] QA-001: Debug/Release and sanitizer suites exist; final per-subsystem coverage evidence remains a release-qualification gate.
+- [ ] QA-002: all nine fuzz targets exist and pass smoke campaigns; the required 24 aggregate CPU-hours per target remain a release-qualification gate.
+- [ ] QA-003: the private 500-file PE64 corpus is prepared; the deterministic full-corpus run and 97% nonpacked exact-lift threshold remain release-qualification gates.
+- [ ] PERF-001: fixed benchmarks and enforceable tooling exist; an approved-host baseline and final measured run remain release-qualification gates.
+- [ ] REL-001: licensing, SBOM, static-release and reproducibility tooling exist; final clean-build artifact evidence remains a release-qualification gate.
+
+Phase 3 completion is recorded in [x86-frontend-v1.md](x86-frontend-v1.md) and generated from [x86-instruction-support.csv](x86-instruction-support.csv). Partial instruction semantics are deliberately not promoted to exact merely because they are represented safely.
 
 ## Source requirements (verbatim)
 
@@ -650,16 +661,6 @@ model-library version
 - Cache entries are invalidated by any semantics-affecting version change.
 
 # Phase 3: Rebuild the x86 frontend around complete semantics
-
-**Completed on `AIRCE-prep`.** FE-001 through FE-005 are enforced by the canonical
-decoder parity/fuzz tests, exact Tier 0/Tier 1 matrix gate, explicit GPR/flag/XMM/FS/GS
-state, the pinned deterministic PE64 corpus (64/64 exact and 10/10 control flow), and
-90,000 isolated native differential cases across nine scalar families on Windows/Linux.
-
-Implementation status and the exact/partial boundary are recorded in
-[x86-frontend-v1.md](x86-frontend-v1.md) and generated from
-[x86-instruction-support.csv](x86-instruction-support.csv). A checked ticket means its exit conditions are met;
-partial instruction semantics are deliberately not promoted to exact merely because they are represented safely.
 
 ## FE-001 — Consolidate decoding around one Zydis boundary
 
