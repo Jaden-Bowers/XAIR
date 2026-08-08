@@ -277,7 +277,14 @@ static int analyze_binary(
     options.arch = binary.arch;
     options.entry = binary.entry;
     options.flags |= XAIR_CFG_BUILD_BINARY_WIDE_RECURSIVE;
-    if (graph_only) options.flags |= XAIR_CFG_BUILD_SKIP_IR;
+    if (graph_only) {
+        options.flags |= XAIR_CFG_BUILD_SKIP_IR;
+        if (profile == XAIR_CFG_PROFILE_FAST &&
+            (binary.arch == XAIR_ARCH_X86_32 || binary.arch == XAIR_ARCH_X86_64)) {
+            options.decoder = XAIR_CFG_DECODER_FAST_X86;
+            options.max_block_bytes = 4096u;
+        }
+    }
     if (cache_path != NULL) {
         xair_blob cache_blob;
 
