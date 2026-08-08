@@ -3303,6 +3303,8 @@ static xair_status compact_live_values(
         if (value_map[i] != XAIR_INVALID_ID) {
             new_values[value_map[i]] = module->values[i];
             new_values[value_map[i]].op = XAIR_INVALID_ID;
+        } else {
+            free(module->values[i].name);
         }
     }
 

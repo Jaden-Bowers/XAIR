@@ -502,6 +502,30 @@ static void test_canonicalize_folds_constants_and_is_idempotent(void) {
     xair_module_destroy(module);
 }
 
+static void test_canonicalize_releases_dead_value_names(void) {
+    xair_module *module = NULL;
+    xair_error error;
+    xair_canonicalize_stats stats;
+    xair_block_id entry;
+    xair_value_id keep;
+    xair_value_id dead_a;
+    xair_value_id dead_b;
+
+    require_ok(xair_module_create(&module));
+    require_ok(xair_block_create(module, "entry", &entry));
+    require_ok(xair_build_const_u64(module, entry, xair_type_i(32), 1, "keep", &keep));
+    require_ok(xair_build_const_u64(module, entry, xair_type_i(32), 2, "dead_a", &dead_a));
+    require_ok(xair_build_const_u64(module, entry, xair_type_i(32), 3, "dead_b", &dead_b));
+    require_ok(xair_set_return(module, entry, &keep, 1));
+
+    require_ok(xair_canonicalize_module(module, &stats, &error));
+    assert(stats.dead_values_removed == 2);
+    assert(stats.dead_operations_removed == 2);
+    (void)dead_a;
+    (void)dead_b;
+    xair_module_destroy(module);
+}
+
 static void test_canonicalize_folds_flag_extract_and_removes_flag_summary(void) {
     xair_module *module = NULL;
     xair_error error;
@@ -1993,6 +2017,7 @@ int main(void) {
     test_structural_value_numbering_reuses_nodes();
     test_canonicalizes_commutative_order();
     test_canonicalize_folds_constants_and_is_idempotent();
+    test_canonicalize_releases_dead_value_names();
     test_canonicalize_folds_flag_extract_and_removes_flag_summary();
     test_canonicalize_folds_logic_flag_extracts();
     test_lazy_shift_flags_and_extra_extracts_execute();
