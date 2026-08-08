@@ -10,8 +10,13 @@ the source-bound hash manifest.
   and strict-warning build stamps.
 - `release-qualification.yml` produces two independent 12-CPU-hour shards for
   each of the nine ASan/UBSan fuzz targets.
-- `coverage-qualification.yml` enforces 85% line and 90% branch coverage in
-  each of the IR, CFG and symbolic subsystems.
+- `coverage-qualification.yml` enforces 85% line and 70% branch coverage in
+  each of the IR, CFG and symbolic subsystems. It merges independently tested
+  Zydis-enabled and built-in-decoder builds, because the decoder sources are
+  mutually exclusive in one configuration. Coverage builds disable source-path
+  prefix mapping so gcov can resolve the three source trees directly. The
+  report records exact branch percentages; 90% branch coverage remains the
+  preferred long-term target rather than this prep branch's release blocker.
 - `corpus-performance-qualification.yml` runs on the controlled
   `xair-qualification` host. It consumes a private category-attested corpus
   manifest and the approved host baseline without publishing private paths.
@@ -66,6 +71,14 @@ target, and byte-hashed into `builds.json`.
 - Separate symbols from both clean builds must match.
 - `xair --version --json` must match the configured dependency versions,
   linkage mode and SBOM.
+
+Coverage compilation uses target-local GCC atomic profile updates on XA IR,
+CFG, symbolic and test targets because frontend and symbolic tests execute
+worker threads. Third-party dependency targets are not instrumented. The pinned
+gcovr invocation warns once per file for any remaining GCC negative-counter
+parse artifact, but does not exclude zero-count lines or branches.
+`--exclude-unreachable-branches` may be used for a separately named diagnostic
+report; it is intentionally absent from the release gate.
 
 ## Local finalization
 

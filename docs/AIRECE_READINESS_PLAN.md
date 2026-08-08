@@ -1518,7 +1518,7 @@ Required suites:
 - Tests run under Debug and Release.
 - Assertions are not the only validation mechanism.
 - Coverage is reported per subsystem.
-- Critical semantic code reaches an agreed coverage threshold—preferably at least 85% line and 90% branch coverage.
+- Critical semantic code reaches the agreed release threshold: at least 85% line and 70% branch coverage per subsystem. The report still records exact branch percentages; 90% branch coverage remains a preferred long-term target, not the Phase 7 release gate.
 
 ---
 

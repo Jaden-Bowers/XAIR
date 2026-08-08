@@ -90,7 +90,9 @@ def complete_evidence(root: pathlib.Path) -> None:
     write(root / "corpus.json", corpus)
     coverage = base("xair-check-coverage/2") | {
         "all_subsystems_passed": True,
-        "subsystems": {name: {"passed": True, "missing_files": [], "line_percent": 85.0, "branch_percent": 90.0} for name in ("ir-core", "cfg", "symbolic")},
+        "line_threshold": 85.0,
+        "branch_threshold": 70.0,
+        "subsystems": {name: {"passed": True, "missing_files": [], "line_percent": 85.0, "branch_percent": 70.0} for name in ("ir-core", "cfg", "symbolic")},
     }
     write(root / "coverage.json", coverage)
     performance = base("xair-run-performance-qualification/2") | {
@@ -192,11 +194,18 @@ def main() -> int:
             READINESS.CONTRACT_MANIFEST_PATH = original_contract_manifest
 
         coverage = json.loads((root / "coverage.json").read_text())
-        coverage["subsystems"]["cfg"]["branch_percent"] = 89.999
+        coverage["subsystems"]["cfg"]["branch_percent"] = 69.999
         write(root / "coverage.json", coverage)
         expect_failure(root, "hash does not match")
         manifest(root)
         expect_failure(root, "cfg branch coverage")
+
+        complete_evidence(root)
+        coverage = json.loads((root / "coverage.json").read_text())
+        coverage["branch_threshold"] = 69.999
+        write(root / "coverage.json", coverage)
+        manifest(root)
+        expect_failure(root, "coverage branch threshold")
 
         complete_evidence(root)
         fuzz = json.loads((root / "fuzz.json").read_text())

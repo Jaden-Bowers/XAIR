@@ -5,12 +5,14 @@
 #include <stdio.h>
 #include <string.h>
 
-static void require_ok(xair_status status) {
+static void require_ok_at(xair_status status, int line) {
     if (status != XAIR_OK) {
-        fprintf(stderr, "unexpected status: %s\n", xair_status_name(status));
+        fprintf(stderr, "unexpected status at line %d: %s\n", line, xair_status_name(status));
         assert(status == XAIR_OK);
     }
 }
+
+#define require_ok(status_) require_ok_at((status_), __LINE__)
 
 static void require_text_equal(const char *actual, const char *expected) {
     if (strcmp(actual, expected) != 0) {
@@ -788,16 +790,21 @@ static void test_value_numbered_provenance_growth_is_bounded(void) {
 }
 
 static void test_v03_multi_result_call_effects_and_introspection(void) {
-    xair_module *module = NULL;
+    xair_module *module = NULL, *copy = NULL;
     xair_block_id entry;
     xair_value_id inputs[2], results[2];
     xair_type result_types[2];
     const char *names[2] = {"rax", "memory_after_call"};
     xair_op_attributes attributes;
+    xair_op_attributes copied_attributes;
+    xair_op_view legacy_view;
     xair_op_view_v3 view;
     const xair_value_id *span;
+    const xair_source_id *source_span;
     size_t count, uses;
+    uint64_t wide_lo, wide_hi;
     xair_canonicalize_stats stats;
+    xair_blob blob = {0};
 
     require_ok(xair_module_create(&module));
     require_ok(xair_block_create(module, "entry", &entry));
@@ -816,13 +823,52 @@ static void test_v03_multi_result_call_effects_and_introspection(void) {
     require_ok(xair_build_call(module, entry, inputs, 2, result_types, names, 2, &attributes, results));
     require_ok(xair_set_return(module, entry, &results[0], 1));
     require_ok(xair_verify_module(module, NULL));
+    require_ok(xair_module_get_op(module, 0, &legacy_view));
     require_ok(xair_module_get_op_v3(module, 0, &view));
     assert(view.input_count == 2 && view.result_count == 2);
+    assert(xair_module_get_op(NULL, 0, &legacy_view) == XAIR_ERR_BAD_ARG);
+    assert(xair_module_get_op(module, 0, NULL) == XAIR_ERR_BAD_ARG);
+    assert(xair_module_get_op(module, 99, &legacy_view) == XAIR_ERR_BAD_ARG);
+    assert(xair_module_get_op_v3(NULL, 0, &view) == XAIR_ERR_BAD_ARG);
+    assert(xair_module_get_op_v3(module, 0, NULL) == XAIR_ERR_BAD_ARG);
+    assert(xair_module_get_op_v3(module, 99, &view) == XAIR_ERR_BAD_ARG);
+    require_ok(xair_op_inputs(module, 0, &span, &count));
+    assert(count == 2 && span[0] == inputs[0] && span[1] == inputs[1]);
+    assert(xair_op_inputs(NULL, 0, &span, &count) == XAIR_ERR_BAD_ARG);
+    assert(xair_op_inputs(module, 0, NULL, &count) == XAIR_ERR_BAD_ARG);
+    assert(xair_op_inputs(module, 0, &span, NULL) == XAIR_ERR_BAD_ARG);
+    assert(xair_op_inputs(module, 99, &span, &count) == XAIR_ERR_BAD_ARG);
     require_ok(xair_op_results(module, 0, &span, &count));
     assert(count == 2 && span[0] == results[0] && span[1] == results[1]);
+    assert(xair_op_results(NULL, 0, &span, &count) == XAIR_ERR_BAD_ARG);
+    assert(xair_op_results(module, 0, NULL, &count) == XAIR_ERR_BAD_ARG);
+    assert(xair_op_results(module, 0, &span, NULL) == XAIR_ERR_BAD_ARG);
+    assert(xair_op_results(module, 99, &span, &count) == XAIR_ERR_BAD_ARG);
+    require_ok(xair_op_attributes_get(module, 0, &copied_attributes));
+    assert(copied_attributes.kind == XAIR_ATTR_CALL);
+    assert(xair_op_attributes_get(NULL, 0, &copied_attributes) == XAIR_ERR_BAD_ARG);
+    assert(xair_op_attributes_get(module, 0, NULL) == XAIR_ERR_BAD_ARG);
+    assert(xair_op_attributes_get(module, 99, &copied_attributes) == XAIR_ERR_BAD_ARG);
+    require_ok(xair_op_immediate_wide(module, 0, &wide_lo, &wide_hi));
+    assert(wide_lo == 0 && wide_hi == 0);
+    assert(xair_op_immediate_wide(NULL, 0, &wide_lo, &wide_hi) == XAIR_ERR_BAD_ARG);
+    assert(xair_op_immediate_wide(module, 0, NULL, &wide_hi) == XAIR_ERR_BAD_ARG);
+    assert(xair_op_immediate_wide(module, 0, &wide_lo, NULL) == XAIR_ERR_BAD_ARG);
+    assert(xair_op_immediate_wide(module, 99, &wide_lo, &wide_hi) == XAIR_ERR_BAD_ARG);
+    require_ok(xair_op_sources(module, 0, &source_span, &count));
+    assert(count == 0 && source_span == NULL);
+    assert(xair_op_sources(NULL, 0, &source_span, &count) == XAIR_ERR_BAD_ARG);
+    assert(xair_op_sources(module, 0, NULL, &count) == XAIR_ERR_BAD_ARG);
+    assert(xair_op_sources(module, 0, &source_span, NULL) == XAIR_ERR_BAD_ARG);
+    assert(xair_op_sources(module, 99, &source_span, &count) == XAIR_ERR_BAD_ARG);
     assert(xair_value_uses(module, inputs[0], NULL, 0, &uses) == XAIR_ERR_RANGE && uses == 1);
     require_ok(xair_canonicalize_module(module, &stats, NULL));
     assert(xair_module_op_count(module) == 1);
+    require_ok(xair_module_serialize(module, &blob));
+    require_ok(xair_module_deserialize(blob.data, blob.size, &copy, NULL));
+    require_ok(xair_verify_module(copy, NULL));
+    xair_module_destroy(copy);
+    xair_blob_destroy(&blob);
     xair_module_destroy(module);
 }
 
@@ -841,6 +887,7 @@ static void test_v03_wide_values_serialization_and_passes(void) {
     xair_pass_statistics pass_stats;
     uint64_t fingerprint_a, fingerprint_b;
     size_t cutoff;
+    uint8_t saved_byte;
 
     require_ok(xair_module_create(&module));
     require_ok(xair_module_set_target(module, "x86_64", "win64"));
@@ -869,10 +916,21 @@ static void test_v03_wide_values_serialization_and_passes(void) {
     require_ok(xair_module_fingerprint(copy, &fingerprint_b));
     assert(fingerprint_a == fingerprint_b);
     xair_module_destroy(copy); copy = NULL;
+    assert(first.size > 177u);
+    saved_byte = first.data[177u];
+    first.data[177u] = 0x7fu;
+    assert(xair_module_deserialize(first.data, first.size, &copy, NULL) != XAIR_OK);
+    assert(copy == NULL);
+    first.data[177u] = saved_byte;
     for (cutoff = 0; cutoff < first.size; ++cutoff) {
         assert(xair_module_deserialize(first.data, cutoff, &copy, NULL) != XAIR_OK);
         assert(copy == NULL);
     }
+    assert(xair_module_serialize(NULL, &second) == XAIR_ERR_BAD_ARG);
+    assert(xair_module_serialize(module, NULL) == XAIR_ERR_BAD_ARG);
+    assert(xair_module_deserialize(NULL, first.size, &copy, NULL) == XAIR_ERR_BAD_ARG);
+    assert(xair_module_deserialize(first.data, first.size, NULL, NULL) == XAIR_ERR_BAD_ARG);
+    xair_blob_destroy(NULL);
     xair_blob_destroy(&first); xair_blob_destroy(&second); xair_module_destroy(module);
 }
 
@@ -1131,6 +1189,133 @@ static void test_vex_adapter_exit_continuation_carries_state(void) {
     xair_module_destroy(module);
 }
 
+static void test_vex_adapter_operation_and_error_matrix(void) {
+    static const char *const binops[] = {
+        "Iop_Add8", "Iop_Sub8", "Iop_Mul8", "Iop_And8", "Iop_Or8", "Iop_Xor8",
+        "Iop_Shl8", "Iop_Shr8", "Iop_Sar8", "Iop_CmpEQ8", "Iop_CmpNE8",
+        "Iop_CmpLT8S", "Iop_CmpLT8U", "Iop_CmpLE8S", "Iop_CmpLE8U"
+    };
+    xair_module *module = NULL;
+    xair_module *jump_module = NULL;
+    xair_vex_adapter *adapter = NULL;
+    xair_vex_adapter *without_memory = NULL;
+    xair_vex_adapter *jump_adapter = NULL;
+    xair_block_id entry;
+    xair_block_id jump_entry;
+    xair_block_id jump_target;
+    xair_value_id memory;
+    xair_value_id lhs;
+    xair_value_id rhs;
+    xair_value_id wide;
+    xair_value_id address;
+    xair_value_id value;
+    xair_value_id current_memory;
+    size_t i;
+
+    xair_vex_adapter_destroy(NULL);
+    assert(xair_vex_current_block(NULL) == XAIR_INVALID_ID);
+    assert(xair_vex_adapter_create(NULL, 0, XAIR_INVALID_ID, &adapter) == XAIR_ERR_BAD_ARG);
+    require_ok(xair_module_create(&module));
+    require_ok(xair_block_create(module, "matrix", &entry));
+    assert(xair_vex_adapter_create(module, XAIR_INVALID_ID, XAIR_INVALID_ID, &adapter) == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_adapter_create(module, entry, XAIR_INVALID_ID, NULL) == XAIR_ERR_BAD_ARG);
+    require_ok(xair_block_add_param(module, entry, xair_type_mem(0, 64), "memory", &memory));
+    require_ok(xair_block_add_param(module, entry, xair_type_addr(64), "address", &address));
+    require_ok(xair_vex_adapter_create(module, entry, memory, &adapter));
+    require_ok(xair_vex_adapter_create(module, entry, XAIR_INVALID_ID, &without_memory));
+    assert(xair_vex_current_block(adapter) == entry);
+    assert(xair_vex_current_memory(without_memory, &current_memory) == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_current_memory(NULL, &current_memory) == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_current_memory(adapter, NULL) == XAIR_ERR_BAD_ARG);
+    require_ok(xair_vex_current_memory(adapter, &current_memory));
+    assert(current_memory == memory);
+
+    assert(xair_vex_emit_const(NULL, 0, xair_type_i(8), 1u, "bad") == XAIR_ERR_BAD_ARG);
+    require_ok(xair_vex_emit_const(adapter, 0, xair_type_i(8), 0x81u, "lhs"));
+    require_ok(xair_vex_emit_const(adapter, 1, xair_type_i(8), 3u, "rhs"));
+    require_ok(xair_vex_emit_const(adapter, 2, xair_type_i(16), 0x1234u, "wide"));
+    require_ok(xair_vex_get_tmp(adapter, 0, &lhs));
+    require_ok(xair_vex_get_tmp(adapter, 1, &rhs));
+    require_ok(xair_vex_get_tmp(adapter, 2, &wide));
+    assert(xair_vex_get_tmp(NULL, 0, &value) == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_get_tmp(adapter, 0, NULL) == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_get_tmp(adapter, 999u, &value) == XAIR_ERR_RANGE);
+    assert(xair_vex_set_tmp(NULL, 0, lhs) == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_set_tmp(adapter, 0, XAIR_INVALID_ID) == XAIR_ERR_BAD_ARG);
+
+    for (i = 0; i < sizeof(binops) / sizeof(binops[0]); ++i) {
+        require_ok(xair_vex_emit_binop(adapter, (uint32_t)(10u + i), binops[i], lhs, rhs, "binop"));
+        require_ok(xair_vex_get_tmp(adapter, (uint32_t)(10u + i), &value));
+        assert(value != XAIR_INVALID_ID);
+    }
+    assert(xair_vex_emit_binop(NULL, 40, "Iop_Add8", lhs, rhs, "bad") == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_emit_binop(adapter, 40, NULL, lhs, rhs, "bad") == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_emit_binop(adapter, 40, "Iop_Add16", lhs, rhs, "bad") == XAIR_ERR_UNSUPPORTED);
+    assert(xair_vex_emit_binop(adapter, 40, "Iop_Add65536", lhs, rhs, "bad") == XAIR_ERR_UNSUPPORTED);
+    assert(xair_vex_emit_binop(adapter, 40, "Iop_Add", lhs, rhs, "bad") == XAIR_ERR_UNSUPPORTED);
+    assert(xair_vex_emit_binop(adapter, 40, "Iop_CmpLT8X", lhs, rhs, "bad") == XAIR_ERR_UNSUPPORTED);
+    assert(xair_vex_emit_binop(adapter, 40, "Iop_Unknown8", lhs, rhs, "bad") == XAIR_ERR_UNSUPPORTED);
+    assert(xair_vex_emit_binop(adapter, 40, "Iop_Add8", lhs, wide, "bad") == XAIR_ERR_BAD_ARG);
+
+    require_ok(xair_vex_emit_unop(adapter, 50, "Iop_8Uto16", lhs, "zext"));
+    require_ok(xair_vex_emit_unop(adapter, 51, "Iop_8Sto16", lhs, "sext"));
+    require_ok(xair_vex_emit_unop(adapter, 52, "Iop_16to8", wide, "trunc"));
+    assert(xair_vex_emit_unop(NULL, 53, "Iop_8Uto16", lhs, "bad") == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_emit_unop(adapter, 53, NULL, lhs, "bad") == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_emit_unop(adapter, 53, "bad", lhs, "bad") == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_emit_unop(adapter, 53, "Iop_Uto16", lhs, "bad") == XAIR_ERR_UNSUPPORTED);
+    assert(xair_vex_emit_unop(adapter, 53, "Iop_8Uto8", lhs, "bad") == XAIR_ERR_UNSUPPORTED);
+    assert(xair_vex_emit_unop(adapter, 53, "Iop_8Sto4", lhs, "bad") == XAIR_ERR_UNSUPPORTED);
+    assert(xair_vex_emit_unop(adapter, 53, "Iop_16to16", wide, "bad") == XAIR_ERR_UNSUPPORTED);
+    assert(xair_vex_emit_unop(adapter, 53, "Iop_8Xto16", lhs, "bad") == XAIR_ERR_UNSUPPORTED);
+    assert(xair_vex_emit_unop(adapter, 53, "Iop_16Uto32", lhs, "bad") == XAIR_ERR_UNSUPPORTED);
+
+    assert(xair_vex_get_reg(NULL, 1, xair_type_i(8), "bad", &value) == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_get_reg(adapter, 1, xair_type_i(8), "bad", NULL) == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_get_reg(adapter, 1, (xair_type){XAIR_TYPE_INVALID, 0, 0}, "bad", &value) == XAIR_ERR_BAD_ARG);
+    require_ok(xair_vex_get_reg(adapter, 1, xair_type_i(8), "direct", &value));
+    assert(xair_vex_get_reg(adapter, 1, xair_type_i(16), "wrong", &value) == XAIR_ERR_BAD_ARG);
+    require_ok(xair_vex_get_reg(adapter, 5001, xair_type_i(8), "sparse", &value));
+    assert(xair_vex_get_reg(adapter, 5001, xair_type_i(16), "wrong", &value) == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_peek_reg(NULL, 1, &value) == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_peek_reg(adapter, 1, NULL) == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_peek_reg(adapter, 2, &value) == XAIR_ERR_RANGE);
+    assert(xair_vex_peek_reg(adapter, 6000, &value) == XAIR_ERR_RANGE);
+    assert(xair_vex_put_reg(NULL, 1, lhs) == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_put_reg(adapter, 1, XAIR_INVALID_ID) == XAIR_ERR_BAD_ARG);
+
+    assert(xair_vex_set_memory(NULL, memory) == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_set_memory(adapter, lhs) == XAIR_ERR_BAD_ARG);
+    require_ok(xair_vex_set_memory(without_memory, memory));
+    require_ok(xair_vex_current_memory(without_memory, &current_memory));
+    assert(current_memory == memory);
+    assert(xair_vex_emit_load(NULL, 70, xair_type_i(8), address, XAIR_ENDIAN_LE, "bad") == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_emit_load(adapter, 70, xair_type_i(8), XAIR_INVALID_ID, XAIR_ENDIAN_LE, "bad") == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_emit_load(adapter, 70, xair_type_i(8), address, (xair_endian)9, "bad") == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_emit_store(NULL, address, lhs, XAIR_ENDIAN_LE, "bad") == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_emit_store(adapter, XAIR_INVALID_ID, lhs, XAIR_ENDIAN_LE, "bad") == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_emit_store(adapter, address, lhs, (xair_endian)9, "bad") == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_emit_exit(NULL, lhs, entry, NULL, 0, "bad") == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_emit_exit(adapter, XAIR_INVALID_ID, entry, NULL, 0, "bad") == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_emit_exit(adapter, lhs, XAIR_INVALID_ID, NULL, 0, "bad") == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_finish_jump(NULL, entry, NULL, 0) == XAIR_ERR_BAD_ARG);
+    assert(xair_vex_finish_return(NULL, NULL, 0) == XAIR_ERR_BAD_ARG);
+    require_ok(xair_vex_finish_return(adapter, NULL, 0));
+    xair_vex_adapter_destroy(without_memory);
+    xair_vex_adapter_destroy(adapter);
+    xair_module_destroy(module);
+
+    require_ok(xair_module_create(&jump_module));
+    require_ok(xair_block_create(jump_module, "jump_entry", &jump_entry));
+    require_ok(xair_block_create(jump_module, "jump_target", &jump_target));
+    require_ok(xair_set_return(jump_module, jump_target, NULL, 0));
+    require_ok(xair_vex_adapter_create(jump_module, jump_entry, XAIR_INVALID_ID, &jump_adapter));
+    require_ok(xair_vex_finish_jump(jump_adapter, jump_target, NULL, 0));
+    require_ok(xair_verify_module(jump_module, NULL));
+    xair_vex_adapter_destroy(jump_adapter);
+    xair_module_destroy(jump_module);
+}
+
 static void test_v02_total_division_semantics(void) {
     xair_module *module = NULL;
     xair_exec_state *state = NULL;
@@ -1264,6 +1449,532 @@ static void test_v02_verifier_rejects_invalid_select_and_extract(void) {
     xair_module_destroy(module);
 }
 
+static void test_public_metadata_cfg_and_fault_introspection(void) {
+    xair_module *module = NULL;
+    xair_cancel_token *token = NULL;
+    xair_source_record source;
+    xair_source_record source_copy;
+    xair_source_id source_id;
+    xair_block_id entry;
+    xair_block_id left;
+    xair_block_id right;
+    xair_block_id fault;
+    xair_block_id blocks[2];
+    xair_value_id condition;
+    xair_value_id undefined;
+    xair_op_id definition;
+    const char *architecture;
+    const char *abi;
+    size_t count;
+    int i;
+
+    for (i = (int)XAIR_OK; i <= (int)XAIR_ERR_EXEC_FAULT; ++i) {
+        assert(strcmp(xair_status_name((xair_status)i), "unknown status") != 0);
+    }
+    assert(strcmp(xair_status_name((xair_status)-1), "unknown status") == 0);
+    for (i = (int)XAIR_STAGE_NONE; i <= (int)XAIR_STAGE_EXECUTION; ++i) {
+        assert(strcmp(xair_stage_name((xair_stage)i), "unknown") != 0);
+    }
+    assert(strcmp(xair_stage_name((xair_stage)-1), "unknown") == 0);
+    for (i = (int)XAIR_ANALYSIS_COMPLETE; i <= (int)XAIR_ANALYSIS_FAILED; ++i) {
+        assert(strcmp(xair_analysis_state_name((xair_analysis_state)i), "unknown") != 0);
+    }
+    assert(strcmp(xair_analysis_state_name((xair_analysis_state)99), "unknown") == 0);
+    for (i = (int)XAIR_OP_CONST_U64; i <= (int)XAIR_OP_MEMORY_BARRIER; ++i) {
+        const char *name = xair_opcode_name((xair_opcode)i);
+        assert(name != NULL && name[0] != '\0');
+        if ((xair_opcode)i != XAIR_OP_UNKNOWN) {
+            assert(strcmp(name, "unknown") != 0);
+        }
+    }
+    assert(strcmp(xair_opcode_name((xair_opcode)UINT32_MAX), "unknown") == 0);
+
+    assert(xair_type_is_valid(xair_type_void()));
+    assert(xair_type_is_valid(xair_type_label8()));
+    assert(xair_type_is_valid(xair_type_labelset()));
+    assert(!xair_type_is_valid((xair_type){XAIR_TYPE_VOID, 1, 0}));
+    assert(!xair_type_is_valid((xair_type){XAIR_TYPE_INT, 0, 0}));
+    assert(!xair_type_is_valid((xair_type){XAIR_TYPE_ADDR, 16, 0}));
+    assert(!xair_type_is_valid((xair_type){XAIR_TYPE_FLAGS, 33, 0}));
+    assert(!xair_type_is_valid((xair_type){XAIR_TYPE_LABEL8, 7, 0}));
+    assert(!xair_type_is_valid((xair_type){XAIR_TYPE_LABELSET, 1, 0}));
+    assert(!xair_type_is_valid((xair_type){(xair_type_kind)99, 0, 0}));
+
+    assert(xair_cancel_token_create(NULL) == XAIR_ERR_BAD_ARG);
+    assert(!xair_cancel_token_requested(NULL));
+    xair_cancel_token_request(NULL);
+    xair_cancel_token_reset(NULL);
+    xair_cancel_token_destroy(NULL);
+    require_ok(xair_cancel_token_create(&token));
+    assert(!xair_cancel_token_requested(token));
+    xair_cancel_token_request(token);
+    assert(xair_cancel_token_requested(token));
+    xair_cancel_token_reset(token);
+    assert(!xair_cancel_token_requested(token));
+    xair_cancel_token_destroy(token);
+
+    assert(xair_module_current_source(NULL) == XAIR_INVALID_SOURCE_ID);
+    require_ok(xair_module_create(&module));
+    assert(xair_module_current_source(module) == XAIR_INVALID_SOURCE_ID);
+    memset(&source, 0, sizeof(source));
+    source.location.instruction_va = UINT64_C(0x401000);
+    source.location.instruction_length = 1u;
+    source.kind = XAIR_SOURCE_MACHINE;
+    source.confidence = XAIR_CONFIDENCE_EXACT;
+    source.decoder_name = "coverage";
+    source.decoder_version = "1";
+    source.semantic_id = "coverage.introspection";
+    require_ok(xair_module_add_source(module, &source, &source_id));
+    assert(xair_module_set_current_source(module, source_id + 1u) == XAIR_ERR_BAD_ARG);
+    require_ok(xair_module_set_current_source(module, source_id));
+    assert(xair_module_current_source(module) == source_id);
+    require_ok(xair_module_get_source(module, source_id, &source_copy));
+    assert(strcmp(source_copy.semantic_id, source.semantic_id) == 0);
+
+    assert(xair_module_get_target(NULL, &architecture, &abi) == XAIR_ERR_BAD_ARG);
+    assert(xair_module_get_target(module, NULL, &abi) == XAIR_ERR_BAD_ARG);
+    assert(xair_module_get_target(module, &architecture, NULL) == XAIR_ERR_BAD_ARG);
+    require_ok(xair_module_get_target(module, &architecture, &abi));
+    assert(strcmp(architecture, "unknown") == 0 && strcmp(abi, "unknown") == 0);
+    assert(xair_module_set_target(module, NULL, "abi") == XAIR_ERR_BAD_ARG);
+    assert(xair_module_set_target(module, "arch", NULL) == XAIR_ERR_BAD_ARG);
+    require_ok(xair_module_set_target(module, "x86_64", "sysv"));
+    require_ok(xair_module_get_target(module, &architecture, &abi));
+    assert(strcmp(architecture, "x86_64") == 0 && strcmp(abi, "sysv") == 0);
+
+    require_ok(xair_block_create(module, "entry", &entry));
+    require_ok(xair_block_create(module, "left", &left));
+    require_ok(xair_block_create(module, "right", &right));
+    require_ok(xair_block_create(module, "fault", &fault));
+    require_ok(xair_build_const_u64(module, entry, xair_type_i(1), 1u, "condition", &condition));
+    require_ok(xair_build_undef(module, entry, xair_type_i(32), "uninitialized register", "undef", &undefined));
+    require_ok(xair_set_cbranch(module, entry, condition, left, NULL, 0, right, NULL, 0));
+    require_ok(xair_set_jump(module, left, fault, NULL, 0));
+    require_ok(xair_set_jump(module, right, fault, NULL, 0));
+    require_ok(xair_set_fault(module, fault, 0x1234u));
+    require_ok(xair_verify_module(module, NULL));
+
+    require_ok(xair_value_definition(module, undefined, &definition));
+    assert(definition != XAIR_INVALID_ID);
+    assert(xair_value_definition(module, XAIR_INVALID_ID, &definition) == XAIR_ERR_BAD_ARG);
+    assert(xair_value_definition(module, undefined, NULL) == XAIR_ERR_BAD_ARG);
+    assert(xair_block_successors(module, entry, NULL, 0, &count) == XAIR_ERR_RANGE && count == 2u);
+    require_ok(xair_block_successors(module, entry, blocks, 2u, &count));
+    assert(count == 2u && blocks[0] == left && blocks[1] == right);
+    require_ok(xair_block_successors(module, fault, blocks, 2u, &count));
+    assert(count == 0u);
+    assert(xair_block_successors(module, entry, NULL, 1u, &count) == XAIR_ERR_BAD_ARG);
+    assert(xair_block_successors(module, XAIR_INVALID_ID, blocks, 2u, &count) == XAIR_ERR_BAD_ARG);
+    assert(xair_block_predecessors(module, fault, NULL, 0, &count) == XAIR_ERR_RANGE && count == 2u);
+    require_ok(xair_block_predecessors(module, fault, blocks, 2u, &count));
+    assert(count == 2u && blocks[0] == left && blocks[1] == right);
+    require_ok(xair_block_predecessors(module, entry, blocks, 2u, &count));
+    assert(count == 0u);
+    assert(xair_block_predecessors(module, fault, NULL, 1u, &count) == XAIR_ERR_BAD_ARG);
+    assert(xair_block_predecessors(module, XAIR_INVALID_ID, blocks, 2u, &count) == XAIR_ERR_BAD_ARG);
+
+    require_ok(xair_module_freeze(module));
+    assert(xair_module_set_target(module, "other", "other") == XAIR_ERR_BAD_ARG);
+    assert(xair_module_set_current_source(module, source_id) == XAIR_ERR_BAD_ARG);
+    xair_module_destroy(module);
+}
+
+static void test_constant_fold_and_flag_property_matrix(void) {
+    static const uint64_t lhs_values[] = {0u, 1u, 0x7fu, 0x80u, 0xffu};
+    static const uint64_t rhs_values[] = {0u, 1u, 2u, 8u, 0x80u, 0xffu};
+    static const xair_opcode binary_ops[] = {
+        XAIR_OP_ADD, XAIR_OP_SUB, XAIR_OP_MUL, XAIR_OP_UDIV, XAIR_OP_SDIV,
+        XAIR_OP_UREM, XAIR_OP_SREM, XAIR_OP_AND, XAIR_OP_OR, XAIR_OP_XOR,
+        XAIR_OP_SHL, XAIR_OP_LSHR, XAIR_OP_ASHR, XAIR_OP_ROL, XAIR_OP_ROR,
+        XAIR_OP_EQ, XAIR_OP_NE, XAIR_OP_ULT, XAIR_OP_ULE, XAIR_OP_SLT, XAIR_OP_SLE
+    };
+    static const xair_opcode flag_extracts[] = {
+        XAIR_OP_FLAG_ZF, XAIR_OP_FLAG_CF, XAIR_OP_FLAG_OF,
+        XAIR_OP_FLAG_SF, XAIR_OP_FLAG_PF, XAIR_OP_FLAG_AF
+    };
+    xair_module *module = NULL;
+    xair_block_id entry;
+    xair_value_id lhs[sizeof(lhs_values) / sizeof(lhs_values[0])];
+    xair_value_id rhs[sizeof(rhs_values) / sizeof(rhs_values[0])];
+    xair_value_id returns[2048];
+    size_t return_count = 0;
+    size_t i;
+    size_t j;
+    size_t op_index;
+    xair_error error;
+
+#define KEEP_FOLDED(value_) do { \
+    assert(return_count < sizeof(returns) / sizeof(returns[0])); \
+    returns[return_count++] = (value_); \
+} while (0)
+
+    require_ok(xair_module_create(&module));
+    require_ok(xair_block_create(module, "fold_matrix", &entry));
+    for (i = 0; i < sizeof(lhs_values) / sizeof(lhs_values[0]); ++i) {
+        require_ok(xair_build_const_u64(module, entry, xair_type_i(8), lhs_values[i], "lhs", &lhs[i]));
+    }
+    for (i = 0; i < sizeof(rhs_values) / sizeof(rhs_values[0]); ++i) {
+        require_ok(xair_build_const_u64(module, entry, xair_type_i(8), rhs_values[i], "rhs", &rhs[i]));
+    }
+    for (op_index = 0; op_index < sizeof(binary_ops) / sizeof(binary_ops[0]); ++op_index) {
+        for (i = 0; i < sizeof(lhs) / sizeof(lhs[0]); ++i) {
+            for (j = 0; j < sizeof(rhs) / sizeof(rhs[0]); ++j) {
+                xair_value_id folded;
+                xair_type result_type = binary_ops[op_index] >= XAIR_OP_EQ && binary_ops[op_index] <= XAIR_OP_SLE ?
+                    xair_type_i(1) : xair_type_i(8);
+                require_ok(xair_build_binary(module, entry, binary_ops[op_index], result_type,
+                    lhs[i], rhs[j], "folded", &folded));
+                KEEP_FOLDED(folded);
+            }
+        }
+    }
+    for (i = 0; i < sizeof(lhs) / sizeof(lhs[0]); ++i) {
+        xair_value_id zext;
+        xair_value_id sext;
+        xair_value_id trunc;
+        xair_value_id extract;
+        xair_value_id wide;
+        require_ok(xair_build_unary(module, entry, XAIR_OP_ZEXT, xair_type_i(16), lhs[i], "zext", &zext));
+        require_ok(xair_build_unary(module, entry, XAIR_OP_SEXT, xair_type_i(16), lhs[i], "sext", &sext));
+        require_ok(xair_build_const_u64(module, entry, xair_type_i(16), lhs_values[i] | 0xff00u, "wide", &wide));
+        require_ok(xair_build_unary(module, entry, XAIR_OP_TRUNC, xair_type_i(8), wide, "trunc", &trunc));
+        require_ok(xair_build_extract(module, entry, xair_type_i(4), lhs[i], 2u, "extract", &extract));
+        KEEP_FOLDED(zext); KEEP_FOLDED(sext); KEEP_FOLDED(trunc); KEEP_FOLDED(extract);
+    }
+    {
+        xair_value_id zero;
+        xair_value_id one;
+        xair_value_id selected;
+        xair_value_id addr;
+        xair_value_id integer;
+        xair_value_id converted;
+        require_ok(xair_build_const_u64(module, entry, xair_type_i(1), 0u, "false", &zero));
+        require_ok(xair_build_const_u64(module, entry, xair_type_i(1), 1u, "true", &one));
+        require_ok(xair_build_select(module, entry, zero, lhs[0], lhs[1], "select_false", &selected)); KEEP_FOLDED(selected);
+        require_ok(xair_build_select(module, entry, one, lhs[0], lhs[1], "select_true", &selected)); KEEP_FOLDED(selected);
+        require_ok(xair_build_const_u64(module, entry, xair_type_addr(32), 0x1000u, "addr", &addr));
+        require_ok(xair_build_const_u64(module, entry, xair_type_i(32), 0x20u, "integer", &integer));
+        require_ok(xair_build_binary(module, entry, XAIR_OP_ADDR_ADD, xair_type_addr(32), addr, integer, "addr_add", &selected)); KEEP_FOLDED(selected);
+        require_ok(xair_build_binary(module, entry, XAIR_OP_ADDR_SUB, xair_type_addr(32), addr, integer, "addr_sub", &selected)); KEEP_FOLDED(selected);
+        require_ok(xair_build_unary(module, entry, XAIR_OP_ADDR_TO_INT, xair_type_i(32), addr, "addr_to_int", &converted)); KEEP_FOLDED(converted);
+        require_ok(xair_build_unary(module, entry, XAIR_OP_INT_TO_ADDR, xair_type_addr(32), integer, "int_to_addr", &converted)); KEEP_FOLDED(converted);
+        require_ok(xair_build_binary(module, entry, XAIR_OP_CONCAT, xair_type_i(16), lhs[1], rhs[2], "concat", &selected)); KEEP_FOLDED(selected);
+    }
+    for (i = 0; i < sizeof(lhs) / sizeof(lhs[0]); ++i) {
+        for (j = 0; j < sizeof(rhs) / sizeof(rhs[0]); ++j) {
+            xair_value_id add_flags;
+            xair_value_id sub_flags;
+            xair_value_id logic_flags;
+            xair_value_id shift_flags;
+            size_t flag;
+            require_ok(xair_build_binary(module, entry, XAIR_OP_FLAGS_ADD, xair_type_flags(6), lhs[i], rhs[j], "add_flags", &add_flags));
+            require_ok(xair_build_binary(module, entry, XAIR_OP_FLAGS_SUB, xair_type_flags(6), lhs[i], rhs[j], "sub_flags", &sub_flags));
+            require_ok(xair_build_unary(module, entry, XAIR_OP_FLAGS_LOGIC, xair_type_flags(6), lhs[i], "logic_flags", &logic_flags));
+            require_ok(xair_build_shift_flags(module, entry, lhs[i], rhs[j], add_flags, "shift_flags", &shift_flags));
+            for (flag = 0; flag < sizeof(flag_extracts) / sizeof(flag_extracts[0]); ++flag) {
+                xair_value_id extracted;
+                require_ok(xair_build_unary(module, entry, flag_extracts[flag], xair_type_i(1), add_flags, "add_flag", &extracted)); KEEP_FOLDED(extracted);
+                require_ok(xair_build_unary(module, entry, flag_extracts[flag], xair_type_i(1), sub_flags, "sub_flag", &extracted)); KEEP_FOLDED(extracted);
+                require_ok(xair_build_unary(module, entry, flag_extracts[flag], xair_type_i(1), logic_flags, "logic_flag", &extracted)); KEEP_FOLDED(extracted);
+                require_ok(xair_build_unary(module, entry, flag_extracts[flag], xair_type_i(1), shift_flags, "shift_flag", &extracted)); KEEP_FOLDED(extracted);
+            }
+        }
+    }
+    require_ok(xair_set_return(module, entry, returns, return_count));
+    require_ok(xair_verify_module(module, &error));
+    require_ok(xair_canonicalize_module(module, NULL, &error));
+    require_ok(xair_verify_module(module, &error));
+    xair_module_destroy(module);
+#undef KEEP_FOLDED
+}
+
+static void test_exec_wide_binary_property_matrix(void) {
+    static const uint64_t limbs[][2] = {
+        {UINT64_C(0), UINT64_C(0)},
+        {UINT64_C(1), UINT64_C(0)},
+        {UINT64_C(2), UINT64_C(0)},
+        {UINT64_MAX, UINT64_C(0)},
+        {UINT64_C(0), UINT64_MAX},
+        {UINT64_MAX, UINT64_MAX},
+        {UINT64_C(65), UINT64_C(0)},
+        {UINT64_C(127), UINT64_C(0)},
+        {UINT64_C(128), UINT64_C(0)},
+        {UINT64_C(0), UINT64_C(0x7fffffffffffffff)}
+    };
+    static const xair_opcode operations[] = {
+        XAIR_OP_ADD, XAIR_OP_SUB, XAIR_OP_MUL, XAIR_OP_UDIV, XAIR_OP_SDIV,
+        XAIR_OP_UREM, XAIR_OP_SREM, XAIR_OP_AND, XAIR_OP_OR, XAIR_OP_XOR,
+        XAIR_OP_SHL, XAIR_OP_LSHR, XAIR_OP_ASHR, XAIR_OP_ROL, XAIR_OP_ROR,
+        XAIR_OP_EQ, XAIR_OP_NE, XAIR_OP_ULT, XAIR_OP_ULE, XAIR_OP_SLT, XAIR_OP_SLE
+    };
+    size_t left_index;
+    size_t right_index;
+
+    for (left_index = 0; left_index < sizeof(limbs) / sizeof(limbs[0]); ++left_index) {
+        for (right_index = 0; right_index < sizeof(limbs) / sizeof(limbs[0]); ++right_index) {
+            xair_module *module = NULL;
+            xair_exec_state *state = NULL;
+            xair_exec_result result;
+            xair_block_id entry;
+            xair_value_id left;
+            xair_value_id right;
+            xair_value_id values[sizeof(operations) / sizeof(operations[0])];
+            uint8_t left_bytes[16];
+            uint8_t right_bytes[16];
+            size_t byte_index;
+            size_t operation_index;
+
+            for (byte_index = 0; byte_index < 8u; ++byte_index) {
+                left_bytes[byte_index] = (uint8_t)(limbs[left_index][0] >> (byte_index * 8u));
+                left_bytes[byte_index + 8u] = (uint8_t)(limbs[left_index][1] >> (byte_index * 8u));
+                right_bytes[byte_index] = (uint8_t)(limbs[right_index][0] >> (byte_index * 8u));
+                right_bytes[byte_index + 8u] = (uint8_t)(limbs[right_index][1] >> (byte_index * 8u));
+            }
+            require_ok(xair_module_create(&module));
+            require_ok(xair_block_create(module, "wide_exec_matrix", &entry));
+            require_ok(xair_build_const_wide(
+                module, entry, xair_type_i(128), left_bytes, sizeof(left_bytes), "left", &left));
+            require_ok(xair_build_const_wide(
+                module, entry, xair_type_i(128), right_bytes, sizeof(right_bytes), "right", &right));
+            for (operation_index = 0;
+                 operation_index < sizeof(operations) / sizeof(operations[0]);
+                 ++operation_index) {
+                xair_type result_type =
+                    operations[operation_index] >= XAIR_OP_EQ && operations[operation_index] <= XAIR_OP_SLE ?
+                    xair_type_i(1) : xair_type_i(128);
+                require_ok(xair_build_binary(module, entry, operations[operation_index], result_type,
+                    left, right, "wide_result", &values[operation_index]));
+            }
+            require_ok(xair_set_return(module, entry,
+                &values[sizeof(values) / sizeof(values[0]) - 1u], 1u));
+            require_ok(xair_verify_module(module, NULL));
+            require_ok(xair_exec_state_create(module, &state));
+            require_ok(xair_exec_run(module, entry, state, 2u, &result));
+            assert(result.kind == XAIR_EXEC_HALTED_RETURN && result.return_count == 1u);
+            for (operation_index = 0;
+                 operation_index < sizeof(values) / sizeof(values[0]);
+                 ++operation_index) {
+                xair_exec_value concrete;
+                require_ok(xair_exec_get_value(state, values[operation_index], &concrete));
+                assert(concrete.type.bits ==
+                    (operations[operation_index] >= XAIR_OP_EQ && operations[operation_index] <= XAIR_OP_SLE ?
+                    1u : 128u));
+            }
+            xair_exec_state_destroy(state);
+            xair_module_destroy(module);
+        }
+    }
+
+    {
+        xair_module *module = NULL;
+        xair_exec_state *state = NULL;
+        xair_exec_result result;
+        xair_block_id entry;
+        xair_value_id high;
+        xair_value_id low;
+        xair_value_id concatenated;
+
+        require_ok(xair_module_create(&module));
+        require_ok(xair_block_create(module, "wide_concat", &entry));
+        require_ok(xair_build_const_u64(module, entry, xair_type_i(64),
+            UINT64_C(0x0123456789abcdef), "high", &high));
+        require_ok(xair_build_const_u64(module, entry, xair_type_i(64),
+            UINT64_C(0xfedcba9876543210), "low", &low));
+        require_ok(xair_build_binary(module, entry, XAIR_OP_CONCAT, xair_type_i(128),
+            high, low, "concatenated", &concatenated));
+        require_ok(xair_set_return(module, entry, &concatenated, 1u));
+        require_ok(xair_exec_state_create(module, &state));
+        require_ok(xair_exec_run(module, entry, state, 2u, &result));
+        assert(result.returns[0].lo == UINT64_C(0xfedcba9876543210));
+        assert(result.returns[0].hi == UINT64_C(0x0123456789abcdef));
+        xair_exec_state_destroy(state);
+        xair_module_destroy(module);
+    }
+}
+
+static void expect_binary_verification_error(
+    xair_opcode opcode, xair_type lhs_type, xair_type rhs_type, xair_type result_type) {
+    xair_module *module = NULL;
+    xair_block_id entry;
+    xair_value_id inputs[2];
+    xair_value_id result;
+    xair_op_spec_v3 spec;
+    xair_status status;
+
+    require_ok(xair_module_create(&module));
+    require_ok(xair_block_create(module, "invalid_binary", &entry));
+    status = xair_block_add_param(module, entry, lhs_type, "lhs", &inputs[0]);
+    if (status != XAIR_OK) {
+        assert(status == XAIR_ERR_BAD_ARG);
+        xair_module_destroy(module);
+        return;
+    }
+    status = xair_block_add_param(module, entry, rhs_type, "rhs", &inputs[1]);
+    if (status != XAIR_OK) {
+        assert(status == XAIR_ERR_BAD_ARG);
+        xair_module_destroy(module);
+        return;
+    }
+    memset(&spec, 0, sizeof(spec));
+    spec.opcode = opcode;
+    spec.inputs = inputs;
+    spec.input_count = 2u;
+    spec.result_types = &result_type;
+    spec.result_count = 1u;
+    spec.source = XAIR_INVALID_SOURCE_ID;
+    status = xair_build_op_v3(module, entry, &spec, &result);
+    if (status != XAIR_OK) {
+        assert(status == XAIR_ERR_BAD_ARG || status == XAIR_ERR_UNSUPPORTED);
+        xair_module_destroy(module);
+        return;
+    }
+    require_ok(xair_set_return(module, entry, &result, 1u));
+    assert(xair_verify_module(module, NULL) != XAIR_OK);
+    xair_module_destroy(module);
+}
+
+static void expect_unary_verification_error(
+    xair_opcode opcode, xair_type source_type, xair_type result_type) {
+    xair_module *module = NULL;
+    xair_block_id entry;
+    xair_value_id source;
+    xair_value_id result;
+    xair_op_spec_v3 spec;
+    xair_status status;
+
+    require_ok(xair_module_create(&module));
+    require_ok(xair_block_create(module, "invalid_unary", &entry));
+    status = xair_block_add_param(module, entry, source_type, "source", &source);
+    if (status != XAIR_OK) {
+        assert(status == XAIR_ERR_BAD_ARG);
+        xair_module_destroy(module);
+        return;
+    }
+    memset(&spec, 0, sizeof(spec));
+    spec.opcode = opcode;
+    spec.inputs = &source;
+    spec.input_count = 1u;
+    spec.result_types = &result_type;
+    spec.result_count = 1u;
+    spec.source = XAIR_INVALID_SOURCE_ID;
+    status = xair_build_op_v3(module, entry, &spec, &result);
+    if (status != XAIR_OK) {
+        assert(status == XAIR_ERR_BAD_ARG || status == XAIR_ERR_UNSUPPORTED);
+        xair_module_destroy(module);
+        return;
+    }
+    require_ok(xair_set_return(module, entry, &result, 1u));
+    assert(xair_verify_module(module, NULL) != XAIR_OK);
+    xair_module_destroy(module);
+}
+
+static void test_public_builder_and_verifier_error_matrix(void) {
+    xair_type i1 = xair_type_i(1);
+    xair_type i8 = xair_type_i(8);
+    xair_type i16 = xair_type_i(16);
+    xair_type addr8 = xair_type_addr(8);
+    xair_type addr16 = xair_type_addr(16);
+    xair_type flags = xair_type_flags(6);
+    xair_type memory = xair_type_mem(0, 8);
+
+    expect_binary_verification_error(XAIR_OP_ADD, i8, i16, i8);
+    expect_binary_verification_error(XAIR_OP_ADD, addr8, addr8, addr8);
+    expect_binary_verification_error(XAIR_OP_ADD, i8, i8, i16);
+    expect_binary_verification_error(XAIR_OP_MUL, i8, i16, i8);
+    expect_binary_verification_error(XAIR_OP_MUL, addr8, addr8, addr8);
+    expect_binary_verification_error(XAIR_OP_MUL, i8, i8, i16);
+    expect_binary_verification_error(XAIR_OP_SHL, addr8, i8, addr8);
+    expect_binary_verification_error(XAIR_OP_SHL, i8, addr8, i8);
+    expect_binary_verification_error(XAIR_OP_SHL, i8, i8, i16);
+    expect_binary_verification_error(XAIR_OP_EQ, i8, i16, i1);
+    expect_binary_verification_error(XAIR_OP_EQ, memory, memory, i1);
+    expect_binary_verification_error(XAIR_OP_EQ, i8, i8, i8);
+    expect_binary_verification_error(XAIR_OP_SLT, i8, i16, i1);
+    expect_binary_verification_error(XAIR_OP_SLT, addr8, addr8, i1);
+    expect_binary_verification_error(XAIR_OP_SLT, i8, i8, i8);
+    expect_binary_verification_error(XAIR_OP_CONCAT, addr8, i8, i16);
+    expect_binary_verification_error(XAIR_OP_CONCAT, i8, addr8, i16);
+    expect_binary_verification_error(XAIR_OP_CONCAT, i8, i8, flags);
+    expect_binary_verification_error(XAIR_OP_CONCAT, i8, i8, i8);
+    expect_binary_verification_error(XAIR_OP_ADDR_ADD, i8, i8, addr8);
+    expect_binary_verification_error(XAIR_OP_ADDR_ADD, addr8, addr8, addr8);
+    expect_binary_verification_error(XAIR_OP_ADDR_ADD, addr8, i16, addr8);
+    expect_binary_verification_error(XAIR_OP_ADDR_ADD, addr8, i8, addr16);
+    expect_binary_verification_error(XAIR_OP_FLAGS_ADD, i8, i16, flags);
+    expect_binary_verification_error(XAIR_OP_FLAGS_ADD, addr8, addr8, flags);
+    expect_binary_verification_error(XAIR_OP_FLAGS_ADD, i8, i8, i8);
+    expect_binary_verification_error((xair_opcode)UINT32_MAX, i8, i8, i8);
+
+    expect_unary_verification_error(XAIR_OP_ZEXT, addr8, i16);
+    expect_unary_verification_error(XAIR_OP_ZEXT, i8, addr16);
+    expect_unary_verification_error(XAIR_OP_ZEXT, i16, i8);
+    expect_unary_verification_error(XAIR_OP_TRUNC, addr16, i8);
+    expect_unary_verification_error(XAIR_OP_TRUNC, i16, addr8);
+    expect_unary_verification_error(XAIR_OP_TRUNC, i8, i16);
+    expect_unary_verification_error(XAIR_OP_INT_TO_ADDR, addr8, addr8);
+    expect_unary_verification_error(XAIR_OP_INT_TO_ADDR, i8, i8);
+    expect_unary_verification_error(XAIR_OP_INT_TO_ADDR, i8, addr16);
+    expect_unary_verification_error(XAIR_OP_ADDR_TO_INT, i8, i8);
+    expect_unary_verification_error(XAIR_OP_ADDR_TO_INT, addr8, addr8);
+    expect_unary_verification_error(XAIR_OP_ADDR_TO_INT, addr8, i16);
+    expect_unary_verification_error(XAIR_OP_FLAGS_LOGIC, addr8, flags);
+    expect_unary_verification_error(XAIR_OP_FLAGS_LOGIC, i8, i8);
+
+    {
+        xair_module *module = NULL;
+        xair_block_id entry;
+        xair_value_id input;
+        xair_value_id result = XAIR_INVALID_ID;
+        xair_op_spec_v3 spec;
+        xair_source_record source;
+        xair_source_id source_id;
+        xair_type invalid = {(xair_type_kind)UINT32_MAX, 0u, 0u};
+
+        require_ok(xair_module_create(&module));
+        require_ok(xair_block_create(module, "builder_errors", &entry));
+        require_ok(xair_block_add_param(module, entry, i8, "input", &input));
+        memset(&spec, 0, sizeof(spec));
+        spec.opcode = XAIR_OP_ZEXT;
+        spec.inputs = &input;
+        spec.input_count = 1u;
+        spec.result_types = &i16;
+        spec.result_count = 1u;
+        spec.source = XAIR_INVALID_SOURCE_ID;
+        assert(xair_build_op_v3(NULL, entry, &spec, &result) == XAIR_ERR_BAD_ARG);
+        assert(xair_build_op_v3(module, entry, NULL, &result) == XAIR_ERR_BAD_ARG);
+        assert(xair_build_op_v3(module, XAIR_INVALID_ID, &spec, &result) == XAIR_ERR_BAD_ARG);
+        spec.input_count = (size_t)UINT16_MAX + 1u;
+        assert(xair_build_op_v3(module, entry, &spec, &result) == XAIR_ERR_BAD_ARG);
+        spec.input_count = 1u;
+        spec.result_count = (size_t)UINT16_MAX + 1u;
+        assert(xair_build_op_v3(module, entry, &spec, &result) == XAIR_ERR_BAD_ARG);
+        spec.result_count = 1u;
+        spec.inputs = NULL;
+        assert(xair_build_op_v3(module, entry, &spec, &result) == XAIR_ERR_BAD_ARG);
+        spec.inputs = &input;
+        spec.result_types = NULL;
+        assert(xair_build_op_v3(module, entry, &spec, &result) == XAIR_ERR_BAD_ARG);
+        spec.result_types = &i16;
+        assert(xair_build_op_v3(module, entry, &spec, NULL) == XAIR_ERR_BAD_ARG);
+        spec.source = 0u;
+        assert(xair_build_op_v3(module, entry, &spec, &result) == XAIR_ERR_BAD_ARG);
+        memset(&source, 0, sizeof(source));
+        source.kind = XAIR_SOURCE_MACHINE;
+        source.confidence = XAIR_CONFIDENCE_EXACT;
+        require_ok(xair_module_add_source(module, &source, &source_id));
+        spec.source = source_id;
+        spec.inputs = &result;
+        assert(xair_build_op_v3(module, entry, &spec, &result) == XAIR_ERR_BAD_ARG);
+        spec.inputs = &input;
+        spec.result_types = &invalid;
+        assert(xair_build_op_v3(module, entry, &spec, &result) == XAIR_ERR_BAD_ARG);
+        spec.result_types = &i16;
+        require_ok(xair_set_return(module, entry, NULL, 0u));
+        assert(xair_build_op_v3(module, entry, &spec, &result) == XAIR_ERR_BAD_ARG);
+        xair_module_destroy(module);
+    }
+}
+
 int main(void) {
     test_ir_version_is_v03();
     test_analysis_names_are_not_truncated();
@@ -1292,6 +2003,7 @@ int main(void) {
     test_exec_step_limit();
     test_vex_adapter_register_memory_sequence();
     test_vex_adapter_exit_continuation_carries_state();
+    test_vex_adapter_operation_and_error_matrix();
     test_v02_total_division_semantics();
     test_v02_bitvector_and_select_semantics();
     test_v02_verifier_rejects_invalid_select_and_extract();
@@ -1300,5 +2012,9 @@ int main(void) {
     test_v03_multi_result_call_effects_and_introspection();
     test_v03_wide_values_serialization_and_passes();
     test_serialization_preserves_null_string_identity();
+    test_public_metadata_cfg_and_fault_introspection();
+    test_constant_fold_and_flag_property_matrix();
+    test_exec_wide_binary_property_matrix();
+    test_public_builder_and_verifier_error_matrix();
     return 0;
 }

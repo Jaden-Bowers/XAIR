@@ -98,6 +98,62 @@ static void make_elf64_extended_pie(unsigned char *b, size_t size) {
     b[0x100u] = 0xc3u; put64(b, 0x220u, 1u); put32(b, 0x22cu, 1u);
 }
 
+static void elf32_section(
+    unsigned char *b, size_t index, unsigned type, unsigned address,
+    unsigned offset, unsigned size, unsigned link, unsigned entry_size) {
+    size_t section = 0x300u + index * 40u;
+    put32(b, section + 4u, type);
+    put32(b, section + 12u, address);
+    put32(b, section + 16u, offset);
+    put32(b, section + 20u, size);
+    put32(b, section + 24u, link);
+    put32(b, section + 36u, entry_size);
+}
+
+static void make_elf32_metadata_fixture(unsigned char *b, size_t size) {
+    size_t dynamic = 0x240u;
+    size_t i = 0;
+    static const unsigned tags[][2] = {
+        {12u, 0x1000u}, {13u, 0x1010u}, {25u, 0x1080u}, {27u, 4u},
+        {26u, 0x1084u}, {28u, 4u}, {32u, 0x1088u}, {33u, 4u}, {0u, 0u}
+    };
+
+    memset(b, 0, size);
+    b[0] = 0x7fu; b[1] = 'E'; b[2] = 'L'; b[3] = 'F'; b[4] = 1u; b[5] = 1u;
+    put16(b, 16u, 3u); put16(b, 18u, 3u); put32(b, 20u, 1u);
+    put32(b, 24u, 0x1000u); put32(b, 28u, 0x34u); put32(b, 32u, 0x300u);
+    put16(b, 40u, 52u); put16(b, 42u, 32u); put16(b, 44u, 3u);
+    put16(b, 46u, 40u); put16(b, 48u, 7u);
+
+    put32(b, 0x34u, 1u); put32(b, 0x38u, 0x100u); put32(b, 0x3cu, 0x1000u);
+    put32(b, 0x44u, 0x200u); put32(b, 0x48u, 0x200u); put32(b, 0x4cu, 5u);
+    put32(b, 0x54u, 0x6474e550u); put32(b, 0x58u, 0x200u); put32(b, 0x5cu, 0x1100u);
+    put32(b, 0x64u, 0x40u); put32(b, 0x68u, 0x40u); put32(b, 0x6cu, 4u);
+    put32(b, 0x74u, 2u); put32(b, 0x78u, 0x240u); put32(b, 0x7cu, 0x1140u);
+    put32(b, 0x84u, 72u); put32(b, 0x88u, 72u); put32(b, 0x8cu, 4u);
+
+    b[0x100u] = 0xc3u;
+    put32(b, 0x180u, 0x1020u); put32(b, 0x184u, 0x1030u); put32(b, 0x188u, 0x1040u);
+    b[0x200u] = 1u; b[0x201u] = 3u; b[0x202u] = 3u; b[0x203u] = 3u;
+    put32(b, 0x204u, 0u); put32(b, 0x208u, 2u);
+    put32(b, 0x20cu, 0x1000u); put32(b, 0x210u, 0u);
+    put32(b, 0x214u, 0x3000u); put32(b, 0x218u, 0u);
+    for (i = 0; i < sizeof(tags) / sizeof(tags[0]); ++i) {
+        put32(b, dynamic + i * 8u, tags[i][0]);
+        put32(b, dynamic + i * 8u + 4u, tags[i][1]);
+    }
+
+    elf32_section(b, 1u, 3u, 0u, 0x500u, 6u, 0u, 0u);
+    elf32_section(b, 2u, 11u, 0u, 0x520u, 32u, 1u, 16u);
+    elf32_section(b, 3u, 9u, 0u, 0x540u, 8u, 2u, 8u);
+    elf32_section(b, 4u, 14u, 0x1080u, 0x180u, 4u, 0u, 4u);
+    elf32_section(b, 5u, 15u, 0x1084u, 0x184u, 4u, 0u, 4u);
+    elf32_section(b, 6u, 16u, 0x1088u, 0x188u, 4u, 0u, 4u);
+    memcpy(b + 0x500u, "\0puts", 6u);
+    put32(b, 0x530u, 1u); b[0x53cu] = 0x12u; put16(b, 0x53eu, 0u);
+    put32(b, 0x540u, 0x1090u); put32(b, 0x544u, 0x107u);
+}
+
 static const xair_binary_metadata *find_meta(
     const xair_binary_view *view, xair_binary_metadata_kind kind, const char *name) {
     size_t i;
@@ -165,6 +221,28 @@ int main(void) {
     xair_binary_view_destroy(&view);
 
     {
+        static const unsigned char replacements[] = {0x00u, 0x01u, 0x7fu, 0x80u, 0xffu};
+        size_t offset;
+        size_t replacement;
+
+        /* Keep the PE shape intact while perturbing every field and payload byte. */
+        make_pe64(bytes, sizeof(bytes), 0);
+        for (offset = 0; offset < sizeof(bytes); ++offset) {
+            unsigned char saved = bytes[offset];
+            for (replacement = 0; replacement < sizeof(replacements); ++replacement) {
+                xair_status status;
+                bytes[offset] = replacements[replacement];
+                status = xair_binary_view_load_bytes(bytes, sizeof(bytes), &view);
+                assert(status == XAIR_OK || status == XAIR_ERR_RANGE ||
+                    status == XAIR_ERR_UNSUPPORTED || status == XAIR_ERR_MALFORMED_BINARY ||
+                    status == XAIR_ERR_RESOURCE_LIMIT);
+                if (status == XAIR_OK) xair_binary_view_destroy(&view);
+            }
+            bytes[offset] = saved;
+        }
+    }
+
+    {
         xair_binary_load_options options;
         xair_analysis_result result;
         xair_cancel_token *token = NULL;
@@ -207,6 +285,31 @@ int main(void) {
         json_view.metadata_count = 1u;
         assert(xair_binary_view_serialize_json(&json_view, &json1, &size1) == XAIR_OK);
         assert(strstr(json1, "\\u00ff") != NULL);
+        xair_binary_serialized_destroy(json1);
+        json1 = NULL;
+    }
+
+    {
+        static const unsigned char utf8_matrix[] = {
+            'A', 0xc2,0x80, 0xdf,0xbf, 0xe0,0xa0,0x80, 0xe1,0x80,0x80,
+            0xec,0xbf,0xbf, 0xed,0x80,0x80, 0xed,0x9f,0xbf, 0xee,0x80,0x80,
+            0xef,0xbf,0xbf, 0xf0,0x90,0x80,0x80, 0xf0,0xbf,0xbf,0xbf,
+            0xf1,0x80,0x80,0x80, 0xf3,0xbf,0xbf,0xbf, 0xf4,0x80,0x80,0x80,
+            0xf4,0x8f,0xbf,0xbf,
+            0xc0, 0xc1, 0xc2,0x7f, 0xdf,0xc0, 0xe0,0x9f,0x80,
+            0xe0,0xa0,0x7f, 0xed,0xa0,0x80, 0xf0,0x8f,0x80,0x80,
+            0xf4,0x90,0x80,0x80, 0xf5, 0
+        };
+        xair_binary_view json_view;
+        xair_binary_metadata metadata;
+        memset(&json_view, 0, sizeof(json_view));
+        memset(&metadata, 0, sizeof(metadata));
+        metadata.kind = XAIR_BINARY_META_ANOMALY;
+        metadata.name = (const char *)utf8_matrix;
+        json_view.metadata = &metadata;
+        json_view.metadata_count = 1u;
+        assert(xair_binary_view_serialize_json(&json_view, &json1, &size1) == XAIR_OK);
+        assert(size1 != 0u && strstr(json1, "\\u00c0") != NULL && strstr(json1, "\\u00f5") != NULL);
         xair_binary_serialized_destroy(json1);
         json1 = NULL;
     }
@@ -287,6 +390,111 @@ int main(void) {
         }
         memset(elf + 0x180u, 'A', 8u);
         assert(xair_binary_view_load_bytes(elf, sizeof(elf), &view) == XAIR_ERR_MALFORMED_BINARY);
+    }
+
+    {
+        unsigned char elf32[0x800];
+        xair_binary_image image;
+        xair_binary_load_options options;
+        xair_analysis_result result;
+        const char *elf_path = "xair_phase4_elf32.bin";
+
+        make_elf32_metadata_fixture(elf32, sizeof(elf32));
+        assert(xair_binary_view_load_bytes(elf32, sizeof(elf32), &view) == XAIR_OK);
+        assert(view.format == XAIR_BINARY_FORMAT_ELF && view.arch == XAIR_ARCH_X86_32);
+        assert((view.flags & XAIR_BINARY_FLAG_POSITION_INDEPENDENT) != 0);
+        assert(find_meta(&view, XAIR_BINARY_META_IMPORT, "puts") != NULL);
+        assert(find_meta(&view, XAIR_BINARY_META_RELOCATION, "puts") != NULL);
+        assert(find_meta(&view, XAIR_BINARY_META_INITIALIZER, "DT_INIT") != NULL);
+        assert(find_meta(&view, XAIR_BINARY_META_INITIALIZER, "DT_FINI") != NULL);
+        assert(find_meta(&view, XAIR_BINARY_META_INITIALIZER, "DT_INIT_ARRAY") != NULL);
+        xair_binary_view_destroy(&view);
+
+        /* Exercise every supported EH encoded-value family through a real ELF header. */
+        make_elf32_metadata_fixture(elf32, sizeof(elf32));
+        elf32[0x201u] = 2u; elf32[0x202u] = 2u; elf32[0x203u] = 2u;
+        put16(elf32, 0x204u, 0u); put16(elf32, 0x206u, 1u);
+        put16(elf32, 0x208u, 0x1000u); put16(elf32, 0x20au, 0u);
+        assert(xair_binary_view_load_bytes(elf32, sizeof(elf32), &view) == XAIR_OK);
+        xair_binary_view_destroy(&view);
+        make_elf32_metadata_fixture(elf32, sizeof(elf32));
+        elf32[0x201u] = 4u; elf32[0x202u] = 4u; elf32[0x203u] = 4u;
+        put64(elf32, 0x204u, 0u); put64(elf32, 0x20cu, 1u);
+        put64(elf32, 0x214u, 0x1000u); put64(elf32, 0x21cu, 0u);
+        assert(xair_binary_view_load_bytes(elf32, sizeof(elf32), &view) == XAIR_OK);
+        xair_binary_view_destroy(&view);
+        make_elf32_metadata_fixture(elf32, sizeof(elf32));
+        elf32[0x201u] = 0xffu; elf32[0x202u] = 9u; elf32[0x203u] = 9u;
+        elf32[0x204u] = 1u; elf32[0x205u] = 0x80u; elf32[0x206u] = 0x20u; elf32[0x207u] = 0u;
+        assert(xair_binary_view_load_bytes(elf32, sizeof(elf32), &view) == XAIR_OK);
+        xair_binary_view_destroy(&view);
+        make_elf32_metadata_fixture(elf32, sizeof(elf32));
+        elf32[0x201u] = 0xffu; elf32[0x202u] = 3u; elf32[0x203u] = 0x1bu;
+        put32(elf32, 0x204u, 1u); put32(elf32, 0x208u, 0xfffffef8u); put32(elf32, 0x20cu, 0u);
+        assert(xair_binary_view_load_bytes(elf32, sizeof(elf32), &view) == XAIR_OK);
+        xair_binary_view_destroy(&view);
+        make_elf32_metadata_fixture(elf32, sizeof(elf32));
+        elf32[0x201u] = 0xffu; elf32[0x202u] = 3u; elf32[0x203u] = 0x33u;
+        put32(elf32, 0x204u, 1u); put32(elf32, 0x208u, 0u); put32(elf32, 0x20cu, 0u);
+        assert(xair_binary_view_load_bytes(elf32, sizeof(elf32), &view) == XAIR_OK);
+        xair_binary_view_destroy(&view);
+        make_elf32_metadata_fixture(elf32, sizeof(elf32));
+        elf32[0x201u] = 0xffu; elf32[0x202u] = 3u; elf32[0x203u] = 0x0cu;
+        put32(elf32, 0x204u, 1u); put64(elf32, 0x208u, 0x1000u); put64(elf32, 0x210u, 0u);
+        assert(xair_binary_view_load_bytes(elf32, sizeof(elf32), &view) == XAIR_OK);
+        xair_binary_view_destroy(&view);
+        make_elf32_metadata_fixture(elf32, sizeof(elf32));
+        elf32[0x201u] = 0xffu; elf32[0x202u] = 3u; elf32[0x203u] = 0x43u;
+        put32(elf32, 0x204u, 1u);
+        assert(xair_binary_view_load_bytes(elf32, sizeof(elf32), &view) == XAIR_OK);
+        xair_binary_view_destroy(&view);
+
+        /* Structured single-byte mutation is deterministic and keeps most inputs deep in ELF parsing. */
+        make_elf32_metadata_fixture(elf32, sizeof(elf32));
+        {
+            static const unsigned char replacements[] = {0x00u, 0x01u, 0x7fu, 0x80u, 0xffu};
+            size_t offset;
+            size_t replacement;
+            for (offset = 0; offset < 0x600u; ++offset) {
+                unsigned char saved = elf32[offset];
+                for (replacement = 0; replacement < sizeof(replacements); ++replacement) {
+                    xair_status status;
+                    elf32[offset] = replacements[replacement];
+                    status = xair_binary_view_load_bytes(elf32, sizeof(elf32), &view);
+                    assert(status == XAIR_OK || status == XAIR_ERR_RANGE ||
+                        status == XAIR_ERR_UNSUPPORTED || status == XAIR_ERR_MALFORMED_BINARY ||
+                        status == XAIR_ERR_RESOURCE_LIMIT);
+                    if (status == XAIR_OK) xair_binary_view_destroy(&view);
+                }
+                elf32[offset] = saved;
+            }
+        }
+
+        make_elf32_metadata_fixture(elf32, sizeof(elf32)); put16(elf32, 18u, 62u);
+        assert(xair_binary_view_load_bytes(elf32, sizeof(elf32), &view) == XAIR_ERR_UNSUPPORTED);
+        make_elf32_metadata_fixture(elf32, sizeof(elf32)); put16(elf32, 44u, 0xffffu); put32(elf32, 32u, 0u);
+        assert(xair_binary_view_load_bytes(elf32, sizeof(elf32), &view) == XAIR_ERR_MALFORMED_BINARY);
+        make_elf32_metadata_fixture(elf32, sizeof(elf32)); put32(elf32, 0x44u, 0x201u);
+        assert(xair_binary_view_load_bytes(elf32, sizeof(elf32), &view) == XAIR_ERR_MALFORMED_BINARY);
+        make_elf32_metadata_fixture(elf32, sizeof(elf32)); put32(elf32, 0x54u, 1u); put32(elf32, 0x58u, 0x180u);
+        put32(elf32, 0x5cu, 0x1080u); put32(elf32, 0x64u, 0x100u); put32(elf32, 0x68u, 0x100u);
+        assert(xair_binary_view_load_bytes(elf32, sizeof(elf32), &view) == XAIR_ERR_MALFORMED_BINARY);
+        make_elf32_metadata_fixture(elf32, sizeof(elf32));
+        xair_binary_load_options_init(&options); options.analysis.max_segments = 2u;
+        assert(xair_binary_view_load_bytes_ex(elf32, sizeof(elf32), &options, &view, &result, NULL) == XAIR_ERR_RESOURCE_LIMIT);
+        assert(result.state == XAIR_ANALYSIS_LIMITED);
+
+        make_elf32_metadata_fixture(elf32, sizeof(elf32));
+        file = fopen(elf_path, "wb"); assert(file != NULL);
+        assert(fwrite(elf32, 1, sizeof(elf32), file) == sizeof(elf32)); assert(fclose(file) == 0);
+        assert(xair_binary_load_path(NULL, &image) == XAIR_ERR_BAD_ARG);
+        assert(xair_binary_load_path(elf_path, NULL) == XAIR_ERR_BAD_ARG);
+        assert(xair_binary_load_path(elf_path, &image) == XAIR_OK);
+        assert(image.arch == XAIR_ARCH_X86_32 && image.entry == 0x1000u && image.segment_size == 0x200u);
+        xair_binary_image_destroy(&image);
+        assert(image.segment_bytes == NULL && image.segment_size == 0u);
+        xair_binary_image_destroy(NULL);
+        assert(remove(elf_path) == 0);
     }
 
     make_pe64(bytes, sizeof(bytes), 1);

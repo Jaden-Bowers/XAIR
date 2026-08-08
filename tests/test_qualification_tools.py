@@ -138,6 +138,17 @@ def fuzz_shard(run_id: str, executable_hash: str) -> dict[str, object]:
 
 
 def main() -> int:
+    coverage_workflow = (ROOT / ".github" / "workflows" / "coverage-qualification.yml").read_text(encoding="utf-8")
+    assert "-DXAIR_REPRODUCIBLE_BUILD=OFF" in coverage_workflow
+    assert "-DXAIR_ENABLE_COVERAGE=ON" in coverage_workflow
+    assert "-DXAIR_CFG_TEST_FAULT_INJECTION=ON" in coverage_workflow
+    assert "-DCMAKE_C_FLAGS=--coverage" not in coverage_workflow
+    assert 'for decoder in ON OFF' in coverage_workflow
+    assert 'build-zydis-on build-zydis-off' in coverage_workflow
+    assert "-E 'xair_frontend_tests|xair_native_differential_tests|xair_cfg_tests|xair_sym_tests'" in coverage_workflow
+    assert "negative_hits.warn_once_per_file" in coverage_workflow
+    assert "--exclude-unreachable-branches" not in coverage_workflow
+
     corpus = load("qualify_corpus")
     ordinary_exit = corpus.failed_record("a" * 64, ("dlls",), 1, "exit-1", 0.0)
     assert ordinary_exit["failed"] and not ordinary_exit["crashed"]

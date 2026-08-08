@@ -225,6 +225,10 @@ static int valid_value(const xair_module *module, xair_value_id value) {
     return module != NULL && value < module->value_count;
 }
 
+static int span_fits(size_t offset, size_t count, size_t total) {
+    return offset <= total && count <= total - offset;
+}
+
 static int value_is_global_const(const xair_module *module, xair_value_id value) {
     xair_op_id op_id;
 
@@ -2130,12 +2134,29 @@ static xair_status verify_select_op(
 
 static xair_status verify_op(const xair_module *module, const xair_op_rec *op, xair_block_id block, xair_error *error) {
     xair_type out;
+    size_t i;
 
-    if ((size_t)op->input_offset + op->input_count > module->op_input_count ||
-        (size_t)op->result_offset + op->result_count > module->op_result_count ||
-        (size_t)op->source_offset + op->source_count > module->op_source_count ||
+    if (op->src_count > 3 ||
+        !span_fits(op->input_offset, op->input_count, module->op_input_count) ||
+        !span_fits(op->result_offset, op->result_count, module->op_result_count) ||
+        !span_fits(op->source_offset, op->source_count, module->op_source_count) ||
         (op->attribute_offset != XAIR_INVALID_ATTRIBUTE_ID && op->attribute_offset >= module->attribute_count))
         return set_error(error, block, XAIR_INVALID_ID, "operation span is out of bounds");
+    for (i = 0; i < op->src_count; ++i) {
+        if (!valid_value(module, op->src[i])) {
+            return set_error(error, block, op->src[i], "operation fixed source id is invalid");
+        }
+    }
+    for (i = 0; i < op->result_count; ++i) {
+        if (!valid_value(module, module->op_results[op->result_offset + i])) {
+            return set_error(error, block, XAIR_INVALID_ID, "operation result id is invalid");
+        }
+    }
+    for (i = 0; i < op->source_count; ++i) {
+        if (module->op_sources[op->source_offset + i] >= module->source_count) {
+            return set_error(error, block, XAIR_INVALID_ID, "operation source id is invalid");
+        }
+    }
     switch (op->opcode) {
     case XAIR_OP_CONST_WIDE:
         if (op->input_count != 0 || op->result_count != 1 ||
@@ -2267,6 +2288,16 @@ static xair_status verify_term(
     const xair_block_rec *block = &module->blocks[block_id];
     size_t i;
 
+    if (!span_fits(block->term.source_offset, block->term.source_count, module->op_source_count) ||
+        !span_fits(block->term.true_arg_offset, block->term.true_arg_count, module->term_arg_count) ||
+        !span_fits(block->term.false_arg_offset, block->term.false_arg_count, module->term_arg_count)) {
+        return set_error(error, block_id, XAIR_INVALID_ID, "terminator span is out of bounds");
+    }
+    for (i = 0; i < block->term.source_count; ++i) {
+        if (module->op_sources[block->term.source_offset + i] >= module->source_count) {
+            return set_error(error, block_id, XAIR_INVALID_ID, "terminator source id is invalid");
+        }
+    }
     switch (block->term.kind) {
     case XAIR_TERM_NONE:
         return set_error(error, block_id, XAIR_INVALID_ID, "block has no terminator");
@@ -2356,6 +2387,11 @@ xair_status xair_verify_module(const xair_module *module, xair_error *error) {
                 return set_error(error, (xair_block_id)block_id, XAIR_INVALID_ID, "block operation id is invalid");
             }
             op = &module->ops[op_id];
+            if (!span_fits(op->input_offset, op->input_count, module->op_input_count)) {
+                free(available);
+                return set_error(error, (xair_block_id)block_id, XAIR_INVALID_ID,
+                    "operation input span is out of bounds");
+            }
             for (src_i = 0; src_i < op->input_count; ++src_i) {
                 xair_value_id src = module->op_inputs[op->input_offset + src_i];
                 if (!value_is_available(module, available, src)) {

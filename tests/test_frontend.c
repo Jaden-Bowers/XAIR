@@ -1,6 +1,7 @@
 #include "xair/xair_binary.h"
 #include "xair/xair_frontend.h"
 #include "xair/xair_platform.h"
+#include "../src/xair_x86_decode.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -50,6 +51,51 @@ static const xair_binary_symbol *find_binary_symbol(const xair_binary_view *view
 }
 
 typedef struct { int iterations; int failures; } decoder_stress_argument;
+
+typedef struct {
+    xair_mutex mutex;
+    xair_condition condition;
+    int ready;
+    int released;
+} condition_test_state;
+
+static int condition_wait_worker(void *opaque) {
+    condition_test_state *state = (condition_test_state *)opaque;
+    xair_mutex_lock(&state->mutex);
+    state->ready = 1;
+    xair_condition_signal(&state->condition);
+    while (!state->released) xair_condition_wait(&state->condition, &state->mutex);
+    xair_mutex_unlock(&state->mutex);
+    return 17;
+}
+
+static void test_platform_condition_and_thread_contract(void) {
+    condition_test_state state;
+    xair_thread thread;
+    xair_thread inactive;
+    int result = 0;
+    memset(&state, 0, sizeof(state));
+    memset(&thread, 0, sizeof(thread));
+    memset(&inactive, 0, sizeof(inactive));
+    assert(xair_mutex_init(&state.mutex));
+    assert(xair_condition_init(&state.condition));
+    assert(!xair_thread_create(NULL, condition_wait_worker, &state));
+    assert(!xair_thread_create(&thread, NULL, &state));
+    assert(!xair_thread_join(NULL, &result));
+    assert(!xair_thread_join(&inactive, &result));
+    assert(xair_thread_create(&thread, condition_wait_worker, &state));
+    xair_mutex_lock(&state.mutex);
+    while (!state.ready) xair_condition_wait(&state.condition, &state.mutex);
+    state.released = 1;
+    xair_condition_broadcast(&state.condition);
+    xair_mutex_unlock(&state.mutex);
+    assert(xair_thread_join(&thread, &result));
+    assert(result == 17);
+    assert(!xair_thread_join(&thread, &result));
+    xair_sleep_milliseconds(1u);
+    xair_condition_destroy(&state.condition);
+    xair_mutex_destroy(&state.mutex);
+}
 
 static int decoder_stress_worker(void *opaque) {
     static const uint8_t bytes[] = {0x48, 0x89, 0xd8, 0xc3};
@@ -173,6 +219,7 @@ static xair_value_id input_reg_value(const xair_lift_result *result, xair_x86_re
     return XAIR_INVALID_ID;
 }
 
+#if XAIR_HAVE_ZYDIS
 static xair_value_id output_flag_value(const xair_lift_result *result, uint8_t bit) {
     size_t i;
     for (i = 0; i < result->output_flag_count; ++i)
@@ -188,6 +235,7 @@ static xair_value_id input_vector_value(const xair_lift_result *result, uint16_t
     assert(0 && "input vector not found");
     return XAIR_INVALID_ID;
 }
+#endif
 
 static const char *expected_default_decoder_name(void) {
 #if XAIR_HAVE_ZYDIS
@@ -966,6 +1014,63 @@ static void test_canonical_decoder_all_conditions(void) {
 #endif
 }
 
+static void test_frontend_names_conditions_and_special_lifts(void) {
+    unsigned i;
+    assert(strcmp(xair_arch_name(XAIR_ARCH_X86_32), "x86_32") == 0);
+    assert(strcmp(xair_arch_name(XAIR_ARCH_X86_64), "x86_64") == 0);
+    assert(strcmp(xair_arch_name((xair_arch)0), "unknown") == 0);
+    for (i = (unsigned)XAIR_LIFT_END_FALLTHROUGH; i <= (unsigned)XAIR_LIFT_END_INDIRECT_JUMP; ++i) {
+        assert(strcmp(xair_lift_end_kind_name((xair_lift_end_kind)i), "unknown") != 0);
+    }
+    assert(strcmp(xair_lift_end_kind_name((xair_lift_end_kind)99), "unknown") == 0);
+    for (i = (unsigned)XAIR_X86_COND_NONE; i <= (unsigned)XAIR_X86_COND_G; ++i) {
+        assert(xair_x86_condition_name((xair_x86_condition)i) != NULL);
+    }
+    assert(strcmp(xair_x86_condition_name((xair_x86_condition)99), "none") == 0);
+#if XAIR_HAVE_ZYDIS
+    for (i = 0; i < 16u; ++i) {
+        uint8_t bytes[2] = {(uint8_t)(0x70u + i), 0u};
+        xair_module *module = NULL;
+        xair_image image;
+        xair_lift_options options;
+        xair_lift_result lift;
+        require_ok(xair_image_init(&image, bytes, sizeof(bytes), UINT64_C(0x8000) + i * 0x10u));
+        memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+        require_ok(xair_module_create(&module));
+        require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+        assert(lift.end_kind == XAIR_LIFT_END_DIRECT_CBRANCH);
+        require_ok(xair_verify_module(module, NULL));
+        xair_module_destroy(module);
+    }
+    {
+        static const uint8_t xchg_bytes[] = {0x48, 0x87, 0xd8, 0xc3};
+        static const uint8_t cmov_bytes[] = {0x48, 0x0f, 0x44, 0xc3, 0xc3};
+        static const uint8_t leave_bytes[] = {0xc9, 0xc3};
+        static const uint8_t ud2_bytes[] = {0x0f, 0x0b};
+        static const uint8_t int3_bytes[] = {0xcc};
+        static const uint8_t int_bytes[] = {0xcd, 0x80};
+        const uint8_t *cases[] = {xchg_bytes, cmov_bytes, leave_bytes, ud2_bytes, int3_bytes, int_bytes};
+        const size_t sizes[] = {
+            sizeof(xchg_bytes), sizeof(cmov_bytes), sizeof(leave_bytes),
+            sizeof(ud2_bytes), sizeof(int3_bytes), sizeof(int_bytes)
+        };
+        for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            xair_module *module = NULL;
+            xair_image image;
+            xair_lift_options options;
+            xair_lift_result lift;
+            require_ok(xair_image_init(&image, cases[i], sizes[i], UINT64_C(0x9000) + i * 0x20u));
+            memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+            require_ok(xair_module_create(&module));
+            require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+            if (i >= 3u) assert(lift.end_kind == XAIR_LIFT_END_TRAP);
+            require_ok(xair_verify_module(module, NULL));
+            xair_module_destroy(module);
+        }
+    }
+#endif
+}
+
 static void test_partial_register_aliases_execute_exactly(void) {
 #if XAIR_HAVE_ZYDIS
     static const uint8_t bytes[] = {
@@ -1131,6 +1236,143 @@ static void test_decoder_fuzz_15_byte_sequences_do_not_crash(void) {
         status = xair_x86_decode_instruction(XAIR_ARCH_X86_64, bytes, sizeof(bytes), iteration, &decoded);
         assert(status == XAIR_OK || status == XAIR_ERR_RANGE || status == XAIR_ERR_UNSUPPORTED);
         if (status == XAIR_OK) assert(decoded.length >= 1 && decoded.length <= XAIR_X86_MAX_INSTRUCTION_LENGTH);
+    }
+#endif
+}
+
+static void assert_stub_decode_result(xair_status status, const xair_x86_decoded_inst *decoded, size_t size) {
+    assert(status == XAIR_OK || status == XAIR_ERR_RANGE || status == XAIR_ERR_UNSUPPORTED);
+    if (status == XAIR_OK) {
+        assert(decoded->length >= 1u && decoded->length <= size);
+        assert(decoded->visible_operand_count == decoded->operand_count);
+    }
+}
+
+static void test_bootstrap_decoder_instruction_and_error_matrix(void) {
+    static const uint8_t modrm_opcodes[] = {
+        0x8b, 0x89, 0x8d, 0x01, 0x03, 0x09, 0x0b, 0x21, 0x23,
+        0x29, 0x2b, 0x31, 0x33, 0x39, 0x3b, 0x85, 0x81, 0x83
+    };
+    const xair_x86_decoder_backend *backend = xair_x86_stub_decoder();
+    xair_x86_decoded_inst decoded;
+    uint8_t bytes[16];
+    size_t opcode;
+    size_t size;
+    size_t family;
+    size_t modrm;
+
+    assert(backend != NULL && strcmp(backend->name, "x86_stub") == 0);
+    assert(backend->decode32 == xair_x86_decode32 && backend->decode64 == xair_x86_decode64);
+    assert(xair_x86_decode32(NULL, 1u, &decoded) == XAIR_ERR_BAD_ARG);
+    assert(xair_x86_decode32(bytes, 0u, &decoded) == XAIR_ERR_BAD_ARG);
+    assert(xair_x86_decode32(bytes, sizeof(bytes), NULL) == XAIR_ERR_BAD_ARG);
+    assert(xair_x86_decode64(NULL, 1u, &decoded) == XAIR_ERR_BAD_ARG);
+    assert(xair_x86_decode64(bytes, 0u, &decoded) == XAIR_ERR_BAD_ARG);
+    assert(xair_x86_decode64(bytes, sizeof(bytes), NULL) == XAIR_ERR_BAD_ARG);
+
+    /* Every opcode and every truncation boundary is a deterministic decoder property case. */
+    for (opcode = 0; opcode <= UINT8_MAX; ++opcode) {
+        for (size = 1u; size < sizeof(bytes); ++size) {
+            xair_status status;
+            size_t i;
+            for (i = 0; i < sizeof(bytes); ++i) {
+                bytes[i] = (uint8_t)(opcode + i * 37u);
+            }
+            bytes[0] = (uint8_t)opcode;
+            memset(&decoded, 0xa5, sizeof(decoded));
+            status = xair_x86_decode32(bytes, size, &decoded);
+            assert_stub_decode_result(status, &decoded, size);
+            memset(&decoded, 0xa5, sizeof(decoded));
+            status = xair_x86_decode64(bytes, size, &decoded);
+            assert_stub_decode_result(status, &decoded, size);
+        }
+    }
+
+    /* Exhaust ModR/M and representative SIB/REX combinations for every supported family. */
+    for (family = 0; family < sizeof(modrm_opcodes); ++family) {
+        for (modrm = 0; modrm <= UINT8_MAX; ++modrm) {
+            static const uint8_t rex_values[] = {0x48, 0x4f};
+            size_t rex_index;
+            xair_status status;
+            memset(bytes, 0, sizeof(bytes));
+            bytes[0] = modrm_opcodes[family];
+            bytes[1] = (uint8_t)modrm;
+            bytes[2] = (uint8_t)(modrm * 29u + 4u);
+            bytes[3] = 0x80u;
+            bytes[4] = 0xffu;
+            bytes[5] = 0x7fu;
+            bytes[6] = 0x55u;
+            status = xair_x86_decode32(bytes, sizeof(bytes), &decoded);
+            assert_stub_decode_result(status, &decoded, sizeof(bytes));
+            for (rex_index = 0; rex_index < sizeof(rex_values); ++rex_index) {
+                memmove(bytes + 1u, bytes, sizeof(bytes) - 1u);
+                bytes[0] = rex_values[rex_index];
+                status = xair_x86_decode64(bytes, sizeof(bytes), &decoded);
+                assert_stub_decode_result(status, &decoded, sizeof(bytes));
+                memmove(bytes, bytes + 1u, sizeof(bytes) - 1u);
+            }
+        }
+    }
+
+    {
+        static const uint8_t mov32[] = {0xb8, 0x78, 0x56, 0x34, 0x12};
+        static const uint8_t mov64[] = {0x49, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8};
+        static const uint8_t rip_load[] = {0x48, 0x8b, 0x05, 0xfc, 0xff, 0xff, 0xff};
+        static const uint8_t absolute32[] = {0x8b, 0x05, 0xfc, 0xff, 0xff, 0xff};
+        assert(xair_x86_decode32(mov32, sizeof(mov32), &decoded) == XAIR_OK);
+        assert(decoded.mnemonic == XAIR_X86_MNEMONIC_MOV && decoded.operands[1].value.imm == 0x12345678u);
+        assert(xair_x86_decode64(mov64, sizeof(mov64), &decoded) == XAIR_OK);
+        assert(decoded.operands[0].value.reg.parent == XAIR_X86_R8);
+        assert(xair_x86_decode64(rip_load, sizeof(rip_load), &decoded) == XAIR_OK);
+        assert(decoded.operands[1].value.mem.kind == XAIR_X86_MEM_RIP_REL);
+        assert(xair_x86_decode32(absolute32, sizeof(absolute32), &decoded) == XAIR_OK);
+        assert(decoded.operands[1].value.mem.kind == XAIR_X86_MEM_BASE_INDEX);
+        assert(decoded.operands[1].value.mem.has_base == 0u);
+    }
+}
+
+static void test_lifter_two_byte_space_is_total(void) {
+#if XAIR_HAVE_ZYDIS
+    static const xair_arch architectures[] = {XAIR_ARCH_X86_32, XAIR_ARCH_X86_64};
+    unsigned first;
+    unsigned second;
+    for (first = 0; first <= UINT8_MAX; ++first) {
+        for (second = 0; second <= UINT8_MAX; ++second) {
+            uint8_t bytes[XAIR_X86_MAX_INSTRUCTION_LENGTH];
+            size_t i;
+            size_t architecture_index;
+            bytes[0] = (uint8_t)first;
+            bytes[1] = (uint8_t)second;
+            for (i = 2u; i < sizeof(bytes); ++i) {
+                bytes[i] = (uint8_t)(first * 17u + second * 29u + i * 43u);
+            }
+            for (architecture_index = 0;
+                 architecture_index < sizeof(architectures) / sizeof(architectures[0]);
+                 ++architecture_index) {
+                xair_module *module = NULL;
+                xair_image image;
+                xair_lift_options options;
+                xair_lift_result lift;
+                xair_analysis_result analysis;
+                xair_diagnostic diagnostic;
+                xair_status status;
+                require_ok(xair_image_init(&image, bytes, sizeof(bytes), UINT64_C(0x100000)));
+                memset(&options, 0, sizeof(options));
+                options.arch = architectures[architecture_index];
+                options.address = image.base;
+                options.max_instructions = 1u;
+                require_ok(xair_module_create(&module));
+                status = xair_lift_basic_block_ex(module, &image, &options, &lift, &analysis, &diagnostic);
+                assert(status == XAIR_OK || status == XAIR_ERR_RANGE ||
+                    status == XAIR_ERR_UNSUPPORTED || status == XAIR_ERR_UNSUPPORTED_INSTRUCTION ||
+                    status == XAIR_ERR_INCOMPLETE);
+                if (status == XAIR_OK) {
+                    assert(lift.block < xair_module_block_count(module));
+                    assert(analysis.state == XAIR_ANALYSIS_COMPLETE || analysis.state == XAIR_ANALYSIS_PARTIAL);
+                }
+                xair_module_destroy(module);
+            }
+        }
     }
 #endif
 }
@@ -1373,6 +1615,7 @@ static void test_generated_scalar_differential_50000_cases(void) {
 }
 
 int main(void) {
+    test_platform_condition_and_thread_contract();
     test_concurrent_decoder_initialization_and_diagnostics();
     test_lift_mov_add_ret_executes();
     test_lift_zydis_decoder_explicit_if_available();
@@ -1391,6 +1634,7 @@ int main(void) {
     test_lift_sysv_and_x86_calls_use_selected_abi();
     test_canonical_decoder_records_aliases_effects_and_errors();
     test_canonical_decoder_all_conditions();
+    test_frontend_names_conditions_and_special_lifts();
     test_partial_register_aliases_execute_exactly();
     test_all_gpr_alias_descriptors();
     test_shift_mask_flags_setcc_and_bit_count_execute();
@@ -1404,6 +1648,8 @@ int main(void) {
     test_sse_value_contract();
     test_atomic_xadd_contract();
     test_decoder_fuzz_15_byte_sequences_do_not_crash();
+    test_bootstrap_decoder_instruction_and_error_matrix();
+    test_lifter_two_byte_space_is_total();
     test_generated_scalar_differential_50000_cases();
     test_binary_loader_reads_elf_dynamic_init_metadata();
     return 0;

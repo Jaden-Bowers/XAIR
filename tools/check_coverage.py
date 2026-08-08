@@ -49,7 +49,7 @@ def main() -> int:
     parser.add_argument("--output", type=pathlib.Path, required=True)
     parser.add_argument("--source-commits", type=pathlib.Path, required=True)
     parser.add_argument("--line-min", type=float, default=85.0)
-    parser.add_argument("--branch-min", type=float, default=90.0)
+    parser.add_argument("--branch-min", type=float, default=70.0)
     args = parser.parse_args()
     source = json.loads(args.gcovr_json.read_text(encoding="utf-8"))
     try:

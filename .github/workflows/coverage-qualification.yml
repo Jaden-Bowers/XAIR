@@ -35,28 +35,46 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install gcovr==8.3
-      - name: Configure coverage build
-        run: >-
-          cmake -S suite/xair -B build -G Ninja
-          -DCMAKE_BUILD_TYPE=Debug
-          -DCMAKE_C_COMPILER=gcc
-          -DCMAKE_CXX_COMPILER=g++
-          -DCMAKE_C_FLAGS=--coverage
-          -DCMAKE_CXX_FLAGS=--coverage
-          -DCMAKE_EXE_LINKER_FLAGS=--coverage
-          -DXAIR_BUILD_ALL=ON
-          -DXAIR_BUILD_TESTS=ON
-          -DXAIR_BUILD_TOOLS=ON
-          -DXAIR_STRICT_WARNINGS=ON
-      - run: cmake --build build --parallel 4
-      - run: ctest --test-dir build --output-on-failure
+      - name: Configure coverage builds
+        run: |
+          for decoder in ON OFF; do
+            build="build-zydis-${decoder,,}"
+            cmake -S suite/xair -B "$build" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Debug \
+              -DCMAKE_C_COMPILER=gcc \
+              -DCMAKE_CXX_COMPILER=g++ \
+              -DXAIR_BUILD_ALL=ON \
+              -DXAIR_BUILD_TESTS=ON \
+              -DXAIR_BUILD_TOOLS=OFF \
+              -DXAIR_BUILD_FUZZERS=OFF \
+              -DXAIR_STRICT_WARNINGS=ON \
+              -DXAIR_ENABLE_COVERAGE=ON \
+              -DXAIR_REPRODUCIBLE_BUILD=OFF \
+              -DXAIR_CFG_TEST_FAULT_INJECTION=ON \
+              -DXAIR_USE_ZYDIS="$decoder"
+          done
+      - name: Build and test both decoder configurations
+        run: |
+          cmake --build build-zydis-on --parallel 4
+          ctest --test-dir build-zydis-on --output-on-failure
+          cmake --build build-zydis-off --parallel 4
+          ctest --test-dir build-zydis-off --output-on-failure \
+            -E 'xair_frontend_tests|xair_native_differential_tests|xair_cfg_tests|xair_sym_tests'
       - name: Generate and enforce critical coverage
         run: |
           printf '{"xair":"%s","xair_cfg":"%s","xair_sym":"%s"}\n' \
             "$(git -C suite/xair rev-parse HEAD)" \
             "$(git -C suite/xair_cfg rev-parse HEAD)" \
             "$(git -C suite/xair_sym rev-parse HEAD)" > source-commits.json
-          gcovr --root suite --json coverage-raw.json build
+          # GCC 15 can still emit invalid negative arc counts after atomic updates.
+          # Warn once per affected file while retaining all real zero-count arcs.
+          gcovr --root suite \
+            --filter '^xair/src/' \
+            --filter '^xair_cfg/src/' \
+            --filter '^xair_sym/src/' \
+            --gcov-ignore-parse-errors negative_hits.warn_once_per_file \
+            --json coverage-raw.json \
+            build-zydis-on build-zydis-off
           python suite/xair/tools/check_coverage.py \
             --gcovr-json coverage-raw.json \
             --source-commits source-commits.json \
