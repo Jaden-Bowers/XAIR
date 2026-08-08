@@ -10,6 +10,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import types
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -114,6 +115,44 @@ def fuzz_shard(run_id: str, executable_hash: str) -> dict[str, object]:
 
 
 def main() -> int:
+    corpus = load("qualify_corpus")
+    ordinary_exit = corpus.failed_record("a" * 64, ("dlls",), 1, "exit-1", 0.0)
+    assert ordinary_exit["failed"] and not ordinary_exit["crashed"]
+    signal_exit = corpus.failed_record("a" * 64, ("dlls",), 1, "exit--11", 0.0)
+    assert signal_exit["failed"] and signal_exit["crashed"]
+    access_violation = corpus.failed_record("a" * 64, ("dlls",), 1, "exit-3221225477", 0.0)
+    assert access_violation["failed"] and access_violation["crashed"]
+
+    with tempfile.TemporaryDirectory(prefix="xair-corpus-accounting-") as temporary:
+        sample = pathlib.Path(temporary) / "sample.exe"
+        sample.write_bytes(b"MZ")
+        output = json.dumps({
+            "status": "ok", "arch": "x86_64", "fingerprint": 1,
+            "functions": 1, "nodes": 1, "indirect_candidates": 0,
+            "analysis_incomplete": True, "packed_or_obfuscated": False,
+            "semantic_coverage": {
+                "exact_instructions": 2, "opaque_instructions": 1,
+                "failed_instructions": 0,
+            },
+            "opaque_families": {"x86.opaque.vector": 1},
+            "stats": {
+                "instructions_decoded": 5, "call_sites": 0,
+                "peak_memory_bytes": 1024,
+            },
+        })
+        original_run = corpus.subprocess.run
+        corpus.subprocess.run = lambda *args, **kwargs: types.SimpleNamespace(
+            returncode=0, stdout=output, stderr="",
+        )
+        try:
+            record = corpus.run_one(pathlib.Path("xair"), ("dlls",), sample, "b" * 64, 1.0)
+        finally:
+            corpus.subprocess.run = original_run
+        assert not record["failed"]
+        assert record["instructions"] == record["exact"] + record["opaque"] + record["failed_instructions"] == 3
+        assert record["decode_attempts"] == 5
+        assert record["deterministic"]
+
     release = load("audit_release_artifact")
     assert release.expected_runtime("kernel32.dll", "windows")
     assert not release.expected_runtime("vcruntime140.dll", "windows")

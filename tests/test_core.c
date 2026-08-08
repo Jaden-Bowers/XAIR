@@ -733,6 +733,60 @@ static void test_v03_provenance_unknown_and_json(void) {
     xair_module_destroy(module);
 }
 
+static void test_value_numbered_provenance_growth_is_bounded(void) {
+    xair_module *module = NULL;
+    xair_block_id entry;
+    xair_value_id value = XAIR_INVALID_ID;
+    xair_value_id first_value = XAIR_INVALID_ID;
+    xair_value_id unprovenanced_a = XAIR_INVALID_ID;
+    xair_value_id unprovenanced_b = XAIR_INVALID_ID;
+    xair_op_id source_op = XAIR_INVALID_ID;
+    xair_blob blob = {0};
+    xair_value_numbering_stats stats;
+    const xair_source_id *terminator_sources = NULL;
+    size_t terminator_source_count;
+    size_t source_op_count;
+    size_t i;
+
+    require_ok(xair_module_create(&module));
+    require_ok(xair_block_create(module, "entry", &entry));
+    for (i = 0; i < 4096; ++i) {
+        require_ok(xair_module_set_current_source(
+            module, add_test_source(module, UINT64_C(0x140100000) + i, (uint16_t)i)));
+        require_ok(xair_build_const_u64(
+            module, entry, xair_type_i(64), 0, "shared_zero", &value));
+        if (i == 0) first_value = value;
+    }
+    require_ok(xair_module_set_current_source(module, 0));
+    require_ok(xair_build_const_u64(
+        module, entry, xair_type_i(64), 0, "first_again", &value));
+    assert(value == first_value);
+    require_ok(xair_module_set_current_source(module, XAIR_INVALID_SOURCE_ID));
+    require_ok(xair_build_const_u64(
+        module, entry, xair_type_i(64), 0, "unprovenanced_a", &unprovenanced_a));
+    require_ok(xair_build_const_u64(
+        module, entry, xair_type_i(64), 0, "unprovenanced_b", &unprovenanced_b));
+    assert(unprovenanced_a == unprovenanced_b && unprovenanced_a != first_value);
+    require_ok(xair_module_set_current_source(module, 4095));
+    require_ok(xair_set_return(module, entry, &value, 1));
+    require_ok(xair_module_freeze(module));
+    require_ok(xair_module_serialize(module, &blob));
+    require_ok(xair_get_value_numbering_stats(module, &stats));
+    assert(xair_module_op_count(module) == 65);
+    assert(stats.collisions < 4096u * 16u);
+    require_ok(xair_terminator_sources(
+        module, entry, &terminator_sources, &terminator_source_count));
+    assert(terminator_source_count == 1 && terminator_sources[0] == 4095);
+    for (i = 0; i < 4096; ++i) {
+        require_ok(xair_source_operations(
+            module, (xair_source_id)i, &source_op, 1, &source_op_count));
+        assert(source_op_count == 1 && source_op < xair_module_op_count(module));
+    }
+    assert(blob.size < 512u * 1024u);
+    xair_blob_destroy(&blob);
+    xair_module_destroy(module);
+}
+
 static void test_v03_multi_result_call_effects_and_introspection(void) {
     xair_module *module = NULL;
     xair_block_id entry;
@@ -1242,6 +1296,7 @@ int main(void) {
     test_v02_bitvector_and_select_semantics();
     test_v02_verifier_rejects_invalid_select_and_extract();
     test_v03_provenance_unknown_and_json();
+    test_value_numbered_provenance_growth_is_bounded();
     test_v03_multi_result_call_effects_and_introspection();
     test_v03_wide_values_serialization_and_passes();
     test_serialization_preserves_null_string_identity();

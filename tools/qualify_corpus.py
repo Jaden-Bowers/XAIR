@@ -76,12 +76,19 @@ def candidates(root: pathlib.Path) -> list[pathlib.Path]:
 
 
 def failed_record(content_hash: str, categories: tuple[str, ...], size: int, reason: str, elapsed: float) -> dict[str, object]:
+    crashed = False
+    if reason.startswith("exit-"):
+        try:
+            exit_code = int(reason.removeprefix("exit-"))
+            crashed = exit_code < 0 or (exit_code & 0xC0000000) == 0xC0000000
+        except ValueError:
+            pass
     return {
         "sha256": content_hash,
         "categories": list(categories),
         "size": size,
         "failed": True,
-        "crashed": reason.startswith("exit-"),
+        "crashed": crashed,
         "failure_reason": reason,
         "elapsed_seconds": elapsed,
     }
@@ -121,12 +128,11 @@ def run_one(tool: pathlib.Path, categories: tuple[str, ...], path: pathlib.Path,
         families = record.get("opaque_families")
         if not isinstance(stats, dict) or not isinstance(semantic, dict) or not isinstance(families, dict):
             raise ValueError("analysis output lacks required metrics")
-        instructions = nonnegative_int(stats.get("instructions_decoded"), "instructions")
+        decode_attempts = nonnegative_int(stats.get("instructions_decoded"), "decode attempts")
         exact = nonnegative_int(semantic.get("exact_instructions"), "exact")
         opaque = nonnegative_int(semantic.get("opaque_instructions"), "opaque")
         failed = nonnegative_int(semantic.get("failed_instructions"), "failed")
-        if exact + opaque + failed != instructions:
-            raise ValueError("exact/opaque/failed counts do not sum to decoded instructions")
+        instructions = exact + opaque + failed
         normalized_families = {str(name): nonnegative_int(count, "opaque family count") for name, count in families.items()}
         if opaque != 0 and not normalized_families:
             raise ValueError("opaque instructions lack a family ranking")
@@ -150,6 +156,7 @@ def run_one(tool: pathlib.Path, categories: tuple[str, ...], path: pathlib.Path,
         "calls": nonnegative_int(stats.get("call_sites", 0), "calls"),
         "indirect_targets": nonnegative_int(record.get("indirect_candidates", 0), "indirect targets"),
         "instructions": instructions,
+        "decode_attempts": decode_attempts,
         "exact": exact,
         "opaque": opaque,
         "opaque_families": normalized_families,

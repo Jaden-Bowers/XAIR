@@ -92,7 +92,12 @@ function(xair_apply_warnings target)
 
     if(XAIR_RELEASE_SYMBOLS)
         if(MSVC)
-            target_compile_options(${target} PRIVATE "$<$<CONFIG:Release>:/Zi>")
+            # Embed CodeView records in each object.  /Zi stores them in a
+            # per-target compiler PDB whose normalized basename is not
+            # resolvable once the object is archived, producing LNK4099 and,
+            # with MSVC 19.44, repeatable LNK1103 failures.  /DEBUG:FULL below
+            # still emits the separate final-program PDB required by release.
+            target_compile_options(${target} PRIVATE "$<$<CONFIG:Release>:/Z7>")
             target_link_options(${target} PRIVATE
                 "$<$<CONFIG:Release>:/DEBUG:FULL>"
                 "$<$<CONFIG:Release>:/PDBALTPATH:%_PDB%>")

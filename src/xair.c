@@ -426,6 +426,36 @@ static int opcode_is_value_numbered(xair_opcode opcode) {
         opcode != XAIR_OP_MEMORY_BARRIER && opcode != XAIR_OP_LOAD && opcode != XAIR_OP_STORE;
 }
 
+/*
+ * Provenance lists are stored contiguously. Extending an older list therefore
+ * copies it to the end of the pool. Bound the number of distinct instruction
+ * sources merged into one value-numbered operation so repeated constants do
+ * not make that pool grow quadratically on large binaries. Source IDs are
+ * assigned monotonically, so include their fixed-size bucket in the value
+ * number key. A later bucket gets an equivalent operation without linearly
+ * probing every earlier bucket for the same ubiquitous constant.
+ */
+#define XAIR_VALUE_NUMBER_SOURCE_BUCKET 64u
+
+static int value_number_accepts_source(
+    const xair_module *module,
+    const xair_op_rec *op,
+    xair_source_id source) {
+    size_t i;
+
+    if (source == XAIR_INVALID_SOURCE_ID) return op->source_count == 0;
+    if (op->source_count == 0 ||
+        module->op_sources[op->source_offset] /
+                XAIR_VALUE_NUMBER_SOURCE_BUCKET !=
+            source / XAIR_VALUE_NUMBER_SOURCE_BUCKET) {
+        return 0;
+    }
+    for (i = 0; i < op->source_count; ++i) {
+        if (module->op_sources[op->source_offset + i] == source) return 1;
+    }
+    return op->source_count < XAIR_VALUE_NUMBER_SOURCE_BUCKET;
+}
+
 static uint64_t value_number_hash(
     xair_block_id block,
     xair_opcode opcode,
@@ -433,7 +463,8 @@ static uint64_t value_number_hash(
     const xair_value_id *srcs,
     uint8_t src_count,
     uint64_t imm,
-    xair_endian endian) {
+    xair_endian endian,
+    xair_source_id source) {
     uint64_t hash = UINT64_C(1469598103934665603);
     uint8_t i;
 
@@ -446,6 +477,10 @@ static uint64_t value_number_hash(
     }
     hash = hash_mix_u64(hash, imm);
     hash = hash_mix_u64(hash, (uint64_t)endian);
+    hash = hash_mix_u64(
+        hash, source == XAIR_INVALID_SOURCE_ID
+                  ? UINT64_MAX
+                  : (uint64_t)(source / XAIR_VALUE_NUMBER_SOURCE_BUCKET));
     return hash;
 }
 
@@ -475,7 +510,8 @@ static int value_number_matches(
     }
     op = &module->ops[op_id];
     if (op->opcode != opcode || op->src_count != src_count ||
-        op->imm != imm || op->endian != (uint8_t)endian) {
+        op->imm != imm || op->endian != (uint8_t)endian ||
+        !value_number_accepts_source(module, op, module->current_source)) {
         return 0;
     }
     for (i = 0; i < src_count; ++i) {
@@ -686,7 +722,9 @@ static xair_status add_op(
         return XAIR_ERR_RANGE;
     }
 
-    structural_hash = value_number_hash(block_id, opcode, type, srcs, src_count, imm, endian);
+    structural_hash = value_number_hash(
+        block_id, opcode, type, srcs, src_count, imm, endian,
+        module->current_source);
     if (opcode_is_value_numbered(opcode) && value_number_lookup(
         module,
         structural_hash,
@@ -1004,6 +1042,68 @@ static xair_status finalize_block_storage(xair_block_rec *block) {
     return shrink_array((void **)&block->ops, sizeof(*block->ops), &block->op_cap, block->op_count);
 }
 
+static xair_status compact_module_sources(xair_module *module) {
+    xair_source_id *compacted = NULL;
+    size_t total = 0;
+    size_t offset = 0;
+    size_t i;
+
+    for (i = 0; i < module->op_count; ++i) {
+        const xair_op_rec *op = &module->ops[i];
+        if ((size_t)op->source_offset + op->source_count >
+                module->op_source_count ||
+            op->source_count > SIZE_MAX - total) {
+            return XAIR_ERR_RANGE;
+        }
+        total += op->source_count;
+    }
+    for (i = 0; i < module->block_count; ++i) {
+        const xair_term_rec *term = &module->blocks[i].term;
+        if ((size_t)term->source_offset + term->source_count >
+                module->op_source_count ||
+            term->source_count > SIZE_MAX - total) {
+            return XAIR_ERR_RANGE;
+        }
+        total += term->source_count;
+    }
+    if (total > UINT32_MAX ||
+        (total != 0 && total > SIZE_MAX / sizeof(*compacted))) {
+        return XAIR_ERR_RANGE;
+    }
+    if (total != 0) {
+        compacted = (xair_source_id *)malloc(total * sizeof(*compacted));
+        if (compacted == NULL) return XAIR_ERR_OOM;
+    }
+    for (i = 0; i < module->op_count; ++i) {
+        xair_op_rec *op = &module->ops[i];
+        if (op->source_count != 0) {
+            memcpy(compacted + offset, module->op_sources + op->source_offset,
+                op->source_count * sizeof(*compacted));
+            op->source_offset = (uint32_t)offset;
+            offset += op->source_count;
+        } else {
+            op->source_offset = 0;
+        }
+    }
+    for (i = 0; i < module->block_count; ++i) {
+        xair_term_rec *term = &module->blocks[i].term;
+        if (term->source_count != 0) {
+            memcpy(compacted + offset,
+                module->op_sources + term->source_offset,
+                term->source_count * sizeof(*compacted));
+            term->source_offset = (uint32_t)offset;
+            offset += term->source_count;
+        } else {
+            term->source_offset = 0;
+        }
+    }
+    free(module->op_sources);
+    module->op_sources = compacted;
+    module->op_source_count = total;
+    module->op_source_cap = total;
+    return XAIR_OK;
+}
+
 static xair_status finalize_module_storage(xair_module *module) {
     xair_status status;
     size_t i;
@@ -1022,7 +1122,7 @@ static xair_status finalize_module_storage(xair_module *module) {
     if (status != XAIR_OK) return status;
     status = shrink_array((void **)&module->op_results, sizeof(*module->op_results), &module->op_result_cap, module->op_result_count);
     if (status != XAIR_OK) return status;
-    status = shrink_array((void **)&module->op_sources, sizeof(*module->op_sources), &module->op_source_cap, module->op_source_count);
+    status = compact_module_sources(module);
     if (status != XAIR_OK) return status;
     status = shrink_array((void **)&module->values, sizeof(*module->values), &module->value_cap, module->value_count);
     if (status != XAIR_OK) {
