@@ -101,30 +101,65 @@ uint64_t xair_monotonic_milliseconds(void) { return (uint64_t)GetTickCount64(); 
 
 #else
 
+typedef struct {
+    xair_thread_fn function;
+    void *argument;
+    int result;
+} xair_thread_start;
+
+static void *xair_thread_entry(void *parameter) {
+    xair_thread_start *start = (xair_thread_start *)parameter;
+    start->result = start->function(start->argument);
+    return NULL;
+}
+
 void xair_atomic_bool_init(xair_atomic_bool *value, int initial) { atomic_init(&value->value, initial != 0); }
 void xair_atomic_bool_store(xair_atomic_bool *value, int desired) { atomic_store(&value->value, desired != 0); }
 int xair_atomic_bool_load(const xair_atomic_bool *value) { return atomic_load(&value->value) ? 1 : 0; }
-void xair_call_once(xair_once *once, void (*function)(void)) { call_once(&once->value, function); }
-int xair_mutex_init(xair_mutex *mutex) { return mtx_init(&mutex->value, mtx_plain) == thrd_success; }
-void xair_mutex_destroy(xair_mutex *mutex) { mtx_destroy(&mutex->value); }
-void xair_mutex_lock(xair_mutex *mutex) { (void)mtx_lock(&mutex->value); }
-void xair_mutex_unlock(xair_mutex *mutex) { (void)mtx_unlock(&mutex->value); }
-int xair_condition_init(xair_condition *condition) { return cnd_init(&condition->value) == thrd_success; }
-void xair_condition_destroy(xair_condition *condition) { cnd_destroy(&condition->value); }
-void xair_condition_wait(xair_condition *condition, xair_mutex *mutex) { (void)cnd_wait(&condition->value, &mutex->value); }
-void xair_condition_signal(xair_condition *condition) { (void)cnd_signal(&condition->value); }
-void xair_condition_broadcast(xair_condition *condition) { (void)cnd_broadcast(&condition->value); }
+void xair_call_once(xair_once *once, void (*function)(void)) { (void)pthread_once(&once->value, function); }
+int xair_mutex_init(xair_mutex *mutex) { return pthread_mutex_init(&mutex->value, NULL) == 0; }
+void xair_mutex_destroy(xair_mutex *mutex) { (void)pthread_mutex_destroy(&mutex->value); }
+void xair_mutex_lock(xair_mutex *mutex) { (void)pthread_mutex_lock(&mutex->value); }
+void xair_mutex_unlock(xair_mutex *mutex) { (void)pthread_mutex_unlock(&mutex->value); }
+int xair_condition_init(xair_condition *condition) { return pthread_cond_init(&condition->value, NULL) == 0; }
+void xair_condition_destroy(xair_condition *condition) { (void)pthread_cond_destroy(&condition->value); }
+void xair_condition_wait(xair_condition *condition, xair_mutex *mutex) { (void)pthread_cond_wait(&condition->value, &mutex->value); }
+void xair_condition_signal(xair_condition *condition) { (void)pthread_cond_signal(&condition->value); }
+void xair_condition_broadcast(xair_condition *condition) { (void)pthread_cond_broadcast(&condition->value); }
 int xair_thread_create(xair_thread *thread, xair_thread_fn function, void *argument) {
-    return thrd_create(&thread->handle, function, argument) == thrd_success;
+    xair_thread_start *start;
+    if (thread == NULL || function == NULL) return 0;
+    thread->context = NULL;
+    thread->active = 0;
+    start = (xair_thread_start *)malloc(sizeof(*start));
+    if (start == NULL) return 0;
+    start->function = function;
+    start->argument = argument;
+    start->result = 0;
+    if (pthread_create(&thread->handle, NULL, xair_thread_entry, start) != 0) {
+        free(start);
+        return 0;
+    }
+    thread->context = start;
+    thread->active = 1;
+    return 1;
 }
 int xair_thread_join(xair_thread *thread, int *out_result) {
-    return thrd_join(thread->handle, out_result) == thrd_success;
+    xair_thread_start *start;
+    if (thread == NULL || !thread->active || thread->context == NULL) return 0;
+    if (pthread_join(thread->handle, NULL) != 0) return 0;
+    start = (xair_thread_start *)thread->context;
+    if (out_result != NULL) *out_result = start->result;
+    free(start);
+    thread->context = NULL;
+    thread->active = 0;
+    return 1;
 }
 void xair_sleep_milliseconds(uint32_t milliseconds) {
     struct timespec duration;
     duration.tv_sec = (time_t)(milliseconds / UINT32_C(1000));
     duration.tv_nsec = (long)(milliseconds % UINT32_C(1000)) * 1000000L;
-    (void)thrd_sleep(&duration, NULL);
+    (void)nanosleep(&duration, NULL);
 }
 uint64_t xair_monotonic_milliseconds(void) {
     struct timespec value;

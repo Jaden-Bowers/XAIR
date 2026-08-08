@@ -2,6 +2,7 @@
 #define XAIR_PLATFORM_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -13,14 +14,14 @@ typedef struct { CONDITION_VARIABLE value; } xair_condition;
 typedef struct { HANDLE handle; void *context; } xair_thread;
 #define XAIR_ONCE_INIT { INIT_ONCE_STATIC_INIT }
 #else
+#include <pthread.h>
 #include <stdatomic.h>
-#include <threads.h>
 typedef struct { atomic_bool value; } xair_atomic_bool;
-typedef struct { once_flag value; } xair_once;
-typedef struct { mtx_t value; } xair_mutex;
-typedef struct { cnd_t value; } xair_condition;
-typedef struct { thrd_t handle; } xair_thread;
-#define XAIR_ONCE_INIT { ONCE_FLAG_INIT }
+typedef struct { pthread_once_t value; } xair_once;
+typedef struct { pthread_mutex_t value; } xair_mutex;
+typedef struct { pthread_cond_t value; } xair_condition;
+typedef struct { pthread_t handle; void *context; int active; } xair_thread;
+#define XAIR_ONCE_INIT { PTHREAD_ONCE_INIT }
 #endif
 
 typedef int (*xair_thread_fn)(void *argument);

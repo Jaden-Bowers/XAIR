@@ -28,6 +28,11 @@ if(XAIR_REPRODUCIBLE_BUILD)
     # target-local caused Zydis/Zycore to emit D9007 and retain checkout paths.
     if(MSVC AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
         add_compile_options("/experimental:deterministic")
+        if(NOT CMAKE_STATIC_LINKER_FLAGS MATCHES "(^| )/Brepro($| )")
+            set(CMAKE_STATIC_LINKER_FLAGS
+                "${CMAKE_STATIC_LINKER_FLAGS} /Brepro"
+                CACHE STRING "Flags used by the MSVC static librarian" FORCE)
+        endif()
     endif()
     set(XAIR_REPRODUCIBLE_PREFIX_PATHS
         "${CMAKE_SOURCE_DIR}=."
@@ -82,7 +87,7 @@ function(xair_apply_warnings target)
 
     if(XAIR_REPRODUCIBLE_BUILD)
         if(MSVC)
-            target_link_options(${target} PRIVATE /Brepro)
+            target_link_options(${target} PRIVATE /Brepro /PDBTHREADS:1)
         else()
             if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 target_link_options(${target} PRIVATE -Wl,--build-id=sha1)

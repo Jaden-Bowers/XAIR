@@ -54,12 +54,18 @@ jobs:
           export SOURCE_DATE_EPOCH="$(git -C suite/xair show -s --format=%ct HEAD)"
           echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}" >> "${GITHUB_ENV}"
           for suffix in a b; do
-            build="build-${suffix}"
+            # MSVC records object-output paths in the final PDB even when the
+            # compiler uses /pathmap.  Build each independent tree at the same
+            # canonical path, then archive it before creating the next clean
+            # tree so executable and separate-symbol hashes are reproducible.
+            build="build-current"
+            dependencies="${RUNNER_TEMP}/xair-dependencies-current"
+            test ! -e "$build" && test ! -e "$dependencies"
             cmake -S suite/xair -B "$build" -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_C_COMPILER=${{ matrix.cc }} \
               -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
-              -DFETCHCONTENT_BASE_DIR="${RUNNER_TEMP}/xair-dependencies-${suffix}" \
+              -DFETCHCONTENT_BASE_DIR="$dependencies" \
               -DXAIR_BUILD_ALL=ON \
               -DXAIR_BUILD_TESTS=OFF \
               -DXAIR_BUILD_TOOLS=ON \
@@ -68,6 +74,8 @@ jobs:
               -DXAIR_REPRODUCIBLE_BUILD=ON \
               -DXAIR_STRICT_WARNINGS=ON
             cmake --build "$build" --target xair_cli --parallel 4
+            mv "$build" "build-${suffix}"
+            mv "$dependencies" "${RUNNER_TEMP}/xair-dependencies-${suffix}"
           done
           zydis_a="$(find "${RUNNER_TEMP}/xair-dependencies-a" -type d -name zydis-src | head -n 1)"
           zydis_b="$(find "${RUNNER_TEMP}/xair-dependencies-b" -type d -name zydis-src | head -n 1)"
@@ -92,8 +100,30 @@ jobs:
           else
             test "$(find build-a -type f -iname 'xair.pdb' | wc -l)" -eq 1
             test "$(find build-b -type f -iname 'xair.pdb' | wc -l)" -eq 1
+            # Native MSVC PDB container layout is not byte-reproducible even
+            # when its signature and all inputs are deterministic.  Retain it
+            # as diagnostic output, but qualify the complete, deterministically
+            # sorted set of /Z7 CodeView objects in a /Brepro COFF archive.
             find build-a -type f -iname 'xair.pdb' -exec cp '{}' symbols-a/xair.pdb ';'
             find build-b -type f -iname 'xair.pdb' -exec cp '{}' symbols-b/xair.pdb ';'
+            for suffix in a b; do
+              mapfile -t symbol_objects < <(
+                cd "build-${suffix}"
+                find \
+                  CMakeFiles/xair.dir \
+                  CMakeFiles/xair_cli.dir \
+                  xair_cfg/CMakeFiles/xair_cfg.dir \
+                  xair_sym/CMakeFiles/xair_sym.dir \
+                  -type f -name '*.obj' | sort
+              )
+              test "${#symbol_objects[@]}" -eq 34
+              (
+                cd "build-${suffix}"
+                MSYS2_ARG_CONV_EXCL='*' lib.exe /nologo /machine:x64 /Brepro \
+                  "/out:../symbols-${suffix}/xair-symbols.lib" \
+                  "${symbol_objects[@]}"
+              )
+            done
           fi
       - name: Generate license and SBOM evidence
         shell: bash
@@ -154,7 +184,7 @@ jobs:
           if [ '${{ runner.os }}' = 'Linux' ]; then
             symbols_name=xair.debug
           else
-            symbols_name=xair.pdb
+            symbols_name=xair-symbols.lib
           fi
           python suite/xair/tools/audit_release_artifact.py \
             --platform "$(echo '${{ runner.os }}' | tr '[:upper:]' '[:lower:]')" \

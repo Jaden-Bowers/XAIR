@@ -114,7 +114,18 @@ def complete_evidence(root: pathlib.Path) -> None:
         "version_valid": True, "unexpected_runtime_dependencies": [],
         "build_metadata_valid": True,
     }
-    release = base("xair-merge-release-evidence/2") | {"platforms": {"windows": dict(release_platform, static_msvc_runtime=True), "linux": dict(release_platform, static_msvc_runtime=None)}}
+    release = base("xair-merge-release-evidence/2") | {"platforms": {
+        "windows": dict(
+            release_platform, static_msvc_runtime=True,
+            symbols_format="coff-codeview-archive", symbol_archive_valid=True,
+            symbol_object_count=34,
+        ),
+        "linux": dict(
+            release_platform, static_msvc_runtime=None,
+            symbols_format="gnu-debug-file", symbol_archive_valid=None,
+            symbol_object_count=None,
+        ),
+    }}
     write(root / "release.json", release)
     references = {key: [{"file": "builds.json", "pointer": f"/contract_tests/{key}", "equals": True}] for key in assertions}
     references["static_dependencies"] = [
@@ -254,6 +265,27 @@ def main() -> int:
         write(root / "builds.json", builds)
         manifest(root)
         expect_failure(root, "did not pass every canonical build")
+
+        for field, forged_value, expected_message in (
+            ("symbols_format", "native-pdb", "separate-symbol format"),
+            ("symbol_archive_valid", False, "archive validation failed"),
+            ("symbol_object_count", 33, "exactly 34 objects"),
+        ):
+            complete_evidence(root)
+            release = json.loads((root / "release.json").read_text())
+            release["platforms"]["windows"][field] = forged_value
+            release["platforms"]["windows"]["symbols_reproducible"] = True
+            write(root / "release.json", release)
+            manifest(root)
+            expect_failure(root, expected_message)
+
+            complete_evidence(root)
+            release = json.loads((root / "release.json").read_text())
+            release["platforms"]["windows"].pop(field)
+            release["platforms"]["windows"]["symbols_reproducible"] = True
+            write(root / "release.json", release)
+            manifest(root)
+            expect_failure(root, expected_message)
 
         complete_evidence(root)
         corpus = json.loads((root / "corpus.json").read_text())

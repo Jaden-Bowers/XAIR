@@ -55,6 +55,13 @@ target, and byte-hashed into `builds.json`.
 - Windows uses the static MSVC CRT.
 - Source and build paths are normalized; `SOURCE_DATE_EPOCH` is the source
   commit timestamp.
+- Windows clean builds run sequentially at the same canonical build and
+  dependency path, then archive their physically independent trees. MSVC
+  records object-output paths in debug data even when `/pathmap` is enabled.
+- Windows reproducible symbols are a deterministic `/Brepro` COFF archive of
+  all 34 sorted `/Z7` XA IR, CFG, symbolic and CLI objects. The native full PDB
+  is retained as diagnostic output, but its nondeterministic container bytes
+  are not represented as matching release evidence.
 - The stripped executable ceiling is 75 MiB.
 - Separate symbols from both clean builds must match.
 - `xair --version --json` must match the configured dependency versions,

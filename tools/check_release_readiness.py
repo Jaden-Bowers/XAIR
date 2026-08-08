@@ -347,7 +347,15 @@ def validate(results: pathlib.Path, max_age_days: int = 30) -> None:
         for flag in ("license_audit_passed", "sbom_valid", "sbom_provenance_matches", "normalized_build_hashes_match", "symbols_reproducible", "dependency_inspection_available", "static_dependencies", "version_valid", "build_metadata_valid"):
             require(record.get(flag) is True, f"{platform_name} release gate failed: {flag}")
         require(record.get("unexpected_runtime_dependencies") == [], f"{platform_name} has unexpected runtime dependencies")
-    require(release["platforms"]["windows"].get("static_msvc_runtime") is True, "Windows release does not use the static CRT")
+    windows_release = release["platforms"]["windows"]
+    linux_release = release["platforms"]["linux"]
+    require(windows_release.get("static_msvc_runtime") is True, "Windows release does not use the static CRT")
+    require(windows_release.get("symbols_format") == "coff-codeview-archive", "Windows separate-symbol format is invalid")
+    require(windows_release.get("symbol_archive_valid") is True, "Windows CodeView archive validation failed")
+    require(windows_release.get("symbol_object_count") == 34, "Windows CodeView archive must contain exactly 34 objects")
+    require(linux_release.get("symbols_format") == "gnu-debug-file", "Linux separate-symbol format is invalid")
+    require(linux_release.get("symbol_archive_valid") is None, "Linux release must not claim COFF archive validation")
+    require(linux_release.get("symbol_object_count") is None, "Linux release must not claim a COFF object count")
 
     stop_ship = documents["stop-ship.json"]
     assertions = stop_ship.get("assertions")

@@ -10,6 +10,7 @@ import json
 import pathlib
 import re
 import shutil
+import struct
 import subprocess
 
 from qualification_common import load_source_commits
@@ -32,10 +33,113 @@ EXPECTED_RELATIONSHIPS = {
     ("SPDXRef-XAIR", "DEPENDS_ON", "SPDXRef-Zycore"),
     ("SPDXRef-XAIR-SYM", "DEPENDS_ON", "SPDXRef-Z3"),
 }
+EXPECTED_WINDOWS_CODEVIEW_OBJECTS = {
+    "CMakeFiles\\xair.dir\\src\\xair.c.obj",
+    "CMakeFiles\\xair.dir\\src\\xair_binary.c.obj",
+    "CMakeFiles\\xair.dir\\src\\xair_frontend.c.obj",
+    "CMakeFiles\\xair.dir\\src\\xair_platform.c.obj",
+    "CMakeFiles\\xair.dir\\src\\xair_vex.c.obj",
+    "CMakeFiles\\xair.dir\\src\\xair_x86_decode.c.obj",
+    "CMakeFiles\\xair.dir\\src\\xair_x86_decode_zydis.c.obj",
+    "CMakeFiles\\xair_cli.dir\\tools\\xair_cli.c.obj",
+    *{
+        f"xair_cfg\\CMakeFiles\\xair_cfg.dir\\src\\{name}.c.obj"
+        for name in (
+            "xair_cfg", "xair_cfg_analysis", "xair_cfg_builder", "xair_cfg_cache",
+            "xair_cfg_calls", "xair_cfg_decode", "xair_cfg_decode_zydis",
+            "xair_cfg_decode_zydis_mini", "xair_cfg_decoder", "xair_cfg_functions",
+            "xair_cfg_imports", "xair_cfg_indirect", "xair_cfg_ir", "xair_cfg_roots",
+            "xair_cfg_verify",
+        )
+    },
+    *{
+        f"xair_sym\\CMakeFiles\\xair_sym.dir\\src\\{name}.c.obj"
+        for name in (
+            "xair_sym_capabilities", "xair_sym_concolic", "xair_sym_core",
+            "xair_sym_environment", "xair_sym_exec", "xair_sym_memory",
+            "xair_sym_parallel", "xair_sym_program", "xair_sym_snapshot",
+            "xair_sym_solver_z3", "xair_sym_taint",
+        )
+    },
+}
 
 
 def sha256(path: pathlib.Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def coff_section_names(body: bytes) -> set[str]:
+    if len(body) < 20:
+        return set()
+    machine, section_count = struct.unpack_from("<HH", body)
+    if machine == 0 and section_count == 0xFFFF:
+        if len(body) < 56:
+            return set()
+        section_count = struct.unpack_from("<L", body, 44)[0]
+        section_offset = 56
+    else:
+        optional_size = struct.unpack_from("<H", body, 16)[0]
+        section_offset = 20 + optional_size
+    if section_count > 4096 or section_offset + section_count * 40 > len(body):
+        return set()
+    return {
+        body[offset:offset + 8].split(b"\0", 1)[0].decode("ascii", errors="replace")
+        for offset in range(section_offset, section_offset + section_count * 40, 40)
+    }
+
+
+def windows_codeview_archive(path: pathlib.Path) -> dict[str, object]:
+    data = path.read_bytes()
+    if not data.startswith(b"!<arch>\n"):
+        return {"valid": False, "object_count": 0, "objects": []}
+    offset = 8
+    long_names = b""
+    objects: list[str] = []
+    codeview_objects = 0
+    while offset < len(data):
+        if offset + 60 > len(data):
+            return {"valid": False, "object_count": len(objects), "objects": objects}
+        header = data[offset:offset + 60]
+        if header[58:60] != b"`\n":
+            return {"valid": False, "object_count": len(objects), "objects": objects}
+        try:
+            size = int(header[48:58].decode("ascii").strip())
+        except ValueError:
+            return {"valid": False, "object_count": len(objects), "objects": objects}
+        body_start = offset + 60
+        body_end = body_start + size
+        if body_end > len(data):
+            return {"valid": False, "object_count": len(objects), "objects": objects}
+        raw_name = header[:16].decode("ascii", errors="replace").rstrip()
+        body = data[body_start:body_end]
+        if raw_name == "//":
+            long_names = body
+        elif raw_name != "/":
+            if raw_name.startswith("/") and raw_name[1:].isdigit():
+                name_offset = int(raw_name[1:])
+                if name_offset >= len(long_names):
+                    return {"valid": False, "object_count": len(objects), "objects": objects}
+                nul_end = long_names.find(b"\0", name_offset)
+                slash_end = long_names.find(b"/\n", name_offset)
+                endings = [end for end in (nul_end, slash_end) if end >= 0]
+                name_end = min(endings) if endings else -1
+                if name_end < 0:
+                    return {"valid": False, "object_count": len(objects), "objects": objects}
+                name = long_names[name_offset:name_end].decode("utf-8", errors="replace")
+            else:
+                name = raw_name.rstrip("/")
+            name = name.replace("/", "\\")
+            objects.append(name)
+            if ".debug$S" in coff_section_names(body):
+                codeview_objects += 1
+        offset = body_end + (size & 1)
+    expected = sorted(EXPECTED_WINDOWS_CODEVIEW_OBJECTS)
+    sorted_objects = sorted(objects)
+    return {
+        "valid": sorted_objects == expected and codeview_objects == len(expected),
+        "object_count": len(objects), "codeview_object_count": codeview_objects,
+        "objects": sorted_objects,
+    }
 
 
 def dependencies(path: pathlib.Path) -> tuple[list[str], bool]:
@@ -171,6 +275,8 @@ def main() -> int:
         size_mib = args.artifact.stat().st_size / (1024 * 1024)
         first_hash, second_hash = sha256(args.artifact), sha256(args.second_clean_build)
         first_symbols_hash, second_symbols_hash = sha256(args.symbols), sha256(args.second_symbols)
+        symbol_archive = windows_codeview_archive(args.symbols) if args.platform == "windows" else None
+        second_symbol_archive = windows_codeview_archive(args.second_symbols) if args.platform == "windows" else None
     except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
         parser.error(str(exc))
     unexpected = [name for name in deps if not expected_runtime(name, args.platform)]
@@ -227,6 +333,12 @@ def main() -> int:
         "symbols_sha256": first_symbols_hash, "second_symbols_sha256": second_symbols_hash,
         "normalized_build_hashes_match": first_hash == second_hash,
         "symbols_reproducible": first_symbols_hash == second_symbols_hash,
+        "symbols_format": "coff-codeview-archive" if args.platform == "windows" else "gnu-debug-file",
+        "symbol_archive_valid": (
+            symbol_archive.get("valid") is True and symbol_archive == second_symbol_archive
+            if symbol_archive is not None and second_symbol_archive is not None else None
+        ),
+        "symbol_object_count": symbol_archive.get("object_count") if symbol_archive is not None else None,
         "runtime_dependencies": deps, "dependency_inspection_available": dependency_inspection_available,
         "unexpected_runtime_dependencies": unexpected,
         "license_audit_passed": audit.get("schema") == 2 and audit.get("generator") == "xair-audit-licenses/2" and audit.get("license_audit_passed") is True,
@@ -244,6 +356,7 @@ def main() -> int:
         and report["license_audit_passed"] and report["sbom_valid"]
         and report["sbom_provenance_matches"]
         and report["normalized_build_hashes_match"] and report["symbols_reproducible"]
+        and (args.platform != "windows" or report["symbol_archive_valid"] is True)
         and report["version_valid"] and report["static_dependencies"]
         and report["build_metadata_valid"]
         and (args.platform != "windows" or report["static_msvc_runtime"] is True)

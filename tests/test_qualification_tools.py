@@ -7,6 +7,7 @@ import importlib.util
 import hashlib
 import json
 import pathlib
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,28 @@ def write(path: pathlib.Path, value: object) -> None:
 
 def run(script: str, *arguments: object) -> subprocess.CompletedProcess[str]:
     return subprocess.run([sys.executable, str(TOOLS / script), *(str(value) for value in arguments)], capture_output=True, text=True, check=False)
+
+
+def codeview_archive(path: pathlib.Path, names: list[str]) -> None:
+    coff = struct.pack("<HHLLLHH", 0x8664, 1, 0, 0, 0, 0, 0)
+    coff += b".debug$S" + b"\0" * 32
+    long_names = b""
+    offsets: list[int] = []
+    for name in names:
+        offsets.append(len(long_names))
+        long_names += name.encode("utf-8") + b"\0"
+
+    def member(name: str, body: bytes) -> bytes:
+        header = (
+            f"{name:<16}{0:<12}{0:<6}{0:<6}{0:<8}{len(body):<10}`\n"
+        ).encode("ascii")
+        assert len(header) == 60
+        return header + body + (b"\n" if len(body) & 1 else b"")
+
+    data = b"!<arch>\n" + member("//", long_names)
+    for offset in offsets:
+        data += member(f"/{offset}", coff)
+    path.write_bytes(data)
 
 
 def git_commit_all(repo: pathlib.Path, message: str) -> None:
@@ -158,6 +181,16 @@ def main() -> int:
     assert not release.expected_runtime("vcruntime140.dll", "windows")
     assert release.expected_runtime("libc.so.6", "linux")
     assert not release.expected_runtime("libz3.so", "linux")
+    with tempfile.TemporaryDirectory(prefix="xair-codeview-archive-") as temporary:
+        archive = pathlib.Path(temporary) / "xair-symbols.lib"
+        expected_objects = sorted(release.EXPECTED_WINDOWS_CODEVIEW_OBJECTS)
+        codeview_archive(archive, list(reversed(expected_objects)))
+        inspection = release.windows_codeview_archive(archive)
+        assert inspection["valid"] and inspection["object_count"] == 34
+        archive.write_bytes(archive.read_bytes().replace(b".debug$S", b".text\0\0\0", 1))
+        assert not release.windows_codeview_archive(archive)["valid"]
+        codeview_archive(archive, expected_objects[:-1])
+        assert not release.windows_codeview_archive(archive)["valid"]
     versions = {"Zydis": "5.0.0", "Z3": "5.0.0"}
     sbom = {
         "spdxVersion": "SPDX-2.3", "dataLicense": "CC0-1.0",
