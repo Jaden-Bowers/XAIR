@@ -2152,6 +2152,13 @@ static xair_status verify_op(const xair_module *module, const xair_op_rec *op, x
             return set_error(error, block, XAIR_INVALID_ID, "operation result id is invalid");
         }
     }
+    if (op->result_count == 0) {
+        if (op->dst != XAIR_INVALID_ID) {
+            return set_error(error, block, op->dst, "resultless operation has destination");
+        }
+    } else if (op->dst != module->op_results[op->result_offset]) {
+        return set_error(error, block, op->dst, "operation destination does not match first result");
+    }
     for (i = 0; i < op->source_count; ++i) {
         if (module->op_sources[op->source_offset + i] >= module->source_count) {
             return set_error(error, block, XAIR_INVALID_ID, "operation source id is invalid");
@@ -2839,6 +2846,15 @@ static int compute_flag_extract(
         flags_op->opcode != XAIR_OP_FLAGS_SHL) {
         return 0;
     }
+    if ((flags_op->opcode == XAIR_OP_FLAGS_LOGIC && flags_op->src_count != 1) ||
+        (flags_op->opcode != XAIR_OP_FLAGS_LOGIC &&
+            flags_op->opcode != XAIR_OP_FLAGS_SHL && flags_op->src_count != 2) ||
+        (flags_op->opcode == XAIR_OP_FLAGS_SHL && flags_op->src_count != 3) ||
+        !valid_value(module, flags_op->src[0]) ||
+        (flags_op->src_count > 1 && !valid_value(module, flags_op->src[1])) ||
+        (flags_op->src_count > 2 && !valid_value(module, flags_op->src[2]))) {
+        return 0;
+    }
     if (!const_u64_value(module, flags_op->src[0], &lhs)) {
         return 0;
     }
@@ -2922,6 +2938,28 @@ static int compute_flag_extract(
     }
 }
 
+static int fold_result_is_valid(const xair_module *module, const xair_op_rec *op) {
+    return module != NULL && op != NULL &&
+        op->result_count == 1 &&
+        valid_value(module, op->dst) &&
+        span_fits(op->result_offset, op->result_count, module->op_result_count) &&
+        module->op_results[op->result_offset] == op->dst;
+}
+
+static int fold_sources_are_valid(const xair_module *module, const xair_op_rec *op, uint8_t expected_count) {
+    uint8_t i;
+
+    if (module == NULL || op == NULL || op->src_count != expected_count) {
+        return 0;
+    }
+    for (i = 0; i < expected_count; ++i) {
+        if (!valid_value(module, op->src[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int fold_constant_op(xair_module *module, xair_op_rec *op) {
     xair_type out;
     xair_type lhs_type;
@@ -2930,6 +2968,9 @@ static int fold_constant_op(xair_module *module, xair_op_rec *op) {
     uint64_t folded;
     uint64_t shift;
 
+    if (!fold_result_is_valid(module, op)) {
+        return 0;
+    }
     out = module->values[op->dst].type;
     switch (op->opcode) {
     case XAIR_OP_ADD:
@@ -2942,7 +2983,8 @@ static int fold_constant_op(xair_module *module, xair_op_rec *op) {
     case XAIR_OP_AND:
     case XAIR_OP_OR:
     case XAIR_OP_XOR:
-        if (!is_int(out) || out.bits > 64 ||
+        if (!fold_sources_are_valid(module, op, 2) ||
+            !is_int(out) || out.bits > 64 ||
             !const_u64_value(module, op->src[0], &lhs) ||
             !const_u64_value(module, op->src[1], &rhs)) {
             return 0;
@@ -2967,7 +3009,8 @@ static int fold_constant_op(xair_module *module, xair_op_rec *op) {
     case XAIR_OP_ASHR:
     case XAIR_OP_ROL:
     case XAIR_OP_ROR:
-        if (!is_int(out) || out.bits > 64 ||
+        if (!fold_sources_are_valid(module, op, 2) ||
+            !is_int(out) || out.bits > 64 ||
             !const_u64_value(module, op->src[0], &lhs) ||
             !const_u64_value(module, op->src[1], &rhs)) {
             return 0;
@@ -3000,7 +3043,9 @@ static int fold_constant_op(xair_module *module, xair_op_rec *op) {
     case XAIR_OP_ULE:
     case XAIR_OP_SLT:
     case XAIR_OP_SLE:
-        if (!const_u64_value(module, op->src[0], &lhs) || !const_u64_value(module, op->src[1], &rhs)) {
+        if (!fold_sources_are_valid(module, op, 2) ||
+            !const_u64_value(module, op->src[0], &lhs) ||
+            !const_u64_value(module, op->src[1], &rhs)) {
             return 0;
         }
         lhs_type = module->values[op->src[0]].type;
@@ -3023,7 +3068,8 @@ static int fold_constant_op(xair_module *module, xair_op_rec *op) {
     case XAIR_OP_ZEXT:
     case XAIR_OP_SEXT:
     case XAIR_OP_TRUNC:
-        if (!is_int(out) || out.bits > 64 || !const_u64_value(module, op->src[0], &lhs)) {
+        if (!fold_sources_are_valid(module, op, 1) ||
+            !is_int(out) || out.bits > 64 || !const_u64_value(module, op->src[0], &lhs)) {
             return 0;
         }
         lhs_type = module->values[op->src[0]].type;
@@ -3036,14 +3082,16 @@ static int fold_constant_op(xair_module *module, xair_op_rec *op) {
         return 1;
 
     case XAIR_OP_EXTRACT:
-        if (!is_int(out) || out.bits > 64 || !const_u64_value(module, op->src[0], &lhs)) {
+        if (!fold_sources_are_valid(module, op, 1) ||
+            !is_int(out) || out.bits > 64 || !const_u64_value(module, op->src[0], &lhs)) {
             return 0;
         }
         fold_to_const(op, lhs >> op->imm, out);
         return 1;
 
     case XAIR_OP_SELECT:
-        if (!const_u64_value(module, op->src[0], &lhs)) {
+        if (!fold_sources_are_valid(module, op, 3) ||
+            !const_u64_value(module, op->src[0], &lhs)) {
             return 0;
         }
         if (!const_u64_value(module, op->src[lhs != 0 ? 1 : 2], &folded)) {
@@ -3054,14 +3102,17 @@ static int fold_constant_op(xair_module *module, xair_op_rec *op) {
 
     case XAIR_OP_INT_TO_ADDR:
     case XAIR_OP_ADDR_TO_INT:
-        if (!(is_int(out) || is_addr(out)) || out.bits > 64 || !const_u64_value(module, op->src[0], &lhs)) {
+        if (!fold_sources_are_valid(module, op, 1) ||
+            !(is_int(out) || is_addr(out)) || out.bits > 64 ||
+            !const_u64_value(module, op->src[0], &lhs)) {
             return 0;
         }
         fold_to_const(op, lhs, out);
         return 1;
 
     case XAIR_OP_CONCAT:
-        if (!is_int(out) || out.bits > 64 ||
+        if (!fold_sources_are_valid(module, op, 2) ||
+            !is_int(out) || out.bits > 64 ||
             !const_u64_value(module, op->src[0], &lhs) ||
             !const_u64_value(module, op->src[1], &rhs)) {
             return 0;
@@ -3073,7 +3124,8 @@ static int fold_constant_op(xair_module *module, xair_op_rec *op) {
 
     case XAIR_OP_ADDR_ADD:
     case XAIR_OP_ADDR_SUB:
-        if (!is_addr(out) || out.bits > 64 ||
+        if (!fold_sources_are_valid(module, op, 2) ||
+            !is_addr(out) || out.bits > 64 ||
             !const_u64_value(module, op->src[0], &lhs) ||
             !const_u64_value(module, op->src[1], &rhs)) {
             return 0;
@@ -3088,7 +3140,8 @@ static int fold_constant_op(xair_module *module, xair_op_rec *op) {
     case XAIR_OP_FLAG_SF:
     case XAIR_OP_FLAG_PF:
     case XAIR_OP_FLAG_AF:
-        if (!compute_flag_extract(module, op->opcode, op->src[0], &folded)) {
+        if (!fold_sources_are_valid(module, op, 1) ||
+            !compute_flag_extract(module, op->opcode, op->src[0], &folded)) {
             return 0;
         }
         fold_to_const(op, folded, out);
