@@ -3177,6 +3177,12 @@ static int compare_value_order(const xair_module *module, xair_value_id lhs, xai
     xair_type rhs_type;
     int name_cmp;
 
+    if (!valid_value(module, lhs) || !valid_value(module, rhs)) {
+        if (lhs == rhs) {
+            return 0;
+        }
+        return lhs < rhs ? -1 : 1;
+    }
     lhs_is_const = const_u64_value(module, lhs, &lhs_const);
     rhs_is_const = const_u64_value(module, rhs, &rhs_const);
     if (lhs_is_const != rhs_is_const) {
@@ -3196,9 +3202,17 @@ static int compare_value_order(const xair_module *module, xair_value_id lhs, xai
     if (lhs_is_const && lhs_const != rhs_const) {
         return lhs_const < rhs_const ? -1 : 1;
     }
-    name_cmp = strcmp(module->values[lhs].name, module->values[rhs].name);
-    if (name_cmp != 0) {
-        return name_cmp;
+    if (module->values[lhs].name != NULL || module->values[rhs].name != NULL) {
+        if (module->values[lhs].name == NULL) {
+            return -1;
+        }
+        if (module->values[rhs].name == NULL) {
+            return 1;
+        }
+        name_cmp = strcmp(module->values[lhs].name, module->values[rhs].name);
+        if (name_cmp != 0) {
+            return name_cmp;
+        }
     }
     if (lhs == rhs) {
         return 0;
