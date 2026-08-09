@@ -3229,14 +3229,13 @@ static void canonicalize_local_ops(xair_module *module, xair_canonicalize_stats 
             stats->constants_folded++;
         }
         if (op->src_count == 2 && op_is_commutative(op->opcode) &&
+            span_fits(op->input_offset, 2u, module->op_input_count) &&
             compare_value_order(module, op->src[0], op->src[1]) > 0) {
             xair_value_id tmp = op->src[0];
             op->src[0] = op->src[1];
             op->src[1] = tmp;
-            if (op->input_count >= 2) {
-                module->op_inputs[op->input_offset] = op->src[0];
-                module->op_inputs[op->input_offset + 1u] = op->src[1];
-            }
+            module->op_inputs[op->input_offset] = op->src[0];
+            module->op_inputs[op->input_offset + 1u] = op->src[1];
             stats->operands_reordered++;
         }
     }
