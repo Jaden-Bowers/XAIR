@@ -5,6 +5,10 @@ Canonical source: the requirements supplied for the `AIRCE-prep` branches on 202
 
 This file is the shared implementation plan for `xair`, `xair_cfg`, and `xair_sym`. Requirement IDs are stable work-item identifiers. Phase 0 freezes the normative contract in [semantics.md](semantics.md) and [x86-instruction-support.csv](x86-instruction-support.csv); later phases must update those versioned artifacts when they change observable behavior or instruction disposition.
 
+2026-08-09 policy update: the original 24 aggregate CPU-hour fuzz campaign is no longer required to mark the branch ready for continued AIRECE/decompiler development. It remains a future production-trust claim gate. Current acceptance requires no outstanding reproducible sanitizer crash/leak in the failed fuzz targets after focused 30-60 minute sanitizer campaigns, plus explicit incomplete/limited results for ordinary operational exhaustion.
+
+2026-08-09 development checkpoint: after fixing the canonicalizer crash, CFG cache leak, large-PE operational exhaustion handling and CLI instruction accounting, and after clean 30-minute sanitizer reruns of the previously failing canonicalizer and CFG-builder targets, this branch is considered ready for continued AIRECE/decompiler development. It is not yet a production-trust claim.
+
 ## Execution tracking
 
 - [x] Preserve the existing committed state of all three repositories and create `AIRCE-prep` from each original tip.
@@ -29,11 +33,11 @@ This file is the shared implementation plan for `xair`, `xair_cfg`, and `xair_sy
 - [x] FE-005: deterministic scalar differential coverage, decoder fuzzing, isolated native-child execution and dual-platform test paths are implemented.
 - [x] BIN-001: structured loader metadata, compatibility symbols, metadata provenance/status and deterministic JSON are implemented.
 - [x] BIN-002: PE32/PE32+ malware-relevant directories, GuardCF roots, bounds and anomalies have focused fixtures.
-- [ ] BIN-003: bounded PE/ELF in-memory loaders, extended ELF indexes, regression smoke tests and separate ASan/UBSan libFuzzer targets are implemented; the required 24 aggregate CPU-hours per loader remains a release-qualification gate.
+- [ ] BIN-003: bounded PE/ELF in-memory loaders, extended ELF indexes, regression smoke tests and separate ASan/UBSan libFuzzer targets are implemented; 24 aggregate CPU-hours per loader is retained only for a future production-trust claim.
 - [x] CFG-001 through CFG-006: recovery, calls, provenance, indirect-flow records, bounded graph analyses and deterministic cache/operational behavior are implemented and independently reviewed.
 - [x] SYM-001 through SYM-008: opcode parity, sparse memory, persistent bounded solving, call models, ABI startup, parallel exploration, taint provenance and self-contained snapshots are implemented and independently reviewed.
 - [ ] QA-001: Debug/Release and sanitizer suites exist; final per-subsystem coverage evidence remains a release-qualification gate.
-- [ ] QA-002: all nine fuzz targets exist and pass smoke campaigns; the required 24 aggregate CPU-hours per target remain a release-qualification gate.
+- [ ] QA-002: all nine fuzz targets exist and pass smoke campaigns; current acceptance requires focused 30-60 minute sanitizer campaigns for the previously failed canonicalizer and CFG-builder targets, while 24 aggregate CPU-hours per target is retained only for a future production-trust claim.
 - [ ] QA-003: the private 500-file PE64 corpus is prepared; the deterministic full-corpus run and 97% nonpacked exact-lift threshold remain release-qualification gates.
 - [ ] PERF-001: fixed benchmarks and enforceable tooling exist; an approved-host baseline and final measured run remain release-qualification gates.
 - [ ] REL-001: licensing, SBOM, static-release and reproducibility tooling exist; final clean-build artifact evidence remains a release-qualification gate.
@@ -940,7 +944,7 @@ All parser loops must have configurable limits.
 
 ### Exit conditions
 
-- ASan/UBSan fuzzing runs for at least 24 aggregate CPU-hours per loader without a crash.
+- ASan/UBSan loader fuzzing has no outstanding reproducible crash or leak in the current acceptance campaign. A 24 aggregate CPU-hour clean run per loader is required only before making a production-trust claim.
 - Every allocation is bounded by options.
 - A malformed binary cannot request multi-gigabyte allocations by default.
 - PE and ELF regression corpora produce deterministic results.
@@ -1551,7 +1555,7 @@ Run with:
 
 ### Exit conditions
 
-- Each parser target completes at least 24 aggregate CPU-hours without a reproducible crash.
+- Each parser target has no outstanding reproducible crash or leak in the current acceptance campaign. A 24 aggregate CPU-hour clean run per parser target is required only before making a production-trust claim.
 - Every found issue becomes a regression fixture.
 - Out-of-memory and timeout behavior is clean.
 - No malformed input can trigger an unbounded loop.

@@ -2358,6 +2358,8 @@ static xair_status verify_term(
 
 xair_status xair_verify_module(const xair_module *module, xair_error *error) {
     size_t block_id;
+    size_t op_i;
+    size_t value_i;
 
     if (error != NULL) {
         memset(error, 0, sizeof(*error));
@@ -2367,6 +2369,66 @@ xair_status xair_verify_module(const xair_module *module, xair_error *error) {
     }
     if (module == NULL) {
         return set_error(error, XAIR_INVALID_ID, XAIR_INVALID_ID, "module is null");
+    }
+    for (op_i = 0; op_i < module->op_count; ++op_i) {
+        const xair_op_rec *op = &module->ops[op_i];
+        size_t i;
+
+        if (op->src_count > 3 ||
+            !span_fits(op->input_offset, op->input_count, module->op_input_count) ||
+            !span_fits(op->result_offset, op->result_count, module->op_result_count) ||
+            !span_fits(op->source_offset, op->source_count, module->op_source_count) ||
+            (op->attribute_offset != XAIR_INVALID_ATTRIBUTE_ID &&
+             op->attribute_offset >= module->attribute_count)) {
+            return set_error(error, XAIR_INVALID_ID, XAIR_INVALID_ID,
+                "operation span is out of bounds");
+        }
+        for (i = 0; i < op->input_count; ++i) {
+            xair_value_id input = module->op_inputs[op->input_offset + i];
+            if (!valid_value(module, input)) {
+                return set_error(error, XAIR_INVALID_ID, input,
+                    "operation input id is invalid");
+            }
+        }
+        for (i = 0; i < op->result_count; ++i) {
+            xair_value_id result = module->op_results[op->result_offset + i];
+            if (!valid_value(module, result) || module->values[result].op != op_i) {
+                return set_error(error, XAIR_INVALID_ID, result,
+                    "operation result backreference is invalid");
+            }
+        }
+        for (i = 0; i < op->source_count; ++i) {
+            if (module->op_sources[op->source_offset + i] >= module->source_count) {
+                return set_error(error, XAIR_INVALID_ID, XAIR_INVALID_ID,
+                    "operation source id is invalid");
+            }
+        }
+    }
+    for (value_i = 0; value_i < module->value_count; ++value_i) {
+        xair_op_id op_id = module->values[value_i].op;
+        size_t result_i;
+        int found = 0;
+
+        if (op_id == XAIR_INVALID_ID) {
+            continue;
+        }
+        if (op_id >= module->op_count ||
+            !span_fits(module->ops[op_id].result_offset,
+                module->ops[op_id].result_count,
+                module->op_result_count)) {
+            return set_error(error, XAIR_INVALID_ID, (xair_value_id)value_i,
+                "value producer operation is invalid");
+        }
+        for (result_i = 0; result_i < module->ops[op_id].result_count; ++result_i) {
+            if (module->op_results[module->ops[op_id].result_offset + result_i] == value_i) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            return set_error(error, XAIR_INVALID_ID, (xair_value_id)value_i,
+                "value is not listed by its producer operation");
+        }
     }
     for (block_id = 0; block_id < module->block_count; ++block_id) {
         const xair_block_rec *block = &module->blocks[block_id];
@@ -3241,26 +3303,43 @@ static void canonicalize_local_ops(xair_module *module, xair_canonicalize_stats 
     }
 }
 
-static void mark_live_value(const xair_module *module, unsigned char *live, xair_value_id value) {
+static xair_status mark_live_value(
+    const xair_module *module,
+    unsigned char *live,
+    xair_value_id value,
+    xair_error *error) {
     xair_op_id op_id;
     const xair_op_rec *op;
     size_t i;
 
     if (!valid_value(module, value) || live[value]) {
-        return;
+        return XAIR_OK;
     }
     live[value] = 1;
     op_id = module->values[value].op;
     if (op_id == XAIR_INVALID_ID || op_id >= module->op_count) {
-        return;
+        return XAIR_OK;
     }
     op = &module->ops[op_id];
-    for (i = 0; i < op->input_count; ++i) {
-        mark_live_value(module, live, module->op_inputs[op->input_offset + i]);
+    if (!span_fits(op->input_offset, op->input_count, module->op_input_count)) {
+        return set_error(error, XAIR_INVALID_ID, value,
+            "live value producer input span is out of bounds");
     }
+    for (i = 0; i < op->input_count; ++i) {
+        xair_status status = mark_live_value(
+            module, live, module->op_inputs[op->input_offset + i], error);
+        if (status != XAIR_OK) {
+            return status;
+        }
+    }
+    return XAIR_OK;
 }
 
-static void mark_term_live_values(const xair_module *module, const xair_block_rec *block, unsigned char *live) {
+static xair_status mark_term_live_values(
+    const xair_module *module,
+    const xair_block_rec *block,
+    unsigned char *live,
+    xair_error *error) {
     size_t i;
     const xair_value_id *true_args = term_args_const(module, &block->term, 0);
     const xair_value_id *false_args = term_args_const(module, &block->term, 1);
@@ -3269,21 +3348,36 @@ static void mark_term_live_values(const xair_module *module, const xair_block_re
     case XAIR_TERM_JUMP:
     case XAIR_TERM_RETURN:
         for (i = 0; i < block->term.true_arg_count; ++i) {
-            mark_live_value(module, live, true_args[i]);
+            xair_status status = mark_live_value(module, live, true_args[i], error);
+            if (status != XAIR_OK) {
+                return status;
+            }
         }
         break;
     case XAIR_TERM_CBRANCH:
-        mark_live_value(module, live, block->term.condition);
+        {
+            xair_status status = mark_live_value(module, live, block->term.condition, error);
+            if (status != XAIR_OK) {
+                return status;
+            }
+        }
         for (i = 0; i < block->term.true_arg_count; ++i) {
-            mark_live_value(module, live, true_args[i]);
+            xair_status status = mark_live_value(module, live, true_args[i], error);
+            if (status != XAIR_OK) {
+                return status;
+            }
         }
         for (i = 0; i < block->term.false_arg_count; ++i) {
-            mark_live_value(module, live, false_args[i]);
+            xair_status status = mark_live_value(module, live, false_args[i], error);
+            if (status != XAIR_OK) {
+                return status;
+            }
         }
         break;
     default:
         break;
     }
+    return XAIR_OK;
 }
 
 static void remap_args(const xair_value_id *value_map, xair_value_id *args, size_t arg_count) {
@@ -3442,7 +3536,10 @@ static xair_status compact_live_values(
     return XAIR_OK;
 }
 
-static xair_status eliminate_dead_values(xair_module *module, xair_canonicalize_stats *stats) {
+static xair_status eliminate_dead_values(
+    xair_module *module,
+    xair_canonicalize_stats *stats,
+    xair_error *error) {
     unsigned char *live;
     size_t block_i;
     size_t i;
@@ -3456,19 +3553,45 @@ static xair_status eliminate_dead_values(xair_module *module, xair_canonicalize_
     for (block_i = 0; block_i < module->block_count; ++block_i) {
         const xair_block_rec *block = &module->blocks[block_i];
         for (i = 0; i < block->param_count; ++i) {
-            mark_live_value(module, live, block->params[i]);
+            status = mark_live_value(module, live, block->params[i], error);
+            if (status != XAIR_OK) {
+                free(live);
+                return status;
+            }
         }
-        mark_term_live_values(module, block, live);
+        status = mark_term_live_values(module, block, live, error);
+        if (status != XAIR_OK) {
+            free(live);
+            return status;
+        }
         for (i = 0; i < block->op_count; ++i) {
             const xair_op_rec *op = &module->ops[block->ops[i]];
             const xair_op_attributes *attributes = op->attribute_offset == XAIR_INVALID_ATTRIBUTE_ID ?
                 NULL : &module->attributes[op->attribute_offset].view;
             if (opcode_is_effectful(op->opcode, attributes)) {
                 size_t result_i;
-                for (result_i = 0; result_i < op->result_count; ++result_i)
-                    mark_live_value(module, live, module->op_results[op->result_offset + result_i]);
-                for (result_i = 0; result_i < op->input_count; ++result_i)
-                    mark_live_value(module, live, module->op_inputs[op->input_offset + result_i]);
+                if (!span_fits(op->result_offset, op->result_count, module->op_result_count) ||
+                    !span_fits(op->input_offset, op->input_count, module->op_input_count)) {
+                    free(live);
+                    return set_error(error, XAIR_INVALID_ID, XAIR_INVALID_ID,
+                        "effectful operation span is out of bounds");
+                }
+                for (result_i = 0; result_i < op->result_count; ++result_i) {
+                    status = mark_live_value(
+                        module, live, module->op_results[op->result_offset + result_i], error);
+                    if (status != XAIR_OK) {
+                        free(live);
+                        return status;
+                    }
+                }
+                for (result_i = 0; result_i < op->input_count; ++result_i) {
+                    status = mark_live_value(
+                        module, live, module->op_inputs[op->input_offset + result_i], error);
+                    if (status != XAIR_OK) {
+                        free(live);
+                        return status;
+                    }
+                }
             }
         }
     }
@@ -3500,7 +3623,7 @@ xair_status xair_canonicalize_module(
 
     value_number_clear(module);
     canonicalize_local_ops(module, &stats);
-    status = eliminate_dead_values(module, &stats);
+    status = eliminate_dead_values(module, &stats, error);
     if (status != XAIR_OK) {
         return status;
     }
