@@ -288,6 +288,33 @@ static void test_lift_mov_add_ret_executes(void) {
     xair_module_destroy(module);
 }
 
+static void test_ret_exposes_abi_return_registers(void) {
+    static const uint8_t bytes[] = {0xc3};
+    xair_image image;
+    xair_lift_options options;
+    xair_lift_result lift;
+    xair_module *module = NULL;
+
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x1000));
+    memset(&options, 0, sizeof(options));
+    options.arch = XAIR_ARCH_X86_64;
+    options.address = image.base;
+    require_ok(xair_module_create(&module));
+    require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    assert(lift.end_kind == XAIR_LIFT_END_RETURN);
+    assert(output_reg_value(&lift, XAIR_X86_RAX) != XAIR_INVALID_ID);
+    assert(lift.return_count == 1);
+    xair_module_destroy(module);
+    module = NULL;
+
+    options.arch = XAIR_ARCH_X86_32;
+    require_ok(xair_module_create(&module));
+    require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    assert(output_reg_value(&lift, XAIR_X86_RAX) != XAIR_INVALID_ID);
+    assert(lift.return_count == 1);
+    xair_module_destroy(module);
+}
+
 static void test_lift_zydis_decoder_explicit_if_available(void) {
 #if XAIR_HAVE_ZYDIS
     static const uint8_t bytes[] = {
@@ -1559,6 +1586,7 @@ static void test_sse_value_contract(void) {
     require_ok(xair_exec_state_create(module, &state));
     require_ok(xair_exec_set_param(state, input_vector_value(&lift, 0), a));
     require_ok(xair_exec_set_param(state, input_vector_value(&lift, 1), b));
+    require_ok(xair_exec_set_param(state, input_reg_value(&lift, XAIR_X86_RAX), xair_exec_i(64, 0)));
     require_ok(xair_exec_run(module, lift.block, state, 32, &exec));
     assert(exec.returns[out_index].lo == (a.lo ^ b.lo) && exec.returns[out_index].hi == (a.hi ^ b.hi));
     xair_exec_state_destroy(state); xair_module_destroy(module);
@@ -1618,6 +1646,7 @@ int main(void) {
     test_platform_condition_and_thread_contract();
     test_concurrent_decoder_initialization_and_diagnostics();
     test_lift_mov_add_ret_executes();
+    test_ret_exposes_abi_return_registers();
     test_lift_zydis_decoder_explicit_if_available();
     test_lift_jz_metadata_and_condition();
     test_lift_rip_relative_load_executes();

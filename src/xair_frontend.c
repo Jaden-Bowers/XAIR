@@ -957,6 +957,13 @@ static xair_status x86_finish_indirect_jump(x86_lift_state *state, xair_value_id
 }
 
 static xair_status x86_finish_return(x86_lift_state *state) {
+    xair_value_id value;
+    xair_status status = x86_ensure_reg(state, XAIR_X86_RAX, &value);
+    if (status != XAIR_OK) return status;
+    state->written_regs[XAIR_X86_RAX] = 1;
+    /* The machine RET instruction has no explicit value operand, but the ABI
+     * does. Preserve the live return registers so CFG stitching and semantic
+     * consumers can recover a function result across basic-block boundaries. */
     state->result->end_kind = XAIR_LIFT_END_RETURN;
     return x86_finish_block(state);
 }
