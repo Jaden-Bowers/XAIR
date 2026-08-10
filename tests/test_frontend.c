@@ -324,6 +324,7 @@ static void test_lift_zydis_decoder_explicit_if_available(void) {
     xair_image image;
     xair_lift_options options;
     xair_lift_result lift;
+    xair_x86_decoded_inst decoded;
     xair_module *module = NULL;
 
     require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x8000));
@@ -334,6 +335,10 @@ static void test_lift_zydis_decoder_explicit_if_available(void) {
     options.decoder = xair_x86_zydis_decoder();
 
     assert(options.decoder != NULL);
+    require_ok(xair_x86_decode_instruction(
+        XAIR_ARCH_X86_64, bytes, sizeof(bytes), 0x8000, &decoded));
+    assert(strcmp(xair_x86_decoder_mnemonic_name(decoded.decoder_mnemonic),
+                  "mov") == 0);
     require_ok(xair_module_create(&module));
     require_ok(xair_lift_basic_block(module, &image, &options, &lift));
     assert(lift.end_kind == XAIR_LIFT_END_RETURN);
