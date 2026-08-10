@@ -153,14 +153,18 @@ const char *xair_x86_condition_name(xair_x86_condition condition) {
 const xair_x86_decoder_backend *xair_x86_default_decoder(void) {
     const xair_x86_decoder_backend *zydis = xair_x86_zydis_decoder();
 
+#if XAIR_ENABLE_BOOTSTRAP_DECODER
     return zydis == NULL ? xair_x86_stub_decoder() : zydis;
+#else
+    return zydis;
+#endif
 }
 
 const char *xair_x86_decoder_name(const xair_x86_decoder_backend *decoder) {
     if (decoder == NULL) {
         decoder = xair_x86_default_decoder();
     }
-    return decoder->name == NULL ? "unknown" : decoder->name;
+    return decoder == NULL || decoder->name == NULL ? "unavailable" : decoder->name;
 }
 
 xair_status xair_x86_decode_instruction(
@@ -176,14 +180,47 @@ xair_status xair_x86_decode_instruction(
     if (bytes == NULL || out_inst == NULL || size == 0 ||
         (arch != XAIR_ARCH_X86_32 && arch != XAIR_ARCH_X86_64)) return XAIR_ERR_BAD_ARG;
     decoder = xair_x86_default_decoder();
+    if (decoder == NULL) return XAIR_ERR_UNSUPPORTED;
     if (size > XAIR_X86_MAX_INSTRUCTION_LENGTH) size = XAIR_X86_MAX_INSTRUCTION_LENGTH;
     status = arch == XAIR_ARCH_X86_64 ? decoder->decode64(bytes, size, out_inst) : decoder->decode32(bytes, size, out_inst);
     if (status != XAIR_OK) return status;
     if (out_inst->length <= size) memcpy(out_inst->bytes, bytes, out_inst->length);
+    out_inst->address = address;
+    out_inst->fallthrough = address + out_inst->length;
+    out_inst->control_flags = 0;
+    switch (out_inst->flow) {
+    case XAIR_X86_FLOW_NORMAL:
+        out_inst->control_flags = XAIR_X86_CONTROL_FALLTHROUGH;
+        break;
+    case XAIR_X86_FLOW_DIRECT_JUMP:
+        out_inst->control_flags = XAIR_X86_CONTROL_DIRECT;
+        break;
+    case XAIR_X86_FLOW_CONDITIONAL_JUMP:
+        out_inst->control_flags = XAIR_X86_CONTROL_FALLTHROUGH |
+            XAIR_X86_CONTROL_DIRECT | XAIR_X86_CONTROL_CONDITIONAL;
+        break;
+    case XAIR_X86_FLOW_INDIRECT_JUMP:
+        out_inst->control_flags = XAIR_X86_CONTROL_INDIRECT;
+        break;
+    case XAIR_X86_FLOW_DIRECT_CALL:
+        out_inst->control_flags = XAIR_X86_CONTROL_FALLTHROUGH |
+            XAIR_X86_CONTROL_DIRECT | XAIR_X86_CONTROL_CALL;
+        break;
+    case XAIR_X86_FLOW_INDIRECT_CALL:
+        out_inst->control_flags = XAIR_X86_CONTROL_FALLTHROUGH |
+            XAIR_X86_CONTROL_INDIRECT | XAIR_X86_CONTROL_CALL;
+        break;
+    case XAIR_X86_FLOW_RETURN:
+        out_inst->control_flags = XAIR_X86_CONTROL_RETURN;
+        break;
+    case XAIR_X86_FLOW_TRAP:
+        out_inst->control_flags = XAIR_X86_CONTROL_TRAP;
+        break;
+    }
     for (i = 0; i < out_inst->visible_operand_count && i < out_inst->operand_count; ++i) {
         const xair_x86_operand *operand = &out_inst->operands[i];
         if (operand->kind == XAIR_X86_OPERAND_IMMEDIATE && operand->immediate_is_relative) {
-            out_inst->branch_target = (address + out_inst->length) + (uint64_t)(int64_t)operand->value.imm;
+            out_inst->branch_target = out_inst->fallthrough + (uint64_t)(int64_t)operand->value.imm;
             out_inst->branch_target_valid = 1;
             break;
         }
@@ -2046,9 +2083,15 @@ static xair_status x86_lift_one(x86_lift_state *state, int *out_done) {
         }
         return XAIR_ERR_RANGE;
     }
-    status = state->arch == XAIR_ARCH_X86_64 ?
-        state->decoder->decode64(state->image->bytes + offset, state->image->size - offset, &inst) :
-        state->decoder->decode32(state->image->bytes + offset, state->image->size - offset, &inst);
+    if (state->decoder == xair_x86_default_decoder()) {
+        status = xair_x86_decode_instruction(
+            state->arch, state->image->bytes + offset,
+            state->image->size - offset, inst_start, &inst);
+    } else {
+        status = state->arch == XAIR_ARCH_X86_64 ?
+            state->decoder->decode64(state->image->bytes + offset, state->image->size - offset, &inst) :
+            state->decoder->decode32(state->image->bytes + offset, state->image->size - offset, &inst);
+    }
     if (status == XAIR_ERR_UNSUPPORTED && inst.length == 0) inst.length = 1;
     if (status != XAIR_OK) {
         if (status != XAIR_ERR_UNSUPPORTED) return status;

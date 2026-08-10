@@ -182,6 +182,12 @@ xair_status xair_binary_view_read(
     uint64_t va,
     void *out_bytes,
     size_t size);
+/* Decode one executable instruction through XAIR's sole production decoder.
+ * The returned record is the canonical boundary shared by CFG and lifting. */
+xair_status xair_decode_instruction(
+    const xair_binary_view *view,
+    uint64_t address,
+    xair_x86_decoded_inst *out_instruction);
 xair_status xair_binary_view_serialize_json(
     const xair_binary_view *view,
     char **out_json,

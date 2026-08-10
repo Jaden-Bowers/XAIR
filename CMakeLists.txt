@@ -14,6 +14,8 @@ else()
 endif()
 option(XAIR_BUILD_ALL "Build xair_cfg and xair_sym from the top-level project" ${XAIR_BUILD_ALL_DEFAULT})
 option(XAIR_USE_ZYDIS "Build the x86 decoder boundary with upstream Zydis" ON)
+option(XAIR_ENABLE_BOOTSTRAP_DECODER
+    "Compile the legacy bootstrap decoder fallback (not for AIRECE production builds)" ON)
 set(XAIR_ZYDIS_RELEASE_VERSION "5.0.0" CACHE STRING
     "Zydis version reported in release metadata")
 set(XAIR_Z3_RELEASE_VERSION "5.0.0" CACHE STRING
@@ -39,10 +41,15 @@ add_library(xair STATIC
     src/xair.c
     src/xair_frontend.c
     src/xair_platform.c
-    src/xair_x86_decode.c
     src/xair_x86_decode_zydis.c
     src/xair_vex.c
 )
+if(XAIR_ENABLE_BOOTSTRAP_DECODER)
+    target_sources(xair PRIVATE src/xair_x86_decode.c)
+    target_compile_definitions(xair PRIVATE XAIR_ENABLE_BOOTSTRAP_DECODER=1)
+else()
+    target_compile_definitions(xair PRIVATE XAIR_ENABLE_BOOTSTRAP_DECODER=0)
+endif()
 
 target_include_directories(xair
     PUBLIC
@@ -110,6 +117,10 @@ if(XAIR_HAVE_ZYDIS_TARGET)
         install(SCRIPT "${XAIR_ZYCORE_BINARY_DIR}/cmake_install.cmake")
     endif()
 else()
+    if(NOT XAIR_ENABLE_BOOTSTRAP_DECODER)
+        message(FATAL_ERROR
+            "XAIR_ENABLE_BOOTSTRAP_DECODER=OFF requires the pinned upstream Zydis target")
+    endif()
     target_compile_definitions(xair PUBLIC XAIR_HAVE_ZYDIS=0)
 endif()
 

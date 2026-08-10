@@ -2822,6 +2822,34 @@ xair_status xair_binary_view_read(
     return XAIR_OK;
 }
 
+xair_status xair_decode_instruction(
+    const xair_binary_view *view,
+    uint64_t address,
+    xair_x86_decoded_inst *out_instruction) {
+    const xair_binary_segment *segment;
+    uint64_t offset;
+    size_t available;
+
+    if (view == NULL || out_instruction == NULL) {
+        return XAIR_ERR_BAD_ARG;
+    }
+    segment = xair_binary_view_find_segment(view, address, XAIR_BINARY_PERM_EXEC);
+    if (segment == NULL || segment->bytes == NULL || address < segment->va) {
+        return XAIR_ERR_RANGE;
+    }
+    offset = address - segment->va;
+    if (offset >= segment->file_size || offset > (uint64_t)SIZE_MAX) {
+        return XAIR_ERR_RANGE;
+    }
+    available = (size_t)(segment->file_size - offset);
+    if (available > XAIR_X86_MAX_INSTRUCTION_LENGTH) {
+        available = XAIR_X86_MAX_INSTRUCTION_LENGTH;
+    }
+    return xair_x86_decode_instruction(
+        view->arch, segment->bytes + (size_t)offset, available, address,
+        out_instruction);
+}
+
 xair_status xair_binary_load_path(const char *path, xair_binary_image *out_image) {
     xair_binary_view view;
     const xair_binary_segment *segment;

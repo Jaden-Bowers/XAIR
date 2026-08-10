@@ -249,6 +249,14 @@ typedef enum {
 #define XAIR_X86_ATTR_REX           (UINT64_C(1) << 6)
 #define XAIR_X86_ATTR_VECTOR_PREFIX (UINT64_C(1) << 7)
 
+#define XAIR_X86_CONTROL_FALLTHROUGH (1u << 0)
+#define XAIR_X86_CONTROL_DIRECT      (1u << 1)
+#define XAIR_X86_CONTROL_INDIRECT    (1u << 2)
+#define XAIR_X86_CONTROL_CONDITIONAL (1u << 3)
+#define XAIR_X86_CONTROL_CALL        (1u << 4)
+#define XAIR_X86_CONTROL_RETURN      (1u << 5)
+#define XAIR_X86_CONTROL_TRAP        (1u << 6)
+
 typedef enum {
     XAIR_X86_DECODE_OK = 0,
     XAIR_X86_DECODE_TRUNCATED,
@@ -279,6 +287,27 @@ typedef struct {
     uint64_t branch_target;
     uint8_t branch_target_valid;
     xair_x86_operand operands[XAIR_X86_MAX_OPERANDS];
+    /* Canonical control-flow and provenance fields populated by the public
+     * XAIR decoder boundary. Decoder backends do not own these values. */
+    uint64_t address;
+    uint64_t fallthrough;
+    uint32_t control_flags;
+    /* Stable raw encoding facts needed by both CFG discovery and lifting. */
+    uint8_t prefix_length;
+    uint8_t opcode_length;
+    uint8_t has_modrm;
+    uint8_t modrm;
+    uint8_t modrm_mod;
+    uint8_t modrm_reg;
+    uint8_t modrm_rm;
+    uint8_t has_sib;
+    uint8_t sib;
+    uint8_t sib_scale;
+    uint8_t sib_index;
+    uint8_t sib_base;
+    uint8_t displacement_size;
+    uint8_t immediate_size;
+    uint8_t rex;
 } xair_x86_decoded_inst;
 
 typedef struct {

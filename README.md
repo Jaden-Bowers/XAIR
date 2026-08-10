@@ -99,9 +99,11 @@ condition consumed by Jcc, SETcc, and CMOVcc.
 
 The x86 lifter consumes a decoder backend interface. By default, builds use the
 local upstream Zydis checkout at `../kb/zydis` when `XAIR_USE_ZYDIS` is enabled.
-The private `x86_stub` decoder remains as a fallback and comparison backend.
-`xair_x86_decode_instruction` is the public full-decoder contract; the CFG mini
-decoder is only a tested metadata sidecar. A decoded mnemonic without exact
+The private `x86_stub` decoder remains as an opt-in fallback and comparison
+backend for compatibility builds. AIRECE sets `XAIR_ENABLE_BOOTSTRAP_DECODER=OFF`.
+`xair_x86_decode_instruction` is the public full-decoder contract consumed by
+both the production lifter and CFG. Legacy CFG decoders are compatibility-only.
+A decoded mnemonic without exact
 semantics becomes an attributed Opaque or Intrinsic operation with known inputs,
 outputs, register/flag masks, memory effects, atomicity, and provenance.
 

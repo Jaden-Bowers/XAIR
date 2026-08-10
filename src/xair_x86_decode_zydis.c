@@ -415,6 +415,40 @@ static xair_status zydis_decode_mode(
         if (inst.mnemonic == XAIR_X86_MNEMONIC_OTHER) inst.mnemonic = XAIR_X86_MNEMONIC_VECTOR;
     }
     inst.attributes = zydis_attributes(&instruction);
+    inst.prefix_length = instruction.raw.prefix_count;
+    switch (instruction.opcode_map) {
+    case ZYDIS_OPCODE_MAP_0F:
+    case ZYDIS_OPCODE_MAP_0F0F:
+        inst.opcode_length = 2u;
+        break;
+    case ZYDIS_OPCODE_MAP_0F38:
+    case ZYDIS_OPCODE_MAP_0F3A:
+        inst.opcode_length = 3u;
+        break;
+    default:
+        inst.opcode_length = 1u;
+        break;
+    }
+    if ((instruction.attributes & ZYDIS_ATTRIB_HAS_MODRM) != 0) {
+        inst.has_modrm = 1u;
+        inst.modrm = bytes[instruction.raw.modrm.offset];
+        inst.modrm_mod = instruction.raw.modrm.mod;
+        inst.modrm_reg = instruction.raw.modrm.reg;
+        inst.modrm_rm = instruction.raw.modrm.rm;
+    }
+    if ((instruction.attributes & ZYDIS_ATTRIB_HAS_SIB) != 0) {
+        inst.has_sib = 1u;
+        inst.sib = bytes[instruction.raw.sib.offset];
+        inst.sib_scale = instruction.raw.sib.scale;
+        inst.sib_index = instruction.raw.sib.index;
+        inst.sib_base = instruction.raw.sib.base;
+    }
+    inst.displacement_size = (uint8_t)(instruction.raw.disp.size / 8u);
+    inst.immediate_size = (uint8_t)(
+        (instruction.raw.imm[0].size + instruction.raw.imm[1].size) / 8u);
+    if ((instruction.attributes & ZYDIS_ATTRIB_HAS_REX) != 0) {
+        inst.rex = bytes[instruction.raw.rex.offset];
+    }
     inst.stack_adjustment = zydis_stack_adjustment(&instruction, operands);
     if (instruction.cpu_flags != NULL) {
         inst.flags_read = instruction.cpu_flags->tested;
@@ -471,6 +505,12 @@ static const xair_x86_decoder_backend xair_x86_zydis_decoder_backend = {
 
 const xair_x86_decoder_backend *xair_x86_zydis_decoder(void) {
     return &xair_x86_zydis_decoder_backend;
+}
+
+#else
+
+const xair_x86_decoder_backend *xair_x86_zydis_decoder(void) {
+    return NULL;
 }
 
 #endif
