@@ -1226,6 +1226,84 @@ static xair_status x86_lift_mov_decoded(
     return x86_write_operand(state, &inst->operands[0], next_pc, value);
 }
 
+static xair_status x86_low_bits(
+    x86_lift_state *state, xair_value_id value, uint16_t bits,
+    const char *name, xair_value_id *out_value) {
+    xair_type type = xair_value_type(state->module, value);
+    if (type.kind != XAIR_TYPE_INT || bits == 0 || bits > type.bits)
+        return XAIR_ERR_UNSUPPORTED;
+    if (bits == type.bits) {
+        *out_value = value;
+        return XAIR_OK;
+    }
+    return xair_build_extract(state->module, state->block, xair_type_i(bits),
+        value, 0, name, out_value);
+}
+
+static xair_status x86_lift_vector_move_decoded(
+    x86_lift_state *state, const xair_x86_decoded_inst *inst,
+    uint64_t next_pc) {
+    const xair_x86_operand *destination;
+    const xair_x86_operand *source;
+    int destination_vector;
+    int source_vector;
+    xair_value_id value;
+    xair_status status;
+    uint16_t bits;
+
+    if (inst->visible_operand_count < 2) return XAIR_ERR_UNSUPPORTED;
+    destination = &inst->operands[0];
+    source = &inst->operands[inst->visible_operand_count >= 3 ? 2 : 1];
+    destination_vector = destination->kind == XAIR_X86_OPERAND_REGISTER &&
+        destination->value.reg.reg_class == XAIR_X86_REG_CLASS_VECTOR;
+    source_vector = source->kind == XAIR_X86_OPERAND_REGISTER &&
+        source->value.reg.reg_class == XAIR_X86_REG_CLASS_VECTOR;
+
+    if (!destination_vector && !source_vector)
+        return x86_lift_mov_decoded(state, inst, next_pc);
+    if (destination->size_bits == 128 && source->size_bits == 128)
+        return x86_lift_mov_decoded(state, inst, next_pc);
+
+    bits = destination_vector ? source->size_bits : destination->size_bits;
+    if (bits != 32 && bits != 64) return XAIR_ERR_UNSUPPORTED;
+    status = x86_read_operand(state, source, next_pc, &value);
+    if (status != XAIR_OK) return status;
+    status = x86_low_bits(state, value, bits, "vector_move_low", &value);
+    if (status != XAIR_OK) return status;
+
+    if (!destination_vector)
+        return x86_write_operand(state, destination, next_pc, value);
+
+    {
+        const char *mnemonic = xair_x86_decoder_mnemonic_name(
+            inst->decoder_mnemonic);
+        const int preserve_upper = source_vector &&
+            (strcmp(mnemonic, "movss") == 0 || strcmp(mnemonic, "movsd") == 0);
+        if (preserve_upper || inst->visible_operand_count >= 3) {
+            const xair_x86_operand *upper_source = inst->visible_operand_count >= 3
+                ? &inst->operands[1] : destination;
+            xair_value_id upper_value;
+            xair_value_id upper;
+            xair_value_id combined;
+            status = x86_read_operand(state, upper_source, next_pc, &upper_value);
+            if (status != XAIR_OK) return status;
+            status = xair_build_extract(state->module, state->block,
+                xair_type_i((uint16_t)(128u - bits)), upper_value, bits,
+                "vector_move_upper", &upper);
+            if (status != XAIR_OK) return status;
+            status = xair_build_binary(state->module, state->block,
+                XAIR_OP_CONCAT, xair_type_i(128), upper, value,
+                "vector_move", &combined);
+            if (status != XAIR_OK) return status;
+            value = combined;
+        } else {
+            status = x86_resize_value(state, value, bits, 128, 0, &value);
+            if (status != XAIR_OK) return status;
+        }
+    }
+    return x86_write_operand(state, destination, next_pc, value);
+}
+
 static xair_status x86_lift_xchg_decoded(
     x86_lift_state *state, const xair_x86_decoded_inst *inst, uint64_t next_pc) {
     xair_value_id lhs, rhs;
@@ -2198,9 +2276,11 @@ static xair_status x86_lift_one(x86_lift_state *state, int *out_done) {
     case XAIR_X86_MNEMONIC_VECTOR_MOVE:
         if (x86_has_wide_vector_operand(&inst)) {
             status = x86_emit_opaque_instruction(state, &inst);
-        } else status = inst.visible_operand_count >= 2 && inst.operands[0].size_bits == 128 &&
-            inst.operands[1].size_bits == 128 ? x86_lift_mov_decoded(state, &inst, next_pc) :
-            x86_emit_modeled_instruction(state, &inst, 1);
+        } else {
+            status = x86_lift_vector_move_decoded(state, &inst, next_pc);
+            if (status == XAIR_ERR_UNSUPPORTED)
+                status = x86_emit_modeled_instruction(state, &inst, 1);
+        }
         break;
     case XAIR_X86_MNEMONIC_VECTOR_XOR:
         if (x86_has_wide_vector_operand(&inst)) status = x86_emit_opaque_instruction(state, &inst);

@@ -350,6 +350,36 @@ static void test_lift_zydis_decoder_explicit_if_available(void) {
 #endif
 }
 
+static void test_common_vector_move_forms_are_exact(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t forms[][6] = {
+        {0x66, 0x0f, 0x6e, 0xc0, 0xc3, 0x00}, /* movd xmm0,eax */
+        {0x66, 0x0f, 0x7e, 0xc0, 0xc3, 0x00}, /* movd eax,xmm0 */
+        {0x66, 0x0f, 0x6f, 0xc1, 0xc3, 0x00}, /* movdqa xmm0,xmm1 */
+        {0xf3, 0x0f, 0x10, 0xc1, 0xc3, 0x00}  /* movss xmm0,xmm1 */
+    };
+    size_t index;
+    for (index = 0; index < sizeof(forms) / sizeof(forms[0]); ++index) {
+        xair_image image;
+        xair_lift_options options;
+        xair_lift_result lift;
+        xair_module *module = NULL;
+        require_ok(xair_image_init(&image, forms[index], 5, 0x8800));
+        memset(&options, 0, sizeof(options));
+        options.arch = XAIR_ARCH_X86_64;
+        options.address = 0x8800;
+        options.max_instructions = 4;
+        options.decoder = xair_x86_zydis_decoder();
+        require_ok(xair_module_create(&module));
+        require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+        assert(lift.end_kind == XAIR_LIFT_END_RETURN);
+        assert(lift.instructions == 2);
+        assert(lift.opaque_instruction_count == 0);
+        xair_module_destroy(module);
+    }
+#endif
+}
+
 static void test_lift_jz_metadata_and_condition(void) {
     static const uint8_t bytes[] = {
         0x48, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1653,6 +1683,7 @@ int main(void) {
     test_lift_mov_add_ret_executes();
     test_ret_exposes_abi_return_registers();
     test_lift_zydis_decoder_explicit_if_available();
+    test_common_vector_move_forms_are_exact();
     test_lift_jz_metadata_and_condition();
     test_lift_rip_relative_load_executes();
     test_lift_direct_jump_metadata();
