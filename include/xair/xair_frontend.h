@@ -391,6 +391,9 @@ const char *xair_arch_name(xair_arch arch);
 const char *xair_lift_end_kind_name(xair_lift_end_kind kind);
 const char *xair_x86_reg_name(xair_x86_reg reg);
 const char *xair_x86_mnemonic_name(xair_x86_mnemonic mnemonic);
+/* Human-readable name for the canonical decoder's native mnemonic id. The
+ * returned storage is static and owned by the decoder backend. */
+const char *xair_x86_decoder_mnemonic_name(uint32_t decoder_mnemonic);
 const char *xair_x86_condition_name(xair_x86_condition condition);
 const xair_x86_decoder_backend *xair_x86_default_decoder(void);
 const xair_x86_decoder_backend *xair_x86_zydis_decoder(void);

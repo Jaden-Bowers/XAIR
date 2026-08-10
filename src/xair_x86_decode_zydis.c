@@ -514,3 +514,13 @@ const xair_x86_decoder_backend *xair_x86_zydis_decoder(void) {
 }
 
 #endif
+
+const char *xair_x86_decoder_mnemonic_name(uint32_t decoder_mnemonic) {
+#if XAIR_HAVE_ZYDIS
+    const char *name = ZydisMnemonicGetString((ZydisMnemonic)decoder_mnemonic);
+    return name != NULL ? name : "unknown";
+#else
+    (void)decoder_mnemonic;
+    return "unknown";
+#endif
+}
