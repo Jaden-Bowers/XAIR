@@ -1810,6 +1810,16 @@ xair_status xair_build_call(xair_module *module, xair_block_id block,
     return xair_build_op_v3(module, block, &spec, out_results);
 }
 
+xair_status xair_block_reopen(xair_module *module, xair_block_id block) {
+    xair_term_rec *term;
+    if (module == NULL || module->frozen || !valid_block(module, block)) return XAIR_ERR_BAD_ARG;
+    term = &module->blocks[block].term;
+    memset(term, 0, sizeof(*term));
+    term->kind = XAIR_TERM_NONE;
+    term->condition = term->true_target = term->false_target = XAIR_INVALID_ID;
+    return XAIR_OK;
+}
+
 static xair_status set_term(xair_module *module, xair_block_id block, const xair_term_rec *term) {
     xair_status status;
     xair_term_rec copy;

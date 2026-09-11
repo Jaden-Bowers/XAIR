@@ -620,6 +620,10 @@ xair_status xair_set_jump(
     const xair_value_id *args,
     size_t arg_count);
 
+/* Reopen an unfrozen builder block for CFG stitching; instructions/values
+ * remain unchanged. The caller must install a new terminator before use. */
+xair_status xair_block_reopen(xair_module *module, xair_block_id block);
+
 xair_status xair_set_cbranch(
     xair_module *module,
     xair_block_id block,
