@@ -1,4 +1,6 @@
 #include "horn_program.hpp"
+#include "memory.hpp"
+#include "recurrence.hpp"
 
 #include <chrono>
 #include <set>
@@ -34,7 +36,8 @@ struct Expand {
     }
 
     static void match(const Slot &a, const Slot &b) {
-        check(a.bits == b.bits && a.sign == b.sign);
+        check(a.bits == b.bits && a.sign == b.sign && a.pointer == b.pointer && a.count == 1 &&
+              b.count == 1);
     }
 
     Id body(const Function &f, Id resume = none, Id result = none) {
@@ -44,9 +47,9 @@ struct Expand {
         Id base = static_cast<Id>(out.slots.size());
         check(f.slots.size() <= 4096 - base);
         for (auto &s : f.slots) {
-            check(!s.pointer && s.count == 1 && s.bits > 0 && s.bits <= 64);
+            check(s.count && s.bits > 0 && s.bits <= 64);
             // Names can be large and are unnecessary in the expanded IR.
-            out.slots.push_back({"", s.bits, s.sign});
+            out.slots.push_back({"", s.bits, s.sign, s.count, s.pointer});
         }
         auto slot = [&](Id id) {
             check(id == none || id < f.slots.size());
@@ -78,13 +81,38 @@ struct Expand {
                     i.op = Op::nop;
                 } else {
                     // Read even ignored returns to preserve undefined reads.
+                    check(!out.slots.at(i.a).pointer);
                     i.op = Op::copy;
                     i.dst = result == none ? i.a : result;
                     match(out.slots.at(i.a), out.slots.at(i.dst));
                 }
             }
             if (i.op == Op::call) {
-                auto &callee = program.functions.at(src.name);
+                auto &original = program.functions.at(src.name);
+                Function reduced;
+                if (auto relation = recurrence(original)) {
+                    reduced.params = 1;
+                    reduced.slots.resize(5, original.slots[0]);
+                    reduced.code.resize(5);
+                    auto &c = reduced.code;
+                    c[0].op = Op::constant;
+                    c[0].dst = 1;
+                    c[0].imm = relation->step;
+                    c[1].op = Op::mul;
+                    c[1].dst = 2;
+                    c[1].a = 0;
+                    c[1].b = 1;
+                    c[2].op = Op::constant;
+                    c[2].dst = 3;
+                    c[2].imm = relation->base;
+                    c[3].op = Op::add;
+                    c[3].dst = 4;
+                    c[3].a = 2;
+                    c[3].b = 3;
+                    c[4].op = Op::ret;
+                    c[4].a = 4;
+                }
+                const auto &callee = reduced.code.empty() ? original : reduced;
                 check(src.args.size() == callee.params && callee.params <= callee.slots.size());
                 Id child = static_cast<Id>(out.slots.size());
                 check(callee.slots.size() <= 4096 - child);
@@ -127,6 +155,7 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
         Expand e{program, goal, Clock::now() + std::chrono::milliseconds(timeout_ms), {}, {}};
         e.out.params = f.params;
         e.out.entry = e.body(f);
+        specialize_memory(e.out, e.goal);
         return horn(e.out, e.goal, {}, e.remaining());
     } catch (const std::exception &ex) {
         return {Answer::unknown, ex.what(), {}, {}};

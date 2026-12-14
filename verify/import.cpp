@@ -1,4 +1,6 @@
 #include "ir.hpp"
+#include "store.hpp"
+#include <deque>
 
 #include <algorithm>
 #include <charconv>
@@ -40,8 +42,7 @@ Id indexOf(size_t n) {
     return static_cast<Id>(n);
 }
 
-// The graph is parsed in situ. The index borrows strings from the single
-// input buffer. Only the demanded transitive closure is lowered to IR.
+// Views borrow from the immutable records loaded for the requested closure.
 struct Node {
     Text id, kind, op;
     const Json *json;
@@ -63,58 +64,61 @@ struct Node {
 };
 
 struct Graph {
+    const Store &store;
+    mutable rapidjson::MemoryPoolAllocator<> arena;
+    mutable std::deque<rapidjson::Document> records;
+    mutable std::unordered_map<Text, Node> nodes;
+    const Json &parse(const std::string &s) const {
+        auto &d = records.emplace_back(&arena);
+        d.Parse<rapidjson::kParseIterativeFlag | rapidjson::kParseValidateEncodingFlag>(s.data(),
+                                                                                        s.size());
+        need(!d.HasParseError() && d.IsObject(), "bad indexed record");
+        return d;
+    }
     const Json &units;
-    std::unordered_map<Text, Node> nodes;
-    std::unordered_map<Text, std::vector<Text>> symbols;
     std::vector<Text> pending;
     std::unordered_map<Text, std::string> names;
     Program result;
-
-    explicit Graph(const Json &root, const std::string &entry)
-        : units(get(get(root, "metadata"), "units")) {
+    explicit Graph(const Store &db, const std::string &entry)
+        : store(db),
+          units(get(get(parse(store.rows("SELECT data FROM meta").at(0)), "metadata"), "units")) {
+        auto &root = records.front();
         auto frontend = str(get(root, "metadata"), "frontend");
         need(number(root, "version") == 1 && (frontend == "clang-ast" || frontend == "clang-ast-cfg") &&
-                 units.IsObject() && get(root, "nodes").IsArray() && get(root, "edges").IsArray(),
-             "expected normalized XAIR v1 Clang source export");
-        nodes.reserve(get(root, "nodes").Size());
-        Text start;
-        for (auto &v : get(root, "nodes").GetArray()) {
-            Text id = str(v, "id"), kind = str(v, "kind");
-            need(!id.empty() && id.find('\0') == Text::npos && !kind.empty() &&
-                     nodes.emplace(id, Node{id, kind, str(v, "opcode"), &v, {}, {}}).second,
-                 "missing or duplicated node ID");
-            if (kind != "function")
-                continue;
-            symbols[str(v, "symbol")].push_back(id);
-            if (entry == id || entry == str(v, "name") || entry == str(v, "symbol")) {
-                need(start.empty(), "ambiguous entry");
-                start = id;
-            }
-        }
-        need(!entry.empty() && !start.empty(), "entry not found");
-        for (auto &e : get(root, "edges").GetArray()) {
-            if (str(e, "status") == "inferred")
-                continue;
-            auto src = nodes.find(str(e, "src")), dst = nodes.find(str(e, "dst"));
-            need(src != nodes.end() && dst != nodes.end(), "edge with invalid endpoint");
-            src->second.out.push_back(&e);
-            dst->second.in.push_back(&e);
-        }
+                 units.IsObject(),
+             "invalid source export");
+        auto ids = store.rows("SELECT id FROM f WHERE id=?1 OR name=?1 OR symbol=?1", entry);
+        need(!entry.empty() && ids.size() == 1, "missing or ambiguous entry");
+        auto start = node(ids.front()).id;
         names.emplace(start, entry);
         pending.push_back(start);
     }
     const Node &node(Text id) const {
         auto it = nodes.find(id);
-        need(it != nodes.end(), "missing node");
-        return it->second;
+        if (it != nodes.end())
+            return it->second;
+        auto row = store.rows("SELECT data FROM n WHERE id=?", id);
+        need(row.size() == 1, "missing node");
+        auto &v = parse(row.front());
+        auto key = str(v, "id");
+        need(key == id, "index mismatch");
+        Node x{key, str(v, "kind"), str(v, "opcode"), &v, {}, {}};
+        if (x.kind != "type") {
+            if (x.kind != "function")
+                for (auto &e : store.rows("SELECT data FROM e WHERE dst=? ORDER BY rowid", id))
+                    x.in.push_back(&parse(e));
+            for (auto &e : store.rows("SELECT data FROM e WHERE src=? ORDER BY rowid", id))
+                x.out.push_back(&parse(e));
+        }
+        return nodes.emplace(key, std::move(x)).first->second;
     }
     std::string demand(const Node &source) {
         auto symbol = source.attr("symbol");
-        auto it = symbols.find(symbol);
-        need(!symbol.empty() && it != symbols.end(), "missing callee");
+        need(!symbol.empty(), "missing callee");
         Text pick;
-        for (Text dst : it->second) {
-            auto &f = node(dst);
+        for (auto &candidate : store.rows("SELECT id FROM f WHERE symbol=?", symbol)) {
+            auto &f = node(candidate);
+            Text dst = f.id;
             if (f.attr("linkage") == "internal" && unit(dst) != unit(source.id))
                 continue;
             need(pick.empty(), "ambiguous callee");
@@ -629,20 +633,11 @@ struct Lower {
 } // namespace
 
 Program from_json(const std::string &path, const std::string &entry) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    need(bool(file), "cannot open source graph");
-    auto size = file.tellg();
-    need(size > 0 && static_cast<uint64_t>(size) < UINT32_MAX, "invalid graph size");
-    std::vector<char> buffer(static_cast<size_t>(size) + 1);
-    file.seekg(0);
-    need(bool(file.read(buffer.data(), size)) &&
-             std::find(buffer.begin(), buffer.end() - 1, '\0') == buffer.end() - 1,
-         "invalid graph data");
-    rapidjson::Document doc;
-    doc.ParseInsitu<rapidjson::kParseIterativeFlag | rapidjson::kParseValidateEncodingFlag>(
-        buffer.data());
-    need(!doc.HasParseError(), "malformed JSON");
-    Graph g(doc, entry);
+    bool indexed = path.size() >= 4 && path.substr(path.size() - 4) == ".xvg";
+    Store db(indexed ? path : "", !indexed);
+    if (!indexed)
+        db.build(path);
+    Graph g(db, entry);
     for (size_t i = 0; i < g.pending.size(); ++i) {
         auto f = Lower(g, g.pending[i]).run();
         auto name = f.name;

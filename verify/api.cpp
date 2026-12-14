@@ -323,10 +323,6 @@ void Run::check() {
         s.reason = "input enumeration budget";
 }
 } // namespace xv
-struct xair_verify_session {
-    xv::Session session;
-    xair_verify_session(xv::Program p, const xv_config &cfg) : session(std::move(p), cfg) {}
-};
 extern "C" xair_verify_session *xair_verify_open(const xv_config *cfg, char *err, size_t n) {
     using namespace xv;
     try {

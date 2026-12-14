@@ -4,7 +4,9 @@
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Attr.h>
 #include <clang/AST/DeclCXX.h>
+#include <clang/AST/DeclTemplate.h>
 #include <clang/AST/ExprCXX.h>
+#include <clang/Basic/SourceManager.h>
 #include <clang/Basic/TargetInfo.h>
 #include <clang/Basic/Version.h>
 #include <clang/Frontend/ASTUnit.h>
@@ -37,6 +39,13 @@ struct Units {
             if (auto *fd = dyn_cast<FunctionDecl>(d)) {
                 if (fd->doesThisDeclarationHaveABody() && !fd->isDependentContext())
                     definitions[fd->getQualifiedNameAsString()].push_back(fd);
+            } else if (auto *templ = dyn_cast<FunctionTemplateDecl>(d)) {
+                for (auto *fd : templ->specializations())
+                    if (fd->doesThisDeclarationHaveABody() && !fd->isDependentContext())
+                        definitions[fd->getQualifiedNameAsString()].push_back(fd);
+            } else if (auto *record = dyn_cast<CXXRecordDecl>(d)) {
+                if (record->isThisDeclarationADefinition() && !record->isDependentContext())
+                    collect(record);
             } else if (isa<NamespaceDecl>(d) || isa<LinkageSpecDecl>(d)) {
                 collect(cast<DeclContext>(d));
             }
@@ -49,11 +58,12 @@ struct Units {
         return it->second.front();
     }
     static void checkCallable(const FunctionDecl *fd) {
-        if (isa<CXXMethodDecl>(fd) || fd->isVariadic() || fd->isNoReturn() || fd->isWeak() ||
-            fd->isTemplated() || fd->isInvalidDecl() || fd->hasAttr<NonNullAttr>() ||
-            fd->hasAttr<ReturnsNonNullAttr>() || fd->hasAttr<NakedAttr>() ||
-            fd->hasAttr<TargetClonesAttr>() || fd->hasAttr<AsmLabelAttr>() || fd->hasAttr<IFuncAttr>() ||
-            fd->hasAttr<AliasAttr>() || fd->hasAttr<ReturnsTwiceAttr>() ||
+        auto *method = dyn_cast<CXXMethodDecl>(fd);
+        if ((method && !method->isStatic()) || fd->isVariadic() || fd->isNoReturn() || fd->isWeak() ||
+            (fd->isTemplated() && !fd->isFunctionTemplateSpecialization()) || fd->isDependentContext() ||
+            fd->isInvalidDecl() || fd->hasAttr<NonNullAttr>() || fd->hasAttr<ReturnsNonNullAttr>() ||
+            fd->hasAttr<NakedAttr>() || fd->hasAttr<TargetClonesAttr>() || fd->hasAttr<AsmLabelAttr>() ||
+            fd->hasAttr<IFuncAttr>() || fd->hasAttr<AliasAttr>() || fd->hasAttr<ReturnsTwiceAttr>() ||
             fd->hasAttr<AssumeAlignedAttr>() || fd->hasAttr<PureAttr>() || fd->hasAttr<ConstAttr>())
             reject("unsupported call " + fd->getQualifiedNameAsString());
     }
@@ -81,6 +91,7 @@ class Lower {
     ASTContext &ctx;
     Function f;
     std::map<const ValueDecl *, Id> locals;
+    std::map<std::pair<const ValueDecl *, const ValueDecl *>, Id> fields;
     std::set<Id> objects;
     std::set<std::string> names;
     std::vector<Id> live;
@@ -173,6 +184,15 @@ class Lower {
         scalar(e->getType());
         if (auto *r = dyn_cast<DeclRefExpr>(e))
             return {local(r), none};
+        if (auto *member = dyn_cast<MemberExpr>(e); member && !member->isArrow()) {
+            auto *base = dyn_cast<DeclRefExpr>(member->getBase()->IgnoreParens());
+            if (base) {
+                auto it = fields.find({base->getDecl(), member->getMemberDecl()});
+                if (it != fields.end())
+                    return {it->second, none};
+            }
+            reject("unsupported aggregate access");
+        }
         if (auto *u = dyn_cast<UnaryOperator>(e); u && u->getOpcode() == UO_Deref)
             return {none, eval(u->getSubExpr())};
         if (auto *sub = dyn_cast<ArraySubscriptExpr>(e)) {
@@ -307,6 +327,16 @@ class Lower {
             if (!c->getType()->isPointerType() || !e->getType()->isPointerType())
                 reject("non-pointer bitcast");
             QualType target = c->getType()->getPointeeType(), source = e->getType()->getPointeeType();
+            // C headers commonly spell NULL as ((void *)0). It carries no
+            // object type. Keep non-null void* conversions conservative.
+            if (source->isVoidType() && !e->HasSideEffects(ctx) &&
+                e->isNullPointerConstant(ctx, Expr::NPC_NeverValueDependent))
+                return result(scalar(c->getType()), Op::constant);
+            if (target->isVoidType() && source->isObjectType()) {
+                scalar(c->getType());
+                scalar(e->getType());
+                return eval(e, effects);
+            }
             if (!target->isCharType() || !source->isIntegerType() || source->isBooleanType())
                 reject("unsupported pointer view");
             scalar(source);
@@ -400,6 +430,8 @@ class Lower {
             }
             auto *arg = u->getSubExpr();
             if (u->getOpcode() == UO_AddrOf) {
+                if (isa<MemberExpr>(arg->IgnoreParens()))
+                    reject("escaping aggregate field");
                 if (arg->getType()->isFunctionType())
                     return eval(arg);
                 Place p = locate(arg);
@@ -506,11 +538,52 @@ class Lower {
         QualType t = decl->getType();
         auto *arr = ctx.getAsConstantArrayType(t);
         QualType elem = arr ? arr->getElementType() : t;
-        Slot s = scalar(elem);
         if ((!parameter && !decl->hasLocalStorage()) || decl->hasAttr<CleanupAttr>() ||
             decl->hasAttr<NonNullAttr>() || decl->hasAttr<PassObjectSizeAttr>() ||
             decl->isInvalidDecl() || t->isVariablyModifiedType())
             reject("unsupported storage");
+        // A local reference directly bound to an existing integer object
+        // shares its slot and never owns an independent lifetime.
+        if (!parameter && t->isLValueReferenceType() && t->getPointeeType()->isIntegerType() &&
+            decl->hasInit()) {
+            auto *ref = dyn_cast<DeclRefExpr>(decl->getInit()->IgnoreParens());
+            if (!ref || !ctx.hasSameUnqualifiedType(ref->getType(), t->getPointeeType()))
+                reject("unsupported reference binding");
+            scalar(t->getPointeeType());
+            locals.emplace(decl, local(ref));
+            return;
+        }
+        // Scalar replacement is exact only for nonescaping local records.
+        // No layout, padding, user code or overlapping lifetimes are inferred.
+        if (auto *record = t->getAsCXXRecordDecl(); record && !parameter) {
+            auto *init = dyn_cast_or_null<InitListExpr>(decl->getInit());
+            if (!record->isAggregate() || !record->isTrivial() || record->isUnion() ||
+                record->getNumBases() || t.isVolatileQualified() || !init || init->hasArrayFiller())
+                reject("unsupported aggregate initialization");
+            unsigned index = 0;
+            for (auto *field : record->fields()) {
+                if (field->isBitField() || field->hasAttr<NoUniqueAddressAttr>() ||
+                    field->getName().empty() || !field->getType()->isIntegerType() ||
+                    index >= init->getNumInits())
+                    reject("unsupported aggregate field");
+                Slot s = scalar(field->getType());
+                s.name = decl->getNameAsString() + "." + field->getNameAsString();
+                Id id = add(s);
+                fields.emplace(std::make_pair(decl, field), id);
+                objects.insert(id);
+                live.push_back(id);
+                emit(Op::begin, none, id);
+                auto *value = init->getInit(index++);
+                if (isa<ImplicitValueInitExpr>(value))
+                    emit(Op::constant, id);
+                else
+                    emit(Op::copy, id, convert(eval(value), s));
+            }
+            if (index != init->getNumInits())
+                reject("unsupported aggregate shape");
+            return;
+        }
+        Slot s = scalar(elem);
         s.name = decl->getNameAsString();
         if (arr) {
             auto count = arr->getSize().getLimitedValue(4097);
@@ -766,8 +839,7 @@ std::vector<std::string> checkedFlags(const std::vector<std::string> &flags) {
 }
 } // namespace
 
-Program from_clang(const std::vector<std::string> &paths, const std::string &entry,
-                   const std::vector<std::string> &flags) {
+static Units parse_units(const std::vector<std::string> &paths, const std::vector<std::string> &flags) {
     if (paths.empty() || paths.size() > 128)
         reject("translation unit limit");
     Units units;
@@ -804,6 +876,10 @@ Program from_clang(const std::vector<std::string> &paths, const std::string &ent
         units.collect(ctx.getTranslationUnitDecl());
         units.trees.push_back(std::move(tree));
     }
+    return units;
+}
+static Program lower_entry(Units &units, const std::string &entry) {
+    units.pending.clear();
     Program p;
     p.abi = units.abi;
     units.request(units.unique(entry));
@@ -827,6 +903,24 @@ Program from_clang(const std::vector<std::string> &paths, const std::string &ent
     return p;
 }
 
+Program from_clang(const std::vector<std::string> &paths, const std::string &entry,
+                   const std::vector<std::string> &flags) {
+    auto units = parse_units(paths, flags);
+    return lower_entry(units, entry);
+}
+void each_source(const std::string &path, const std::vector<std::string> &flags,
+                 const std::function<void(const std::string &, const LoadEntry &)> &visit) {
+    auto units = parse_units({path}, flags);
+    auto &sm = units.trees.front()->getSourceManager();
+    for (auto &[name, defs] : units.definitions) {
+        for (auto *fd : defs) {
+            if (!sm.isWrittenInMainFile(sm.getExpansionLoc(fd->getLocation())))
+                continue;
+            visit(name, [&](const std::string &key) { return lower_entry(units, key); });
+            break;
+        }
+    }
+}
 Program from_clang(const std::string &path, const std::string &entry,
                    const std::vector<std::string> &flags) {
     return from_clang(std::vector<std::string>{path}, entry, flags);

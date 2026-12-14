@@ -64,3 +64,34 @@ mark:
     n += 2;
     return n;
 }
+unsigned present(unsigned n) {
+    unsigned *p = &n;
+    return n + (p != (void *)0);
+}
+unsigned indexed(unsigned n) {
+    unsigned a[2] = {4, 6};
+    unsigned *p = &a[n & 1u];
+    set(p, n);
+    return a[1];
+}
+unsigned series(unsigned n) {
+    if (n == 0u)
+        return 5u;
+    return series(n - 1u) + 6u;
+}
+unsigned total(unsigned n) {
+    return series(n);
+}
+unsigned nonlinear(unsigned n) {
+    if (n == 0u)
+        return 5u;
+    return nonlinear(n - 1u) + n;
+}
+unsigned fallback(unsigned n) {
+    return nonlinear(n);
+}
+unsigned select_element(unsigned i, unsigned v) {
+    unsigned data[2] = {11, 19};
+    data[i] = v;
+    return data[0];
+}

@@ -1,0 +1,76 @@
+#include "engine.hpp"
+#include "store.hpp"
+#include "xair_verify.h"
+#include <chrono>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <sstream>
+using namespace std;
+int main(int argc, char **argv) try {
+    if (argc == 4 && string(argv[1]) == "pack") {
+        filesystem::path target = argv[3];
+        if (target.extension() != ".xvg" || filesystem::exists(target))
+            throw runtime_error("choose a new .xvg snapshot");
+        xv::Store db(argv[3], true);
+        db.build(argv[2]);
+        return 0;
+    }
+    if (argc < 3)
+        throw runtime_error("usage: xair_graph pack source.json snapshot.xvg | bench snapshot.xvg | "
+                            "source file [flags...]");
+    const char *path = argv[2];
+    auto measure = [&](const string &id, const xv::LoadEntry &load) {
+        auto start = chrono::steady_clock::now();
+        xv_config cfg{};
+        cfg.entry = id.c_str();
+        unique_ptr<xair_verify_session> session;
+        string status = "import", why, pc = "-";
+        try {
+            session = make_unique<xair_verify_session>(load(id), cfg);
+        } catch (const exception &e) {
+            why = e.what();
+        }
+        xv_result r{};
+        if (session) {
+            status = "skip";
+            why = "no scalar return";
+            auto &fn = session->session.fn;
+            for (size_t pos = 0; pos < fn.code.size(); ++pos) {
+                auto &i = fn.code[pos];
+                if (i.op != xv::Op::ret || i.a == xv::none)
+                    continue;
+                pc = "#" + to_string(pos);
+                xv_request q{};
+                q.target = {pc.c_str(), "$result", XV_EQ, 0};
+                q.timeout_ms = 1000;
+                q.max_cases = 256;
+                r = xair_verify_check(session.get(), &q);
+                status = r.verdict == XV_REACHABLE     ? "reachable"
+                         : r.verdict == XV_UNREACHABLE ? "unreachable"
+                                                       : "unknown";
+                why = r.reason;
+                break;
+            }
+        }
+        for (auto &c : why)
+            if (c == '\t' || c == '\n' || c == '\r')
+                c = ' ';
+        auto elapsed =
+            chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - start).count();
+        cout << filesystem::path(path).stem().string() << '\t' << id << '\t' << pc << '\t' << status
+             << '\t' << elapsed << '\t' << r.solver_us << '\t' << r.replay_us << '\t' << r.ir_bytes
+             << '\t' << why << '\n';
+    };
+    if (string(argv[1]) == "source")
+        xv::each_source(path, vector<string>(argv + 3, argv + argc), measure);
+    else if (string(argv[1]) == "bench" && argc == 3) {
+        xv::Store db(path, false);
+        for (auto &id : db.rows("SELECT id FROM f ORDER BY id"))
+            measure(id, [&](const string &entry) { return xv::from_json(path, entry); });
+    } else
+        throw runtime_error("invalid benchmark arguments");
+} catch (const exception &e) {
+    cerr << e.what() << '\n';
+    return 1;
+}

@@ -74,3 +74,7 @@ bool replay(Run &, const std::vector<Word> &);
 Answer scalar(const Function &, const Goal &, unsigned timeout_ms);
 std::string digest(const std::string &);
 } // namespace xv
+struct xair_verify_session {
+    xv::Session session;
+    xair_verify_session(xv::Program p, const xv_config &cfg) : session(std::move(p), cfg) {}
+};

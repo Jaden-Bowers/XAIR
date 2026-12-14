@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -85,6 +86,10 @@ Program from_clang(const std::string &path, const std::string &entry,
 Program from_clang(const std::vector<std::string> &paths, const std::string &entry,
                    const std::vector<std::string> &flags);
 Program from_json(const std::string &path, const std::string &entry);
+// Consume each entry synchronously, sharing a single parsed translation unit.
+using LoadEntry = std::function<Program(const std::string &)>;
+void each_source(const std::string &, const std::vector<std::string> &,
+                 const std::function<void(const std::string &, const LoadEntry &)> &);
 struct Range {
     Id slot;
     Word lo, hi;

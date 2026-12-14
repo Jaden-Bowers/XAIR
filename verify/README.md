@@ -4,6 +4,8 @@ This optional C++17 library accepts a fixed problem from a client and checks can
 
 ## Build and try it
 
+Install SQLite 3 development files alongside the dependencies below. The verifier uses SQLite for indexed source snapshots. See the [full benchmark](benchmark.md) for the population, failures and memory costs.
+
 Use the top-level build with LLVM and Clang 21.1 development files, RapidJSON headers, and the normal XAIR dependencies. The tested target is little-endian x86-64 Ubuntu under WSL with GCC or Clang and Z3 5.0.0. Integer replay uses the compiler's 128-bit integer extension. Set XAIR_VERIFY_JSON to the directory containing rapidjson/document.h when it is outside the include search path.
 
 ```sh
@@ -38,9 +40,20 @@ For embedding, link the in-tree CMake target XAIR::verify. Zero-initialize xv_co
 
 The semantics cover a sequential, fixed-width integer subset, local objects and arrays, casts and promotions, byte views on little-endian integers, branches, loops, direct calls and selected resolved function pointers. A signed overflow encountered during replay stops that execution. Entry parameters must be scalar integers. Conservative rejection includes ambiguous symbols, many global and external effects, variadic calls, nontrivial C++ lifetime behavior and unsupported evaluation orders. Use trusted normalized graphs matching this ABI and trusted project build inputs. Treat verdicts as scoped to the selected frontend's lowered semantics.
 
-Direct import accepts up to 128 translation units sharing flags, 32 MiB of main files and 512 MiB of accounted AST storage. Lowering follows reachable dependencies. ASTs coexist during import and the v1 reader parses and indexes the complete JSON document. The default 64 MiB IR estimate is checked after lowering. These checks do not cap transient parsing memory. There is no compilation database driver or on-disk paging of the source graph in this target.
+Direct import accepts up to 128 translation units sharing flags, 32 MiB of main files and 512 MiB of accounted AST storage. Lowering follows reachable dependencies. ASTs coexist during import. The default 64 MiB IR estimate is checked after lowering. These checks do not cap transient parsing memory. Supply flags explicitly.
 
-Horn search expands acyclic direct scalar calls up to 64 levels, 16,384 instructions and 4,096 slots. Pointer effects, indirect calls and recursion use replay. The recursive cache stores exact completed pure calls for specific inputs, including mutually dependent calls. It cannot infer a general recursive invariant. Replay caps depth at 128, frame accounting at 16 MiB and the outer trace at 65,536 operations. Default query limits are 3,000 ms, 1,000,000 replay steps and 256 enumeration cases. --timeout, --steps and --cases control these separately. Solver witnesses and cache checks are additional replay attempts.
+The v1 importer streams each node and edge into a temporary SQLite database. For repeated queries, build a persistent snapshot once. Pass the resulting .xvg file with --graph or set graph_json in the C configuration. Each read uses a 4 MiB SQLite page cache target, loads metadata and fetches incident edges and records for the requested closure. The decoded closure and large individual records can exceed the page cache. Treat snapshots as immutable and trusted. Repack to a new filename when exports change. Raw JSON mode rebuilds the temporary index on every open.
+
+```sh
+build/verify/xair_graph pack verify/tests/graph.json loop.xvg
+build/verify/xair_check loop.xvg loop e8ab9fc68fc1b19e7d88.9 x eq 6 --graph --input n 0 1
+build/verify/xair_graph bench loop.xvg
+build/verify/xair_graph source verify/tests/clang_cpp.cpp -std=c++17
+```
+
+Horn search expands direct calls up to 64 levels, 16,384 instructions and 4,096 slots. Straight-line pointer regions can share scalar cells across aliases and direct calls. Symbolic array indices require a proven unsigned upper bound from the input domain or a bit mask and at most 64 elements. Unsupported aliasing, branches in pointer regions and indirect calls fall back to replay. The direct Clang path additionally handles unambiguous instantiated function templates, static methods, simple integer references and nonescaping trivial local aggregates with integer fields. Object layout, virtual dispatch and nontrivial destructors remain outside this subset.
+
+For unsigned single-input functions the [recurrence checker](recurrence.hpp) recognizes a constant zero case and a single recursive step f(n−1)+k. It checks both arms and uses the exact modular expression base+k*n for nested calls in Horn search and larger replay inputs. The entry frame retains its observable operations. Other recursion retains exact-input memoization and depth limits. Replay caps depth at 128, frame accounting at 16 MiB and the outer trace at 65,536 operations. Default query limits are 3,000 ms, 1,000,000 replay steps and 256 enumeration cases. --timeout, --steps and --cases control these separately. Solver witnesses and cache checks are additional replay attempts.
 
 A process allows four concurrent solver calls through the API. The local symbolic context has a 256 MiB budget. Horn search limits relations, terms, time and solver work. There is no hard in-process Z3 memory cap. Linux --isolate puts import and all repeats in one worker with a 2 GiB address-space limit and a 30-second alarm. Timeouts within the library are cooperative. A worker killed by the supervisor gives no definite result for the unfinished query.
 
@@ -48,7 +61,7 @@ A process allows four concurrent solver calls through the API. The local symboli
 
 The session retains up to 4,096 pure value summaries and 16 checked exclusions. A private --cache directory stores records up to 256 KiB each. Manage overall disk usage externally. SHA-256 covers the semantic version, ABI and all lowered dependencies including callee bodies. The query key also includes position, operand, comparison and all input ranges. A changed helper invalidates the caller when reopened. Disk witnesses are replayed and user invariants are checked again. Other disk exclusions are audit records only. Supplied evidence always receives its own check. Pure summaries and fast exclusion reuse are session-local.
 
-## Measurements on 14 December 2026
+## Earlier measurements at 4f5af5b
 
 Release build under WSL. All 35 integrated tests passed. The new API suite compared every byte input with a separately compiled C loop and checked a wrong result for each. Tests also cover later loop visits, malformed traces, invalid invariants, C and C++ inputs, helper changes and corrupt witness records. A separate Clang 21 ASan/UBSan build of the verifier passed the API suite.
 

@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "recurrence.hpp"
 #include <sstream>
 #include <tuple>
 namespace xv {
@@ -181,6 +182,12 @@ struct Machine {
         auto &cache = r.s.cache;
         std::string key;
         if (!root && cache.pure.count(fn.name)) {
+            if (args.size() == 1 && args.front() > 32) {
+                if (auto relation = recurrence(fn)) {
+                    ++r.result.summaries;
+                    return relation->at(args.front());
+                }
+            }
             key = std::to_string(fn.name.size()) + ":" + fn.name;
             for (auto a : args)
                 key += ":" + std::to_string(a);

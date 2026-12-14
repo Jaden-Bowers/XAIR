@@ -29,7 +29,7 @@ Cache::Cache(const Program &p, const char *directory) : dir(directory ? director
         hash.update(llvm::StringRef(std::to_string(s.size()) + ":"));
         hash.update(llvm::StringRef(s));
     };
-    put("xair-verify-1:sequential:twos-complement:signed-overflow-unknown");
+    put("xair-verify-2:sequential:twos-complement:signed-overflow-unknown");
     put(p.abi);
     std::map<std::string, std::vector<std::string>> callers;
     std::deque<std::string> impure;

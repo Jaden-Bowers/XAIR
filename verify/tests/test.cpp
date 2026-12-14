@@ -1,3 +1,4 @@
+#include "../store.hpp"
 #include "xair_verify.h"
 #include <cassert>
 #include <chrono>
@@ -165,6 +166,61 @@ int main(int argc, char **argv) {
     q.witness_count = 1;
     q.target.value = 5;
     check(XV_REACHABLE, XV_ACCEPTED);
+    for (auto name : {"test::apply", "test::fields", "test::reference"}) {
+        open(name, false, false, dir / "clang_cpp.cpp");
+        q.target.value = 55555;
+        auto result = check(XV_REACHABLE);
+        assert(result.witness[0] == (std::string(name) == "test::apply" ? 18518u : 55552u));
+    }
+    open("alias");
+    q.target.value = 55555;
+    assert(check(XV_REACHABLE).witness[0] == 55555);
+    open("present");
+    q.target.value = 55555;
+    assert(check(XV_REACHABLE).witness[0] == 55554);
+    open("indexed");
+    q.target.value = 55555;
+    assert(check(XV_REACHABLE).witness[0] == 55555);
+    q.target.value = 55554;
+    check(XV_UNREACHABLE);
+    open("select_element");
+    xv_range pair[] = {{"i", 0, 1}, {"v", 20, UINT32_MAX}};
+    q.ranges = pair;
+    q.range_count = 2;
+    q.target.value = 15;
+    check(XV_UNREACHABLE);
+    q.target.value = 11;
+    assert(check(XV_REACHABLE).witness[0] == 1);
+    pair[0].hi = 2;
+    q.target.value = 15;
+    check(XV_UNKNOWN);
+    open("total");
+    q.target.value = 600005;
+    auto big = check(XV_REACHABLE);
+    assert(big.steps < 10 && big.summaries && ((big.witness[0] * 6 + 5) & UINT32_MAX) == 600005);
+    q.target.value = 600006;
+    check(XV_UNREACHABLE);
+    open("fallback");
+    q.target.value = 600006;
+    check(XV_UNKNOWN);
+    auto snapshot = tmp / "snapshot.xvg";
+    {
+        xv::Store store(snapshot.string(), true);
+        store.build((dir / "graph.json").string());
+    }
+    open("loop", false, true, snapshot);
+    q.target = {"e8ab9fc68fc1b19e7d88.9", "x", XV_EQ, 6};
+    q.ranges = &two;
+    q.range_count = 1;
+    q.max_cases = 2;
+    assert(check(XV_REACHABLE).witness[0] == 1);
+    std::ofstream(tmp / "bad.json") << "{\"nodes\":[],\"edges\":[";
+    try {
+        xv::Store store("", true);
+        store.build((tmp / "bad.json").string());
+        assert(false);
+    } catch (const std::runtime_error &) {
+    }
     open("byte_view", false, false, dir / "clang_input.c");
     n = 4660;
     q.witness = &n;

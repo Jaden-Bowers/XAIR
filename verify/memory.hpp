@@ -1,0 +1,195 @@
+#pragma once
+#include "engine.hpp"
+#include <optional>
+
+namespace xv {
+// Specialize straight-line memory operations after expanding calls. Pointers
+// denote object generations, never numeric addresses. Every alias of an
+// element reads and writes the same scalar slot. Preserve the entry PC map.
+inline void specialize_memory(Function &f, Goal &goal) {
+    if (std::none_of(f.slots.begin(), f.slots.end(), [](auto &s) { return s.pointer || s.count != 1; }))
+        return;
+    auto guard = [](bool ok) { require(ok, "unsupported symbolic memory region"); };
+    struct Address {
+        Id object = none, generation = 0, index = 0, dynamic = none;
+        bool null = false;
+    };
+    auto slots = f.slots;
+    std::vector<Address> points(slots.size());
+    std::vector<Id> generations(slots.size());
+    std::vector<bool> live(slots.size(), true), seen(f.code.size());
+    std::vector<std::vector<Id>> cells(slots.size());
+    std::vector<std::optional<Word>> constants(slots.size()), upper(slots.size());
+    for (auto &range : goal.inputs) {
+        guard(range.slot < f.params);
+        if (!slots.at(range.slot).sign)
+            upper[range.slot] = range.hi;
+    }
+    auto temp = [&](Slot s) {
+        guard(f.slots.size() < 4096);
+        s.count = 1;
+        f.slots.push_back(s);
+        return Id(f.slots.size() - 1);
+    };
+    for (Id j = 0; j < slots.size(); ++j) {
+        guard(!(j < f.params && (slots[j].pointer || slots[j].count != 1)));
+        guard(!slots[j].pointer || slots[j].count == 1);
+        if (slots[j].count != 1 || slots[j].pointer)
+            f.slots[j] = {"", 64};
+    }
+    auto cell = [&](Id base, Id index) {
+        auto &s = slots.at(base);
+        guard(index < s.count && !s.pointer);
+        if (s.count == 1)
+            return base;
+        auto &v = cells.at(base);
+        while (v.size() <= index)
+            v.push_back(temp(s));
+        return v[index];
+    };
+    auto address = [&](Id id, bool nullable = false) {
+        guard(slots.at(id).pointer && live.at(id));
+        auto p = points.at(id);
+        if (nullable && p.null)
+            return p;
+        guard(p.object != none && live.at(p.object) && generations.at(p.object) == p.generation);
+        return p;
+    };
+    std::vector<Inst> code;
+    auto emit = [&](Op op, Id dst = none, Id a = none, Id b = none, Word k = 0) {
+        guard(code.size() < 16384);
+        auto &x = code.emplace_back();
+        x.op = op;
+        x.dst = dst;
+        x.a = a;
+        x.b = b;
+        x.imm = k;
+        return Id(code.size() - 1);
+    };
+    Id target = none;
+    for (Id pc = f.entry;;) {
+        guard(!seen.at(pc));
+        seen[pc] = true;
+        auto i = f.code.at(pc);
+        Id next = i.next == none ? pc + 1 : i.next;
+        i.next = none;
+        Id first = code.size();
+        auto invalidate = [&](Id j) {
+            constants.at(j).reset();
+            upper.at(j).reset();
+            points.at(j) = {};
+        };
+        if (i.op == Op::begin || i.op == Op::end) {
+            auto &s = slots.at(i.a);
+            live[i.a] = i.op == Op::begin;
+            ++generations[i.a];
+            cells[i.a].clear();
+            invalidate(i.a);
+            if (s.count == 1 && !s.pointer)
+                emit(i.op, none, i.a);
+        } else if (i.op == Op::constant && slots.at(i.dst).pointer) {
+            guard(!i.imm && live.at(i.dst));
+            points[i.dst] = {};
+            points[i.dst].null = true;
+        } else if ((i.op == Op::eq || i.op == Op::ne || i.op == Op::lnot) && slots.at(i.a).pointer) {
+            auto a = address(i.a, true);
+            bool result = a.null;
+            if (i.op != Op::lnot) {
+                auto b = address(i.b, true);
+                guard(a.null || b.null);
+                result = (a.null == b.null) == (i.op == Op::eq);
+            }
+            guard(!slots.at(i.dst).pointer && slots.at(i.dst).count == 1 && live.at(i.dst));
+            invalidate(i.dst);
+            emit(Op::constant, i.dst, none, none, result);
+        } else if (i.op == Op::address) {
+            guard(live.at(i.a) && live.at(i.dst) && slots.at(i.dst).pointer && !slots.at(i.a).pointer);
+            points.at(i.dst) = {i.a, generations.at(i.a)};
+        } else if (i.op == Op::offset) {
+            auto p = address(i.a);
+            auto &s = slots.at(p.object);
+            guard(live.at(i.dst) && slots.at(i.dst).pointer && p.dynamic == none &&
+                  i.imm == (s.bits + 7) / 8);
+            if (constants.at(i.b)) {
+                auto index = number(*constants[i.b], slots.at(i.b)) + p.index;
+                guard(index >= 0 && index <= s.count);
+                p.index = Id(index);
+            } else {
+                guard(!p.index && upper.at(i.b) && *upper[i.b] < s.count && s.count <= 64);
+                p.dynamic = temp(slots.at(i.b));
+                emit(Op::copy, p.dynamic, i.b);
+            }
+            points.at(i.dst) = p;
+        } else if (i.op == Op::copy && slots.at(i.dst).pointer) {
+            guard(live.at(i.dst));
+            points.at(i.dst) = address(i.a, true);
+        } else if (i.op == Op::load || i.op == Op::store) {
+            auto p = address(i.a);
+            bool load = i.op == Op::load;
+            auto &s = slots.at(p.object);
+            Id val = load ? i.dst : i.b;
+            auto &t = slots.at(val);
+            guard(!t.pointer && t.count == 1 && s.bits == t.bits && s.sign == t.sign && live.at(val));
+            invalidate(load ? val : p.object);
+            auto transfer = [&](Id index) {
+                auto c = cell(p.object, index);
+                return emit(Op::copy, load ? val : c, load ? c : val);
+            };
+            if (p.dynamic == none)
+                transfer(p.index);
+            else {
+                // The offset's upper bound proves the last arm is exhaustive.
+                std::vector<Id> jumps;
+                for (Id k = 0; k + 1 < s.count; ++k) {
+                    auto key = temp(f.slots.at(p.dynamic)), cond = temp({"", 1});
+                    emit(Op::constant, key, none, none, k);
+                    emit(Op::eq, cond, p.dynamic, key);
+                    auto br = emit(Op::branch, none, cond);
+                    jumps.push_back(transfer(k));
+                    code[br].alt = code.size();
+                }
+                transfer(s.count - 1);
+                for (auto j : jumps)
+                    code[j].next = code.size();
+            }
+        } else {
+            guard(i.op != Op::branch && i.op != Op::indirect && i.op != Op::function &&
+                  i.op != Op::unsupported);
+            for (Id j : {i.a, i.b, i.dst})
+                if (j != none)
+                    guard(!slots.at(j).pointer && slots[j].count == 1 && live.at(j));
+            if (i.dst != none) {
+                auto &s = slots.at(i.dst);
+                std::optional<Word> c, limit;
+                if (i.op == Op::constant)
+                    c = i.imm & mask(s.bits);
+                if (i.op == Op::copy) {
+                    c = constants.at(i.a);
+                    limit = upper.at(i.a);
+                }
+                if (i.op == Op::band && !s.sign && s.bits == slots.at(i.a).bits &&
+                    s.bits == slots.at(i.b).bits)
+                    limit = constants.at(i.b) ? constants.at(i.b) : constants.at(i.a);
+                invalidate(i.dst);
+                constants[i.dst] = c;
+                upper[i.dst] = limit;
+            }
+            emit(i.op, i.dst, i.a, i.b, i.imm);
+        }
+        if (first == code.size())
+            emit(Op::nop);
+        if (pc == goal.pc) {
+            if (goal.after && code.size() > first + 1)
+                emit(Op::nop);
+            target = goal.after ? Id(code.size() - 1) : first;
+        }
+        if (i.op == Op::ret)
+            break;
+        pc = next;
+    }
+    guard(target != none);
+    goal.pc = target;
+    f.entry = 0;
+    f.code = std::move(code);
+}
+} // namespace xv
