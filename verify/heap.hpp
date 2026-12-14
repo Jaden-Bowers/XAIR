@@ -4,7 +4,9 @@ namespace xv {
 // Materialize a finite family of typed objects. Selectors are immutable
 // input words. A selector of zero denotes null. A positive selector names
 // one of the objects of the declared type. All links are independent.
-inline void bind_heap(Program &p, Function &f, unsigned count) {
+inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent) {
+    require(extent && extent <= 64, "buffer extent must be 1..64");
+    bool partial = p.abi.find(":partial") != std::string::npos;
     require(count && count <= 16, "heap size must be 1..16 per type");
     require(f.params <= f.slots.size(), "invalid heap parameter count");
     if (std::none_of(f.slots.begin(), f.slots.begin() + f.params, [](auto &s) { return s.pointer; }))
@@ -14,8 +16,11 @@ inline void bind_heap(Program &p, Function &f, unsigned count) {
     std::vector<std::string> work;
     for (auto &[name, fn] : p.functions) {
         for (auto &op : fn.code)
-            require(op.op != Op::indirect && !(op.op == Op::call && op.name == f.name),
-                    "recursive or indirect heap entry");
+            if (op.op == Op::indirect || (op.op == Op::call && op.name == f.name)) {
+                require(partial, "recursive or indirect heap entry");
+                op.op = Op::unsupported;
+                op.name = "recursive or indirect heap entry";
+            }
         for (auto &[type, fields] : fn.heap_types)
             for (auto &[key, s] : fields) {
                 auto [it, added] = models[type].emplace(key, s);
@@ -29,9 +34,26 @@ inline void bind_heap(Program &p, Function &f, unsigned count) {
     for (Id j = 0; j < f.params; ++j)
         if (f.slots[j].pointer) {
             auto &s = f.slots[j];
+            // A single direct recovery supplies a conditional backing type
+            // for a void handle. Ambiguous handles retain opaque identity.
+            if (partial && s.type == "void") {
+                std::string target;
+                for (auto &op : f.code)
+                    if (op.op == Op::view && op.a == j) {
+                        if (!target.empty() && target != op.name) {
+                            target.clear();
+                            break;
+                        }
+                        target = op.name;
+                    }
+                if (!target.empty() && models.count(target)) {
+                    s.type = target;
+                    p.abi += ":view(" + s.name + "=" + target + ")";
+                }
+            }
             if (f.pointees.count(j))
                 models[s.type][""] = f.pointees.at(j);
-            if (f.object_inputs.count(j))
+            if (f.object_inputs.count(j) || partial)
                 models.try_emplace(s.type);
             require(!s.type.empty() && models.count(s.type), "unknown heap element type");
             if (types.emplace(s.type, s.name).second)
@@ -45,6 +67,8 @@ inline void bind_heap(Program &p, Function &f, unsigned count) {
         require(!fields.count("") || fields.size() == 1, "mixed heap type");
         for (auto &[key, s] : fields)
             if (s.pointer) {
+                if (partial)
+                    models.try_emplace(s.type);
                 require(models.count(s.type), "missing heap pool for " + s.type);
                 if (types.emplace(s.type, "$pool" + std::to_string(work.size())).second)
                     work.push_back(s.type);
@@ -59,7 +83,7 @@ inline void bind_heap(Program &p, Function &f, unsigned count) {
     std::vector<Slot> inputs;
     std::vector<Id> map(f.slots.size(), none);
     auto input = [&](Slot s) {
-        require(inputs.size() < 64, "heap input budget");
+        require(inputs.size() < 512, "heap input budget");
         inputs.push_back(std::move(s));
         return Id(inputs.size() - 1);
     };
@@ -74,6 +98,7 @@ inline void bind_heap(Program &p, Function &f, unsigned count) {
         std::string name, type;
         std::map<std::string, Id> members, links;
         Id scalar = none;
+        std::vector<Id> elements;
     };
     std::vector<Object> objects;
     for (auto &[type, prefix] : types)
@@ -85,7 +110,13 @@ inline void bind_heap(Program &p, Function &f, unsigned count) {
             if (fields.count("")) {
                 auto cell = fields.at("");
                 cell.name = obj.name;
-                obj.scalar = input(cell);
+                if (extent == 1)
+                    obj.scalar = input(cell);
+                else
+                    for (unsigned j = 0; j < extent; ++j) {
+                        cell.name = obj.name + "[" + std::to_string(j) + "]";
+                        obj.elements.push_back(input(cell));
+                    }
             } else {
                 for (auto &[key, original] : fields) {
                     auto s = original;
@@ -128,9 +159,40 @@ inline void bind_heap(Program &p, Function &f, unsigned count) {
             f.slots.push_back(binding.link);
         }
     }
+    auto entry = f.entry;
+    f.entry = f.code.size();
     for (auto &obj : objects) {
         Id root = obj.scalar;
-        if (root == none) {
+        if (!obj.elements.empty()) {
+            auto cell = f.slots.at(obj.elements.front());
+            require(cell.bits >= 8, "unsupported buffer element");
+            cell.name = "$" + obj.name;
+            cell.count = extent;
+            root = f.slots.size();
+            f.slots.push_back(cell);
+            auto temp = [&](Slot s) {
+                Id j = f.slots.size();
+                s.name = "$buf" + std::to_string(j);
+                f.slots.push_back(s);
+                return j;
+            };
+            auto emit = [&](Op op, Id dst, Id a, Id b, Word imm = 0) {
+                auto &x = f.code.emplace_back();
+                x.op = op;
+                x.dst = dst;
+                x.a = a;
+                x.b = b;
+                x.imm = imm;
+            };
+            auto base = temp({"", 64, false, 1, true}), ptr = temp({"", 64, false, 1, true}),
+                 index = temp({"", 32});
+            emit(Op::address, base, root, none);
+            for (unsigned k = 0; k < extent; ++k) {
+                emit(Op::constant, index, none, none, k);
+                emit(Op::offset, ptr, base, index, cell.bits / 8);
+                emit(Op::store, none, ptr, obj.elements[k]);
+            }
+        } else if (root == none) {
             root = f.slots.size();
             f.slots.push_back({"$" + obj.name, 8, false, 1, false, false, obj.type});
             for (auto &[key, index] : obj.links)
@@ -139,8 +201,6 @@ inline void bind_heap(Program &p, Function &f, unsigned count) {
         }
         pools[obj.type].push_back(root);
     }
-    auto entry = f.entry;
-    f.entry = f.code.size();
     for (auto &binding : pending) {
         auto &op = f.code.emplace_back();
         op.op = Op::choose;
@@ -150,5 +210,7 @@ inline void bind_heap(Program &p, Function &f, unsigned count) {
     }
     f.code.back().next = entry;
     p.abi += ":typed-heap-" + std::to_string(count);
+    if (extent > 1)
+        p.abi += ":buffer-" + std::to_string(extent);
 }
 } // namespace xv

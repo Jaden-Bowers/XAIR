@@ -12,7 +12,7 @@ typedef struct {
     const char *location; /* operation label, #index or $return (unique return) */
     const char *slot;     /* unique name or #index */
     xv_comparison comparison;
-    uint64_t value; /* raw bit pattern */
+    uint64_t value; /* raw bits. Pointer EQ/NE uses 0 for null, or a listed heap object ID. */
 } xv_predicate;
 typedef struct {
     const char *parameter;
@@ -35,7 +35,8 @@ typedef struct {
                                and initially null pointer fields */
     const xv_alias *aliases; /* optional exceptions to distinct_objects */
     size_t alias_count;
-    unsigned heap_objects; /* 1..16 objects per input type, 0 disables symbolic input heap */
+    unsigned heap_objects;    /* 1..16 objects per input type, 0 disables symbolic input heap */
+    unsigned buffer_elements; /* scalar elements per heap object, zero selects one */
 } xv_config;
 typedef struct {
     xv_predicate target;

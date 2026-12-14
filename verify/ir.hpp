@@ -19,6 +19,25 @@ struct Slot {
     bool fp = false;      // IEEE binary32 or binary64, carried as raw bits
     std::string type{};   // canonical storage type, or pointee type on a pointer
 };
+inline bool compatibleView(const Slot &s, const std::string &target) {
+    if (s.pointer)
+        return false;
+    if (s.type == target)
+        return true;
+    if (s.fp || s.type.empty())
+        return false;
+    for (auto name : {"short", "int", "long", "long long", "char", "signed char", "unsigned char",
+                      "unsigned short", "unsigned int", "unsigned long", "unsigned long long"}) {
+        if (s.type != name)
+            continue;
+        if (target == "char" || target == "unsigned char")
+            return true;
+        if (s.type == "char" || s.type == "signed char" || s.type == "unsigned char")
+            return false;
+        return target == "unsigned " + s.type || s.type == "unsigned " + target;
+    }
+    return false;
+}
 enum class Op {
     nop,
     constant,

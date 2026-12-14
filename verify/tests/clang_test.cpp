@@ -71,9 +71,12 @@ int main(int argc, char **argv) {
     assert(s.code.front().op == Op::branch && s.code.front().a == 0);
     assert(s.code.at(s.code.front().alt).op == Op::constant);
     assert(s.code.front().next > s.code.front().alt);
-    for (auto name : {"cross", "uses_global", "effect", "unsupported", "badcast", "missing",
-                      "dynamic_typedef", "dynamic_parameter", "min_size", "callback_order",
-                      "operand_order", "dynamic_size", "incompatible_call"})
+    auto switchUnit = from_clang(c, "unsupported", {});
+    checkEdges(switchUnit.functions.at("unsupported"));
+    assert(has(switchUnit.functions.at("unsupported"), Op::branch));
+    for (auto name :
+         {"cross", "uses_global", "effect", "badcast", "missing", "dynamic_typedef", "dynamic_parameter",
+          "min_size", "callback_order", "operand_order", "dynamic_size", "incompatible_call"})
         rejects(c, name);
     rejects(c, "cycle", {"-x", "objective-c"});
     rejects(c, "cycle", {"-Xclang", "-load"});

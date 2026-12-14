@@ -74,7 +74,9 @@ struct Expand {
             if (src.op == Op::choose)
                 for (auto obj : src.args)
                     i.args.push_back(slot(obj));
-            if (i.op != Op::ret) {
+            if (i.op == Op::unsupported) {
+                i.next = start + pc;
+            } else if (i.op != Op::ret) {
                 Id next = src.next == none ? pc + 1 : src.next;
                 check(next < f.code.size());
                 i.next = start + next;
@@ -89,7 +91,6 @@ struct Expand {
                     i.op = Op::nop;
                 } else {
                     // Read even ignored returns to preserve undefined reads.
-                    check(!out.slots.at(i.a).pointer);
                     i.op = Op::copy;
                     i.dst = result == none ? i.a : result;
                     match(out.slots.at(i.a), out.slots.at(i.dst));
@@ -177,22 +178,27 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
         Expand e{program, goal, Clock::now() + std::chrono::milliseconds(timeout_ms), {}, {}};
         e.out.params = f.params;
         e.out.entry = e.body(f);
-        if (std::any_of(e.out.code.begin(), e.out.code.end(),
-                        [](auto &i) { return i.op == Op::choose; })) {
+        if (std::any_of(e.out.slots.begin(), e.out.slots.end(),
+                        [](auto &s) { return s.pointer || s.count > 1; })) {
             // Partition only selectors observed along this path. Scalar
             // fields stay symbolic. No partial partition can prove exclusion.
-            std::vector<Goal> pending{e.goal};
+            struct Work {
+                Goal query;
+                std::map<Id, bool> path;
+            };
+            std::vector<Work> pending{{e.goal, {}}};
             size_t visited = 0, proved = 0;
             bool incomplete = false;
             while (!pending.empty()) {
                 e.remaining();
                 check(++visited <= 4096);
-                Goal g = std::move(pending.back());
+                auto [g, path] = std::move(pending.back());
                 pending.pop_back();
                 try {
                     auto body = e.out;
-                    specialize_memory(body, g);
-                    auto ans = horn(body, g, {}, e.remaining());
+                    auto specialized = g;
+                    specialize_memory(body, specialized, &path);
+                    auto ans = horn(body, specialized, {}, e.remaining());
                     if (ans.kind == Answer::possible)
                         return ans;
                     if (ans.kind == Answer::excluded)
@@ -205,8 +211,14 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
                     for (Word k = r.lo; k <= r.hi; ++k) {
                         auto child = g;
                         child.inputs[choice.selector] = {choice.selector, k, k};
-                        pending.push_back(std::move(child));
+                        pending.push_back({std::move(child), path});
                     }
+                } catch (NeedBranch branch) {
+                    check(path.size() < 64);
+                    path[branch.pc] = false;
+                    pending.push_back({g, path});
+                    path[branch.pc] = true;
+                    pending.push_back({std::move(g), std::move(path)});
                 } catch (const std::exception &) {
                     incomplete = true;
                 }

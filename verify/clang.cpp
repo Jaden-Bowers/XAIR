@@ -30,6 +30,7 @@ std::string signature(const FunctionDecl *fd) {
 // Retain AST ownership until all demand-reachable definitions are lowered.
 // Never pair a private or overloaded name with an arbitrary body.
 struct Units {
+    bool partial = false;
     std::vector<std::unique_ptr<ASTUnit>> trees;
     std::map<std::string, std::vector<const FunctionDecl *>> definitions;
     std::map<std::string, const FunctionDecl *> pending;
@@ -97,6 +98,7 @@ class Lower {
     struct Loop {
         size_t mark;
         std::vector<Id> breaks, continues;
+        bool selection = false;
     };
     std::vector<Loop> loops;
     unsigned depth = 0;
@@ -319,8 +321,16 @@ class Lower {
         Place p = locate(lhs);
         Id v = eval(e->getRHS());
         if (auto *ca = dyn_cast<CompoundAssignOperator>(e)) {
-            if (e->getRHS()->HasSideEffects(ctx) || lhs->getType()->isPointerType())
+            if (e->getRHS()->HasSideEffects(ctx))
                 reject("unsupported compound assignment");
+            if (lhs->getType()->isPointerType()) {
+                if (e->getOpcode() != BO_AddAssign)
+                    reject("pointer compound assignment");
+                auto t = lhs->getType();
+                v = result(scalar(t), Op::offset, read(p, t), v, stride(t->getPointeeType()));
+                assign(p, v);
+                return v;
+            }
             auto op = BinaryOperator::getOpForCompoundAssignment(e->getOpcode());
             Id a = convert(read(p, lhs->getType()), scalar(ca->getComputationLHSType()));
             v = result(scalar(ca->getComputationResultType()), binary(op), a, v);
@@ -332,13 +342,20 @@ class Lower {
     Id adjust(const UnaryOperator *e) {
         const auto *lhs = e->getSubExpr();
         QualType t = lhs->getType();
-        if (!t->isIntegerType() || t->isBooleanType() || t.isConstQualified() ||
+        if ((!t->isIntegerType() && !t->isPointerType()) || t->isBooleanType() || t.isConstQualified() ||
             lhs->HasSideEffects(ctx))
             reject("unsupported increment");
         Place p = locate(lhs);
         Id old = read(p, t);
         if (e->isPostfix())
             old = result(scalar(t), Op::copy, old);
+        if (t->isPointerType()) {
+            auto step =
+                result({"", 64, true}, Op::constant, none, none, e->isIncrementOp() ? 1 : ~Word(0));
+            auto updated = result(scalar(t), Op::offset, old, step, stride(t->getPointeeType()));
+            assign(p, updated);
+            return e->isPostfix() ? old : updated;
+        }
         Slot calc = scalar(ctx.isPromotableIntegerType(t) ? ctx.getPromotedIntegerType(t) : t);
         Id promoted = convert(old, calc);
         Id one = result(calc, Op::constant, none, none, 1);
@@ -368,10 +385,47 @@ class Lower {
             args.push_back(eval(arg));
         }
         Id dst = e->getType()->isVoidType() ? none : add(scalar(e->getType()));
+        // Expand short fixed-size byte operations for the solver. Loading
+        // every source byte before the first store preserves memmove overlap.
+        if (direct && direct->getBuiltinID() && !direct->getDefinition() &&
+            direct->getDeclContext()->isTranslationUnit() && args.size() == 3 &&
+            (direct->getNameAsString() == "memmove" || direct->getNameAsString() == "memset")) {
+            Expr::EvalResult length;
+            if (!e->getArg(2)->HasSideEffects(ctx) && e->getArg(2)->EvaluateAsInt(length, ctx)) {
+                auto n = length.Val.getInt().getLimitedValue(65);
+                if (n && n <= 64) {
+                    auto ptrAt = [&](Id base, unsigned j) {
+                        return result({"", 64, false, 1, true}, Op::offset, base,
+                                      result({"", 32}, Op::constant, none, none, j), 1);
+                    };
+                    Slot byte{"", 8};
+                    std::vector<Id> data;
+                    if (direct->getNameAsString() == "memset")
+                        data.assign(n, convert(args[1], byte));
+                    else
+                        for (unsigned j = 0; j < n; ++j)
+                            data.push_back(result(byte, Op::load, ptrAt(args[1], j)));
+                    for (unsigned j = 0; j < n; ++j)
+                        emit(Op::store, none, ptrAt(args[0], j), data[j]);
+                    emit(Op::copy, dst, args[0]);
+                    return dst;
+                }
+            }
+        }
         Id i = emit(direct ? Op::call : Op::indirect, dst, target);
         f.code[i].args = std::move(args);
-        if (direct)
-            f.code[i].name = units.request(direct);
+        if (direct) {
+            auto name = direct->getNameAsString();
+            if (direct->getBuiltinID() && !direct->getDefinition() &&
+                direct->getDeclContext()->isTranslationUnit() &&
+                (name == "memset" || name == "memmove" || name == "memcpy" || name == "strlen")) {
+                if (e->getNumArgs() != (name == "strlen" ? 1 : 3) ||
+                    !e->getArg(0)->getType()->isPointerType())
+                    reject("invalid memory builtin");
+                f.code[i].name = "@" + name;
+            } else
+                f.code[i].name = units.request(direct);
+        }
         return dst;
     }
     Id castValue(const CastExpr *c, bool effects) {
@@ -400,6 +454,11 @@ class Lower {
                 !target->isArrayType()) {
                 auto id = result(scalar(c->getType()), Op::view, eval(e, effects));
                 f.code.back().name = storageType(target);
+                if (units.partial && (target->isIntegerType() || target->isEnumeralType() ||
+                                      target->isRealFloatingType())) {
+                    auto cell = scalar(target);
+                    f.heap_types[storageType(target)][""] = cell;
+                }
                 return id;
             }
             if (!source->isEnumeralType() && !target->isEnumeralType() && !source->isBooleanType() &&
@@ -501,6 +560,15 @@ class Lower {
             if (c->isGLValue())
                 reject("conditional lvalue");
             Id cond = eval(c->getCond(), true);
+            if (c->getType()->isVoidType()) {
+                auto branch = emit(Op::branch, none, cond);
+                statement(c->getTrueExpr());
+                auto jump = emit(Op::nop);
+                f.code[branch].alt = pc();
+                statement(c->getFalseExpr());
+                f.code[jump].next = pc();
+                return none;
+            }
             Id dst = add(scalar(c->getType()));
             Id branch = emit(Op::branch, none, cond);
             emit(Op::copy, dst, eval(c->getTrueExpr(), effects));
@@ -833,7 +901,94 @@ class Lower {
             f.code[i].next = exit;
         loops.pop_back();
     }
+    // In partial mode a failed statement terminates its path. Never erase
+    // a failed first value-return and silently benchmark a later return.
+    bool containsReturn(const Stmt *s) {
+        if (!s)
+            return false;
+        if (isa<ReturnStmt>(s))
+            return true;
+        for (auto *c : s->children())
+            if (containsReturn(c))
+                return true;
+        return false;
+    }
     void statement(const Stmt *s) {
+        if (!units.partial) {
+            lowerStmt(s);
+            return;
+        }
+        auto start = pc();
+        size_t mark = live.size(), level = loops.size();
+        std::vector<std::pair<size_t, size_t>> jumps;
+        for (auto &l : loops)
+            jumps.emplace_back(l.breaks.size(), l.continues.size());
+        try {
+            lowerStmt(s);
+        } catch (const std::runtime_error &ex) {
+            if (containsReturn(s) && std::none_of(f.code.begin(), f.code.begin() + start, [](auto &i) {
+                    return i.op == Op::ret && i.a != none;
+                }))
+                throw;
+            f.code.resize(start);
+            live.resize(mark);
+            loops.resize(level);
+            for (size_t i = 0; i < level; ++i) {
+                loops[i].breaks.resize(jumps[i].first);
+                loops[i].continues.resize(jumps[i].second);
+            }
+            f.code[emit(Op::unsupported)].name = ex.what();
+        }
+    }
+    void selection(const SwitchStmt *sw) {
+        auto *body = dyn_cast<CompoundStmt>(sw->getBody());
+        if (!body || sw->getInit() || sw->getConditionVariable())
+            reject("unsupported switch header");
+        auto cond = eval(sw->getCond(), true);
+        auto type = f.slots.at(cond);
+        if (type.pointer || type.fp)
+            reject("nonintegral switch");
+        std::map<const SwitchCase *, Id> dispatch;
+        const SwitchCase *fallback = nullptr;
+        for (auto *label = sw->getSwitchCaseList(); label; label = label->getNextSwitchCase()) {
+            if (auto *c = dyn_cast<CaseStmt>(label)) {
+                Expr::EvalResult val;
+                if (c->getRHS() || !c->getLHS()->EvaluateAsInt(val, ctx))
+                    reject("unsupported case");
+                auto literal = val.Val.getInt().extOrTrunc(type.bits).getZExtValue();
+                type.name.clear();
+                auto k = result(type, Op::constant, none, none, literal);
+                auto test = result({"", 1}, Op::eq, cond, k);
+                Id branch = emit(Op::branch, none, test);
+                f.code[branch].alt = pc();
+                dispatch[label] = branch;
+            } else
+                fallback = label;
+        }
+        auto miss = emit(Op::nop);
+        if (fallback)
+            dispatch[fallback] = miss;
+        loops.push_back({live.size(), {}, {}, true});
+        for (auto *child : body->body()) {
+            while (auto *label = dyn_cast<SwitchCase>(child)) {
+                f.code.at(dispatch.at(label)).next = pc();
+                dispatch.erase(label);
+                child = label->getSubStmt();
+            }
+            if (isa<DeclStmt>(child))
+                reject("unscoped switch declaration");
+            statement(child);
+        }
+        if (!dispatch.empty())
+            reject("nested case label");
+        Id exit = emit(Op::nop);
+        if (!fallback)
+            f.code[miss].next = exit;
+        for (auto j : loops.back().breaks)
+            f.code[j].next = exit;
+        loops.pop_back();
+    }
+    void lowerStmt(const Stmt *s) {
         Depth limit(depth);
         if (isa<NullStmt>(s)) {
             emit(Op::nop);
@@ -887,6 +1042,10 @@ class Lower {
             f.code[j].next = pc();
             return;
         }
+        if (auto *sw = dyn_cast<SwitchStmt>(s)) {
+            selection(sw);
+            return;
+        }
         if (auto *w = dyn_cast<WhileStmt>(s)) {
             if (w->getConditionVariable())
                 reject("condition declaration");
@@ -911,7 +1070,13 @@ class Lower {
         if (isa<BreakStmt>(s) || isa<ContinueStmt>(s)) {
             if (loops.empty())
                 reject("invalid loop jump");
-            auto &l = loops.back();
+            auto it = loops.rbegin();
+            if (isa<ContinueStmt>(s))
+                while (it != loops.rend() && it->selection)
+                    ++it;
+            if (it == loops.rend())
+                reject("continue outside loop");
+            auto &l = *it;
             close(l.mark);
             (isa<BreakStmt>(s) ? l.breaks : l.continues).push_back(emit(Op::nop));
             return;
@@ -925,7 +1090,7 @@ class Lower {
 
   public:
     Lower(Units &u, ASTContext &context) : units(u), ctx(context) {}
-    Function lower(const FunctionDecl *fd) {
+    Function lower(const FunctionDecl *fd, bool entry) {
         f.name = fd->getQualifiedNameAsString();
         if (!fd->getReturnType()->isVoidType())
             scalar(fd->getReturnType());
@@ -979,6 +1144,17 @@ class Lower {
             if (op.op == Op::branch)
                 todo.push_back(op.alt);
             todo.push_back(op.next == none ? i + 1 : op.next);
+        }
+        if (units.partial && entry && !fd->getReturnType()->isVoidType()) {
+            for (Id i = 0; i < pc(); ++i)
+                if (f.code[i].op == Op::ret && f.code[i].a != none) {
+                    if (map[i] == none) {
+                        for (Id j = 0; j < i; ++j)
+                            if (map[j] != none && f.code[j].op == Op::unsupported)
+                                reject("first return blocked by " + f.code[j].name);
+                    }
+                    break;
+                }
         }
         Id count = 0;
         for (Id i = 0; i < pc(); ++i) {
@@ -1038,7 +1214,10 @@ static Units parse_units(const std::vector<std::string> &paths, const std::vecto
     Units units;
     size_t remaining = 32 * 1024 * 1024;
     size_t astBudget = 512u * 1024u * 1024u;
-    auto args = checkedFlags(flags);
+    auto options = flags;
+    options.erase(std::remove(options.begin(), options.end(), "--partial"), options.end());
+    units.partial = options.size() != flags.size();
+    auto args = checkedFlags(options);
     for (const auto &path : paths) {
         if (path.empty() || path[0] == '-' || path[0] == '@' || path.find('\0') != std::string::npos)
             reject("invalid source path");
@@ -1074,7 +1253,7 @@ static Units parse_units(const std::vector<std::string> &paths, const std::vecto
 static Program lower_entry(Units &units, const std::string &entry) {
     units.pending.clear();
     Program p;
-    p.abi = units.abi;
+    p.abi = units.abi + (units.partial ? ":partial" : "");
     units.request(units.unique(entry));
     size_t inst = 0;
     while (!units.pending.empty()) {
@@ -1087,7 +1266,16 @@ static Program lower_entry(Units &units, const std::string &entry) {
                 reject("ambiguous function " + name);
             continue;
         }
-        Function f = Lower(units, fd->getASTContext()).lower(fd);
+        Function f;
+        try {
+            f = Lower(units, fd->getASTContext()).lower(fd, name == entry);
+        } catch (const std::runtime_error &ex) {
+            if (!units.partial || name == entry)
+                throw;
+            f.name = name;
+            f.code.emplace_back().op = Op::unsupported;
+            f.code.back().name = ex.what();
+        }
         inst += f.code.size();
         if (p.functions.size() >= 4096 || inst > 500000)
             reject("reachable IR limit");

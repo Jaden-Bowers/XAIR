@@ -27,16 +27,20 @@ int main(int argc, char **argv) try {
     if (argc < 3)
         throw runtime_error(
             "usage: xair_graph pack source.json snapshot.xvg | lift file out.xvi [flags...] | bench "
-            "snapshot | bench-heap snapshot | "
-            "source file [flags...] | source-objects file [flags...] | source-heap file [flags...]");
+            "snapshot | bench-heap snapshot | bench-buffer snapshot | "
+            "source file [flags...] | source-objects file [flags...] | source-heap file [--partial] "
+            "[flags...] | source-buffer file [--partial] [flags...]");
     const char *path = argv[2];
     auto measure = [&](const string &id, const xv::LoadEntry &load) {
         auto start = chrono::steady_clock::now();
         xv_config cfg{};
         cfg.entry = id.c_str();
         cfg.distinct_objects = string(argv[1]) == "source-objects";
-        if (string(argv[1]) == "source-heap" || string(argv[1]) == "bench-heap")
+        if (string(argv[1]) == "source-heap" || string(argv[1]) == "bench-heap" ||
+            string(argv[1]) == "source-buffer" || string(argv[1]) == "bench-buffer")
             cfg.heap_objects = 2;
+        if (string(argv[1]) == "source-buffer" || string(argv[1]) == "bench-buffer")
+            cfg.buffer_elements = 4;
         unique_ptr<xair_verify_session> session;
         string status = "import", why, pc = "-";
         try {
@@ -76,9 +80,11 @@ int main(int argc, char **argv) try {
              << '\t' << why << '\n';
     };
     if (string(argv[1]) == "source" || string(argv[1]) == "source-objects" ||
-        string(argv[1]) == "source-heap")
+        string(argv[1]) == "source-heap" || string(argv[1]) == "source-buffer")
         xv::each_source(path, vector<string>(argv + 3, argv + argc), measure);
-    else if ((string(argv[1]) == "bench" || string(argv[1]) == "bench-heap") && argc == 3) {
+    else if ((string(argv[1]) == "bench" || string(argv[1]) == "bench-heap" ||
+              string(argv[1]) == "bench-buffer") &&
+             argc == 3) {
         xv::Store db(path, false);
         for (auto &id : db.rows("SELECT id FROM f ORDER BY id"))
             measure(id, [&](const string &entry) { return xv::from_json(path, entry); });

@@ -72,7 +72,19 @@ struct Machine {
         require((c.defined[index] & m) == m, "uninitialized memory");
         return (c.elements[index] & m) >> shift;
     }
-    static bool holds(const Predicate &q, Cell &cell) {
+    bool holds(const Predicate &q, Cell &cell) {
+        if (cell.type->pointer) {
+            auto token = read(cell);
+            bool equal = !token && !q.value;
+            if (token) {
+                auto &p = pointers.at(token);
+                if (p.function.empty()) {
+                    deref(p);
+                    equal = p.frame == 0 && Word(p.slot) + 1 == q.value;
+                }
+            }
+            return q.cmp == Cmp::eq ? equal : !equal;
+        }
         if (cell.type->fp)
             return fpCompare(q.cmp, decode(read(cell), *cell.type), decode(q.value, *cell.type));
         auto a = number(read(cell), *cell.type), b = number(q.value, *cell.type);
@@ -142,8 +154,10 @@ struct Machine {
                 deref(q);
             if (x && y && p.object != q.object)
                 require(!p.offset && !q.offset &&
-                            (!p.function.empty() || !frames.at(p.frame).fn->records.count(p.slot)) &&
-                            (!q.function.empty() || !frames.at(q.frame).fn->records.count(q.slot)),
+                            ((!p.function.empty() && !q.function.empty()) ||
+                             (p.function.empty() && q.function.empty() &&
+                              frames.at(p.frame).fn->records.count(p.slot) ==
+                                  frames.at(q.frame).fn->records.count(q.slot))),
                         "ambiguous adjacent objects");
             bool equal = p.object == q.object && p.offset == q.offset && p.function == q.function;
             return equal == (i.op == Op::eq);
@@ -189,6 +203,47 @@ struct Machine {
         default:
             throw std::runtime_error("unsupported operation");
         }
+    }
+    Word builtin(const std::string &name, const std::vector<Word> &args) {
+        auto dst = args.at(0);
+        auto p = pointers.at(dst);
+        auto capacity = [&](const Pointer &ptr) {
+            auto &cell = deref(ptr);
+            require(!cell.type->pointer && !cell.type->fp && cell.type->bits % 8 == 0 &&
+                        !frames.at(ptr.frame).fn->records.count(ptr.slot),
+                    "unsupported byte storage");
+            Word size = stride(*cell.type) * cell.type->count;
+            require(ptr.offset <= size, "invalid byte offset");
+            return size - ptr.offset;
+        };
+        auto room = capacity(p);
+        Slot byte{"", 8};
+        if (name == "@strlen") {
+            for (Word j = 0; j < room; ++j, ++p.offset)
+                if (!access(ptr(p), byte, false))
+                    return j;
+            throw std::runtime_error("unterminated string");
+        }
+        Word n = args.at(2);
+        require(n <= room && n <= 4096, "memory builtin length");
+        std::vector<Word> bytes;
+        if (name == "@memset")
+            bytes.assign(n, args.at(1) & 255);
+        else {
+            require(name == "@memmove" || name == "@memcpy", "unknown builtin");
+            auto from = pointers.at(args.at(1));
+            require(n <= capacity(from), "memory source bounds");
+            require(name != "@memcpy" || from.object != p.object || from.offset + n <= p.offset ||
+                        p.offset + n <= from.offset,
+                    "overlapping memcpy");
+            for (Word j = 0; j < n; ++j, ++from.offset)
+                bytes.push_back(access(ptr(from), byte, false));
+        }
+        for (auto x : bytes) {
+            access(ptr(p), byte, true, x);
+            ++p.offset;
+        }
+        return dst;
     }
     Word call(const Function &fn, const std::vector<Word> &args) {
         require(args.size() == fn.params && frames.size() < 128, "call signature or depth limit");
@@ -275,8 +330,9 @@ struct Machine {
                 if (token) {
                     auto &p = pointers.at(token);
                     auto &cell = deref(p);
-                    require(!cell.type->pointer && cell.type->type == op.name &&
-                                p.offset % stride(*cell.type) == 0,
+                    require(compatibleView(*cell.type, op.name) &&
+                                (op.name == "char" || op.name == "unsigned char" ||
+                                 p.offset % stride(*cell.type) == 0),
                             "incompatible pointer recovery");
                 }
                 put(token);
@@ -336,8 +392,20 @@ struct Machine {
             case Op::call:
             case Op::indirect: {
                 auto name = op.op == Op::call ? op.name : pointers.at(get(op.a)).function;
+                if (op.op == Op::call && !name.empty() && name.front() == '@') {
+                    std::vector<Word> actual;
+                    for (auto id : op.args)
+                        actual.push_back(get(id));
+                    auto val = builtin(name, actual);
+                    if (op.dst != none)
+                        put(val);
+                    break;
+                }
                 auto it = r.s.program.functions.find(name);
                 require(it != r.s.program.functions.end(), "unresolved call " + name);
+                if (it->second.code.at(it->second.entry).op == Op::unsupported)
+                    throw std::runtime_error("unsupported callee " + name + ": " +
+                                             it->second.code.at(it->second.entry).name);
                 std::vector<Word> actual;
                 for (auto id : op.args) {
                     auto &src = *f.cells.at(id).type;

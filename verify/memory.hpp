@@ -6,10 +6,13 @@ namespace xv {
 struct NeedChoice {
     Id selector;
 };
+struct NeedBranch {
+    Id pc;
+};
 // Specialize straight-line memory operations after expanding calls. Pointers
 // denote object generations, never numeric addresses. Every alias of an
 // element reads and writes the same scalar slot. Preserve the entry PC map.
-inline void specialize_memory(Function &f, Goal &goal) {
+inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> *path = nullptr) {
     if (std::none_of(f.slots.begin(), f.slots.end(), [](auto &s) { return s.pointer || s.count != 1; }))
         return;
     auto guard = [](bool ok) { require(ok, "unsupported symbolic memory region"); };
@@ -73,12 +76,23 @@ inline void specialize_memory(Function &f, Goal &goal) {
         return Id(code.size() - 1);
     };
     Id target = none;
+    std::vector<std::pair<Id, bool>> bypass;
+    auto pointerTest = [&]() {
+        auto p = address(goal.test.slot, true);
+        auto flag = temp({"", 1});
+        bool equal = p.null ? goal.test.value == 0 : Word(p.object) + 1 == goal.test.value;
+        emit(Op::constant, flag, none, none, equal);
+        goal.test = {flag, goal.test.cmp, 1};
+    };
     for (Id pc = f.entry;;) {
         guard(!seen.at(pc));
         seen[pc] = true;
         auto i = f.code.at(pc);
         Id next = i.next == none ? pc + 1 : i.next;
         i.next = none;
+        bool ptrGoal = pc == goal.pc && slots.at(goal.test.slot).pointer;
+        if (ptrGoal && (!goal.after || i.op == Op::ret))
+            pointerTest();
         Id first = code.size();
         auto invalidate = [&](Id j) {
             constants.at(j).reset();
@@ -104,8 +118,19 @@ inline void specialize_memory(Function &f, Goal &goal) {
                 if (address(i.a, true).null)
                     next = i.alt;
             } else {
-                guard(constants.at(i.a).has_value() && live.at(i.a));
-                if (!*constants.at(i.a))
+                guard(live.at(i.a));
+                if (!constants.at(i.a)) {
+                    guard(path != nullptr);
+                    if (!path->count(pc))
+                        throw NeedBranch{pc};
+                    bool taken = path->at(pc);
+                    auto branch = emit(Op::branch, none, i.a);
+                    bypass.emplace_back(branch, taken);
+                    if (!taken) {
+                        code[branch].alt = branch + 1;
+                        next = i.alt;
+                    }
+                } else if (!*constants.at(i.a))
                     next = i.alt;
             }
         } else if (i.op == Op::begin || i.op == Op::end) {
@@ -137,8 +162,11 @@ inline void specialize_memory(Function &f, Goal &goal) {
             emit(Op::constant, i.dst, none, none, result);
         } else if (i.op == Op::view) {
             auto p = address(i.a, true);
-            guard(p.null || (!slots.at(p.object).pointer && slots.at(p.object).type == i.name));
+            guard(p.null || compatibleView(slots.at(p.object), i.name));
             points.at(i.dst) = p;
+        } else if (i.op == Op::ret && i.a != none && slots.at(i.a).pointer) {
+            address(i.a, true);
+            emit(Op::ret);
         } else if (i.op == Op::field) {
             auto p = address(i.a);
             guard(!p.index && p.dynamic == none && slots.at(i.dst).pointer && live.at(i.dst));
@@ -173,8 +201,8 @@ inline void specialize_memory(Function &f, Goal &goal) {
             auto &s = slots.at(p.object);
             Id val = load ? i.dst : i.b;
             auto &t = slots.at(val);
-            guard(t.pointer == s.pointer && t.count == 1 && s.bits == t.bits &&
-                  t.fp == s.fp && live.at(val));
+            guard(t.pointer == s.pointer && t.count == 1 && s.bits == t.bits && t.fp == s.fp &&
+                  live.at(val));
             if (t.pointer) {
                 guard(!p.index && p.dynamic == none && s.count == 1);
                 points.at(load ? val : p.object) = address(load ? p.object : val, true);
@@ -232,6 +260,8 @@ inline void specialize_memory(Function &f, Goal &goal) {
             }
             emit(i.op, i.dst, i.a, i.b, i.imm);
         }
+        if (ptrGoal && goal.after && i.op != Op::ret)
+            pointerTest();
         if (first == code.size())
             emit(Op::nop);
         if (pc == goal.pc) {
@@ -254,6 +284,15 @@ inline void specialize_memory(Function &f, Goal &goal) {
         target = emit(Op::ret, none, ret.a);
         goal.after = true;
         goal.test = {flag, Cmp::eq, 1};
+    }
+    if (!bypass.empty()) {
+        auto end = emit(Op::ret);
+        for (auto [branch, taken] : bypass) {
+            if (taken)
+                code[branch].alt = end;
+            else
+                code[branch].next = end;
+        }
     }
     goal.pc = target;
     f.entry = 0;

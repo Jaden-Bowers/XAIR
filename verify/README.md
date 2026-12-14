@@ -38,6 +38,26 @@ For embedding, link the in-tree CMake target XAIR::verify. Zero-initialize xv_co
 
 ## Scope and limits
 
+See the [path and buffer coverage report](paths.md) for the latest results. Rebuild clients and zero-initialize `xv_config` after the addition of `buffer_elements`.
+
+```sh
+v=build/verify/xair_check
+g=build/verify/xair_graph
+"$v" verify/tests/paths.c branch_write '$return' '$result' eq 42 \
+  --heap 1 --buffer 4 --input p.ref 1 1 --cases 1
+"$v" verify/tests/paths.c identity --list --heap 2
+"$v" verify/tests/paths.c identity '$return' '$result' ne 0 --heap 2
+"$g" lift verify/tests/paths.c /tmp/paths.xvi --partial
+"$v" /tmp/paths.xvi guarded '#3' '$result' eq 42 --graph
+```
+
+- `--partial` is an opt-in source import flag. Pass it in `xv_config.flags` or when lifting the snapshot. A failed statement ends the affected path at an unsupported instruction. A different path may still yield a replayed witness. Strict import remains the default. Always inspect the listing for the chosen mode before saving query locations.
+- `--heap N --buffer K` provides N objects per supported type with K scalar elements per scalar object. C callers set `heap_objects` and `buffer_elements`. K defaults to one and may be 1 through 64. Use the listing for names such as `p[1][2]`, element two of object one. The heap supports up to 512 input words. Bounds and pool sizes are part of the proof scope.
+- For a pointer-valued slot, `eq 0` and `ne 0` check nullness. A nonzero comparison value names a backing object from the listing's `choose` line. It tests storage identity, including offsets into the same array. These IDs are local to the session layout. Input selectors are separate, numbered 0 through N within each type. Pointer ordering queries are rejected.
+- Partial heap mode can represent opaque pointers for null and identity tests. If a void parameter is directly recovered as a single modeled type, the listing's ABI line records the chosen backing type. Ambiguous handles remain opaque. Opaque contents are unavailable. A field has its own storage identity.
+- Integer switches support grouped cases, fallthrough, default, break and loop continue. Case ranges, nested case labels inside other statements and unscoped switch declarations remain unsupported. Symbolic memory branches use guarded paths with at most 64 branch decisions per path and 4,096 total partition visits. Repeated memory regions and unresolved paths can yield unknown.
+- Short constant-size `memmove` and `memset` calls expand into byte operations. Replay also models bounded dynamic sizes, `memcpy` and `strlen` on supported storage. Overlapping `memcpy`, out-of-bounds operations and unterminated strings stop replay. Unmodeled external calls have no assumed return value or memory effects.
+
 See [typed source verification and benchmarks](types.md) for the new `.xvi` format, floating-point queries, enums and the finite input heap. Rebuild C clients and zero-initialize `xv_config` because it now includes `heap_objects`.
 
 `xair_graph lift file.c file.xvi` stores Clang layouts and independently loadable entry closures. Open an entry with `xair_check file.xvi ENTRY --list --graph --heap 2`. The optional heap gives typed pointer inputs independent selectors for null and shared objects. Exclusions apply only to the selected pool size and types.

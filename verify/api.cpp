@@ -62,6 +62,16 @@ Id location(const Function &f, const char *p) {
 Predicate predicate(const Function &f, Id pc, const xv_predicate &q) {
     auto id = str(q.slot) == "$result" && f.code.at(pc).op == Op::ret ? f.code[pc].a : slot(f, q.slot);
     auto &v = f.slots.at(id);
+    if (v.pointer) {
+        require(q.comparison == XV_EQ || q.comparison == XV_NE, "pointer predicates require eq or ne");
+        bool known = q.value == 0;
+        for (auto &i : f.code)
+            if (i.op == Op::choose)
+                for (auto obj : i.args)
+                    known |= q.value == Word(obj) + 1;
+        require(known, "unknown pointer object ID");
+        return {id, Cmp(q.comparison), q.value};
+    }
     require(!f.records.count(id) && !v.pointer && v.count == 1 && q.value <= mask(v.bits) &&
                 unsigned(q.comparison) <= XV_GE,
             "invalid scalar predicate");
@@ -80,9 +90,10 @@ const char *operation(Op op) {
 // storage and append a binding prologue to preserve every original PC.
 Program bindObjects(Program p, const xv_config &cfg) {
     auto &f = p.functions.at(cfg.entry);
+    require(!cfg.buffer_elements || cfg.heap_objects, "buffers require heap mode");
     if (cfg.heap_objects) {
         require(!cfg.distinct_objects && !cfg.alias_count, "use one pointer input model");
-        bind_heap(p, f, cfg.heap_objects);
+        bind_heap(p, f, cfg.heap_objects, cfg.buffer_elements ? cfg.buffer_elements : 1);
     }
     require(!cfg.alias_count || (cfg.distinct_objects && cfg.aliases && cfg.alias_count <= f.params),
             "invalid alias configuration");
@@ -215,7 +226,8 @@ void Run::check() {
     auto &f = s.fn;
     result.ir_bytes = s.bytes;
     result.functions = s.program.functions.size();
-    require(f.params <= 64, "argument budget");
+    require(f.params <= (s.program.abi.find(":typed-heap-") != std::string::npos ? 512u : 64u),
+            "argument budget");
     require(!q.range_count || (q.ranges && q.range_count <= f.params), "invalid ranges");
     require(!q.trace_count || (q.trace && q.trace_count <= 65536), "invalid trace");
     require(!q.invariant_count || (q.invariants && q.invariant_count <= 256), "invalid invariants");
@@ -386,6 +398,35 @@ void Run::check() {
     bool cyclic = false;
     for (Id i = 0; i < f.code.size(); ++i)
         cyclic |= f.code[i].next <= i || f.code[i].alt <= i;
+    // Check boundary shapes before allocating a solver for the closure.
+    // These probes can establish reachability only.
+    if (!small && !q.replay_only && limit >= 16 &&
+        s.program.abi.find(":typed-heap-") != std::string::npos) {
+        std::vector<Id> selectors;
+        for (auto &i : f.code)
+            if (i.op == Op::choose)
+                selectors.push_back(i.a);
+        for (size_t k = 0; k < std::min<size_t>(12, selectors.size() + 4); ++k) {
+            auto probe = args;
+            for (size_t j = 0; j < selectors.size(); ++j) {
+                auto id = selectors[j];
+                auto range = goal.inputs.at(id);
+                Word v = k == 0 ? 0 : k == 2 ? 1 + j % 2 : k >= 4 && k - 4 == j ? 0 : 1;
+                probe[id] = std::clamp(v, range.lo, range.hi);
+            }
+            if (k == 3)
+                for (auto &range : goal.inputs)
+                    probe[range.slot] = std::clamp(Word(1), range.lo, range.hi);
+            --limit;
+            try {
+                if (replay(*this, probe)) {
+                    accept("replayed heap boundary");
+                    return;
+                }
+            } catch (const std::exception &) { /* Other shapes may execute normally. */
+            }
+        }
+    }
     // Bit-blasting floating division can consume the entire budget before
     // replay sees even the endpoints. Try evenly spaced raw inputs first
     // for small straight-line kernels. A miss never proves exclusion.
@@ -399,8 +440,8 @@ void Run::check() {
         auto probe = args;
         for (size_t k = 0; k < samples; ++k) {
             timeout();
-            probe[0] = range.lo + Word(__uint128_t(range.hi - range.lo) * k /
-                                       std::max<size_t>(1, samples - 1));
+            probe[0] =
+                range.lo + Word(__uint128_t(range.hi - range.lo) * k / std::max<size_t>(1, samples - 1));
             try {
                 if (replay(*this, probe)) {
                     accept("replayed floating-point sample");
@@ -525,6 +566,11 @@ extern "C" const char *xair_verify_listing(xair_verify_session *handle) {
         for (xv::Id j = 0; j < f.code.size(); ++j) {
             auto &op = f.code[j];
             text << "#" << j << " " << op.label << " " << xv::operation(op.op) << " " << op.name;
+            if (op.op == xv::Op::choose) {
+                text << " objects";
+                for (auto obj : op.args)
+                    text << " " << (obj + 1) << "=" << f.slots.at(obj).name;
+            }
             if (op.dst != xv::none)
                 text << " dst=#" << op.dst;
             if (op.a != xv::none)

@@ -11,6 +11,7 @@
 namespace fs = std::filesystem;
 extern "C" unsigned char reference_loop(unsigned char);
 extern "C" uint32_t reference_adjust(uint32_t);
+extern "C" unsigned reference_switch(unsigned, unsigned);
 extern "C" unsigned reference_alias(unsigned, unsigned);
 extern "C" xv_result check_c(xair_verify_session *, const xv_request *);
 int main(int argc, char **argv) {
@@ -24,7 +25,7 @@ int main(int argc, char **argv) {
     std::unique_ptr<xair_verify_session, decltype(&xair_verify_close)> h(nullptr, xair_verify_close);
     xv_request q{};
     auto open = [&](const char *name, bool persist = false, bool graph = false, fs::path source = {},
-                    bool objects = false, unsigned heap = 0) {
+                    bool objects = false, unsigned heap = 0, unsigned buffer = 0, bool partial = false) {
         if (source.empty())
             source = dir / (graph ? "graph.json" : "sample.c");
         auto file = source.string();
@@ -35,6 +36,12 @@ int main(int argc, char **argv) {
         cfg.entry = name;
         cfg.distinct_objects = objects;
         cfg.heap_objects = heap;
+        cfg.buffer_elements = buffer;
+        const char *flag = "--partial";
+        if (partial) {
+            cfg.flags = &flag;
+            cfg.flag_count = 1;
+        }
         cfg.graph_json = graph;
         cfg.cache_dir = persist ? cache.c_str() : nullptr;
         char err[512]{};
@@ -456,6 +463,114 @@ int main(int argc, char **argv) {
     check(XV_REACHABLE);
     xv_range nullRoot{"p.ref", 0, 0};
     q.ranges = &nullRoot;
+    q.range_count = 1;
+    check(XV_UNKNOWN);
+    auto pathSource = dir / "paths.c";
+    xv_range live{"p.ref", 1, 1};
+    auto buffer = [&](const char *name) {
+        open(name, false, false, pathSource, false, 1, 4);
+        q.ranges = &live;
+        q.range_count = 1;
+    };
+    buffer("branch_write");
+    assert(check(XV_REACHABLE).witness[1] == 999);
+    q.target.value = 43;
+    check(XV_UNREACHABLE);
+    buffer("switch_write");
+    xv_range sw[] = {live, {"k", 2, 2}};
+    q.ranges = sw;
+    q.range_count = 2;
+    q.target.value = 20;
+    check(XV_REACHABLE);
+    q.target.value = 19;
+    check(XV_UNREACHABLE);
+    for (unsigned i = 0; i < 4; ++i) {
+        uint64_t words[] = {1, i, 0, 255, 0, 0};
+        q.ranges = &live;
+        q.range_count = 1;
+        q.witness = words;
+        q.witness_count = 6;
+        q.target.value = i < 2 ? 10 : i == 2 ? 20 : 0;
+        check(XV_REACHABLE, XV_ACCEPTED);
+    }
+    for (unsigned k = 0; k < 4; ++k)
+        for (unsigned byte = 0; byte < 256; ++byte) {
+            uint64_t words[] = {1, k, 0, byte, 0, 0};
+            q.witness = words;
+            q.witness_count = 6;
+            q.target.value = reference_switch(k, byte);
+            check(XV_REACHABLE, XV_ACCEPTED);
+            q.target.value ^= 1;
+            check(XV_UNKNOWN, XV_REJECTED);
+        }
+    open("switch_loop", false, false, pathSource);
+    n = 4;
+    q.witness = &n;
+    q.witness_count = 1;
+    q.target.value = 7;
+    check(XV_REACHABLE, XV_ACCEPTED);
+    open("identity", false, false, pathSource, false, 2);
+    for (unsigned k = 0; k <= 2; ++k) {
+        q.target.value = k ? k + 1 : 0;
+        assert(check(XV_REACHABLE).witness[0] == k);
+    }
+    q.ranges = &live;
+    q.range_count = 1;
+    q.target.value = 3;
+    check(XV_UNREACHABLE);
+    q.target.value = 0;
+    q.target.comparison = XV_NE;
+    check(XV_REACHABLE);
+    buffer("inside");
+    q.target.value = 0;
+    check(XV_UNREACHABLE);
+    buffer("at");
+    xv_range bounded[] = {
+        live, {"i", 0, 3}, {"p[1][0]", 0, 0}, {"p[1][1]", 1, 1}, {"p[1][2]", 42, 42}, {"p[1][3]", 0, 0}};
+    q.ranges = bounded;
+    q.range_count = 6;
+    assert(check(XV_REACHABLE).witness[1] == 2);
+    bounded[1].lo = bounded[1].hi = 4;
+    check(XV_UNKNOWN);
+    for (auto name : {"advance_buffer", "copy_overlap"}) {
+        buffer(name);
+        assert(check(XV_REACHABLE).witness[3] == 42);
+    }
+    buffer("fill");
+    check(XV_REACHABLE);
+    q.target.value = 0;
+    check(XV_UNREACHABLE);
+    uint64_t bytes[] = {1, 1, 2, 0, 4};
+    buffer("copy_bad");
+    q.witness = bytes;
+    q.witness_count = 5;
+    check(XV_UNKNOWN, XV_INCOMPLETE);
+    buffer("length");
+    q.witness = bytes;
+    q.witness_count = 5;
+    q.target.value = 2;
+    check(XV_REACHABLE, XV_ACCEPTED);
+    bytes[3] = 3;
+    check(XV_UNKNOWN, XV_INCOMPLETE);
+    open("load_void", false, false, pathSource);
+    n = 0x1234002a;
+    q.witness = &n;
+    q.witness_count = 1;
+    check(XV_REACHABLE, XV_ACCEPTED);
+    open("guarded", false, false, pathSource, false, 0, 0, true);
+    check(XV_REACHABLE);
+    open("from_handle", false, false, pathSource, false, 1, 0, true);
+    assert(check(XV_REACHABLE).witness[1] == 42);
+    open("assert_arm", false, false, pathSource, false, 0, 0, true);
+    n = 0;
+    q.witness = &n;
+    q.witness_count = 1;
+    check(XV_UNKNOWN, XV_INCOMPLETE);
+    n = 1;
+    check(XV_REACHABLE, XV_ACCEPTED);
+    open("external_branch", false, false, pathSource, false, 0, 0, true);
+    xv_range external{"n", 1, 1};
+    q.ranges = &external;
     q.range_count = 1;
     check(XV_UNKNOWN);
     fs::remove_all(tmp);
