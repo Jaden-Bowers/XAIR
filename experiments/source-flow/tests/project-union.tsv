@@ -1,0 +1,8 @@
+lcms	_cmsQuickSaturateByte	1
+lcms	_cmsQuantizeVal	3
+lcms	L2Fix2	1
+lcms	ab2Fix2	1
+lcms	L2Fix4	1
+lcms	ab2Fix4	1
+lcms	XYZ2Fix	1
+lcms	_cmsFloat2Half	1
