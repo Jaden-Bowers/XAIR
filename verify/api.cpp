@@ -1,0 +1,432 @@
+#include "engine.hpp"
+#include "horn_program.hpp"
+#include <atomic>
+#include <charconv>
+#include <cstdio>
+#include <memory>
+#include <sstream>
+namespace xv {
+namespace {
+// A solver context is short lived. Concurrent sessions share a process
+// quota so independent callers cannot accumulate unbounded live contexts.
+struct SolverSlot {
+    inline static std::atomic<unsigned> active{0};
+    SolverSlot() {
+        if (active.fetch_add(1) >= 4) {
+            --active;
+            throw std::runtime_error("solver concurrency budget");
+        }
+    }
+    ~SolverSlot() { --active; }
+};
+std::string str(const char *p) {
+    require(p && *p, "empty identifier");
+    std::string name(p);
+    require(name.size() <= 4096, "identifier too long");
+    return name;
+}
+Id numeric(const std::string &s, size_t bound) {
+    Id x = none;
+    auto end = s.data() + s.size();
+    auto parsed = std::from_chars(s.data() + 1, end, x);
+    require(parsed.ec == std::errc{} && parsed.ptr == end && x < bound, "invalid index");
+    return x;
+}
+Id slot(const Function &f, const char *p) {
+    auto s = str(p);
+    if (s[0] == '#')
+        return numeric(s, f.slots.size());
+    Id id = none;
+    for (Id k = 0; k < f.slots.size(); ++k)
+        if (f.slots[k].name == s) {
+            require(id == none, "ambiguous slot " + s);
+            id = k;
+        }
+    require(id != none, "missing slot " + s);
+    return id;
+}
+Id location(const Function &f, const char *p) {
+    auto s = str(p);
+    if (s[0] == '#')
+        return numeric(s, f.code.size());
+    Id id = none;
+    for (Id k = 0; k < f.code.size(); ++k)
+        if (s == "$return" ? f.code[k].op == Op::ret : f.code[k].label == s) {
+            require(id == none, "ambiguous operation " + s);
+            id = k;
+        }
+    require(id != none, "missing operation " + s);
+    return id;
+}
+Predicate predicate(const Function &f, Id pc, const xv_predicate &q) {
+    auto id = str(q.slot) == "$result" && f.code.at(pc).op == Op::ret ? f.code[pc].a : slot(f, q.slot);
+    auto &v = f.slots.at(id);
+    require(!v.pointer && v.count == 1 && q.value <= mask(v.bits) && unsigned(q.comparison) <= XV_GE,
+            "invalid scalar predicate");
+    return {id, Cmp(q.comparison), q.value};
+}
+const char *operation(Op op) {
+    static const char *names[] = {
+        "nop",     "constant", "copy", "cast",  "add",      "sub",    "mul",    "div",        "rem",
+        "shl",     "shr",      "and",  "or",    "xor",      "eq",     "ne",     "lt",         "le",
+        "gt",      "ge",       "neg",  "bnot",  "lnot",     "branch", "return", "call",       "indirect",
+        "address", "offset",   "load", "store", "function", "begin",  "end",    "unsupported"};
+    return names[unsigned(op)];
+}
+} // namespace
+Session::Session(Program p, const xv_config &cfg)
+    : program(std::move(p)), fn(program.functions.at(cfg.entry)), cache(program, cfg.cache_dir) {
+    size_t max = cfg.max_ir_bytes ? cfg.max_ir_bytes : 64u * 1024 * 1024;
+    for (auto &[key, f] : program.functions) {
+        require(key == f.name && f.params <= f.slots.size() && f.entry < f.code.size(),
+                "invalid function " + key);
+        bytes += sizeof(Function) + key.size() + f.name.size() + sizeof(Inst) * f.code.capacity() +
+                 sizeof(Slot) * f.slots.capacity();
+        for (auto &v : f.slots) {
+            require(v.bits && v.bits <= 64 && v.count && (!v.pointer || v.bits == 64), "invalid slot");
+            bytes += v.name.size();
+        }
+        for (auto &op : f.code)
+            bytes += op.name.size() + op.label.size() + op.args.capacity() * sizeof(Id);
+        require(bytes <= max, "decoded IR budget");
+    }
+}
+void Run::check() {
+    auto &q = request;
+    auto &f = s.fn;
+    result.ir_bytes = s.bytes;
+    result.functions = s.program.functions.size();
+    require(f.params <= 64, "argument budget");
+    require(!q.range_count || (q.ranges && q.range_count <= f.params), "invalid ranges");
+    require(!q.trace_count || (q.trace && q.trace_count <= 65536), "invalid trace");
+    require(!q.invariant_count || (q.invariants && q.invariant_count <= 256), "invalid invariants");
+    auto pc = location(f, q.target.location);
+    goal = {pc, q.after != 0, predicate(f, pc, q.target), {}};
+    std::vector<Word> args;
+    for (Id i = 0; i < f.params; ++i) {
+        auto &v = f.slots[i];
+        require(!v.pointer && v.count == 1, "entry requires scalar bindings");
+        goal.inputs.push_back({i, 0, mask(v.bits)});
+    }
+    std::unordered_set<Id> seen;
+    for (size_t j = 0; j < q.range_count; ++j) {
+        auto &a = q.ranges[j];
+        Id id = slot(f, a.parameter);
+        require(id < f.params && seen.insert(id).second && a.lo <= a.hi && a.hi <= goal.inputs[id].hi,
+                "invalid range");
+        goal.inputs[id] = {id, a.lo, a.hi};
+    }
+    auto valid = [&](const std::vector<Word> &v) {
+        if (v.size() != f.params)
+            return false;
+        for (auto &range : goal.inputs)
+            if (v[range.slot] < range.lo || v[range.slot] > range.hi)
+                return false;
+        return true;
+    };
+    std::ostringstream problem;
+    problem << f.name << ' ' << pc << ' ' << goal.after << ' ' << goal.test.slot << ' '
+            << int(goal.test.cmp) << ' ' << goal.test.value;
+    for (auto &a : goal.inputs) {
+        args.push_back(a.lo);
+        problem << ' ' << a.lo << ' ' << a.hi;
+    }
+    auto key = problem.str();
+    auto accept = [&](std::string reason) {
+        result.verdict = XV_REACHABLE;
+        s.reason = std::move(reason);
+        std::ostringstream w;
+        w << "trace " << s.cache.scope << " " << s.witness.size();
+        for (auto x : s.witness)
+            w << " " << x;
+        s.proof = w.str();
+        s.cache.write(key, s.proof + "\nv1 witness empty-external-frame " + key + "\n");
+    };
+    auto exclude = [&](const Answer &a) {
+        result.verdict = XV_UNREACHABLE;
+        s.reason = a.reason;
+        s.proof = a.proof;
+        if (a.proof.size() <= 262144 && !s.exclusions.count(key)) {
+            if (s.recent.size() >= 16) {
+                s.exclusions.erase(s.recent.front());
+                s.recent.pop_front();
+            }
+            s.recent.push_back(key);
+            s.exclusions.emplace(key, a);
+        }
+        const char *kind = a.reason == "checked inductive invariant" ? "invariant" : "exclusion";
+        s.cache.write(key, std::string(kind) + " " + s.cache.scope + " " + digest(key) + "\n" +
+                               "v1 exact-query empty-external-frame " + key + "\n" + a.proof);
+    };
+    if (q.witness || q.witness_count || q.trace_count) {
+        result.proposal = XV_INCOMPLETE;
+        require(!q.invariant_count, "supply one evidence type");
+        if (q.witness_count != f.params || (f.params && !q.witness)) {
+            result.proposal = XV_REJECTED;
+            s.reason = "argument count";
+            return;
+        }
+        if (f.params)
+            args.assign(q.witness, q.witness + f.params);
+        if (valid(args) && replay(*this, args)) {
+            accept("checked concrete execution");
+            result.proposal = XV_ACCEPTED;
+        } else {
+            result.proposal = XV_REJECTED;
+            s.reason = "proposed execution does not establish target";
+        }
+        return;
+    }
+    auto validate = [&](const std::vector<Invariant> &inv) {
+        SolverSlot lease;
+        Timer timer{result.solver_us};
+        return horn(f, goal, inv, timeout());
+    };
+    if (q.invariant_count) {
+        result.proposal = XV_INCOMPLETE;
+        std::vector<Invariant> invariants;
+        for (size_t j = 0; j < q.invariant_count; ++j) {
+            auto &x = q.invariants[j];
+            Id at = location(f, x.location);
+            invariants.push_back({at, predicate(f, at, x)});
+        }
+        auto answer = validate(invariants);
+        if (answer.kind == Answer::excluded) {
+            exclude(answer);
+            result.proposal = XV_ACCEPTED;
+        } else {
+            s.reason = answer.reason;
+            if (s.reason.rfind("invalid invariant", 0) == 0)
+                result.proposal = XV_REJECTED;
+        }
+        return;
+    }
+    if (!q.replay_only) {
+        auto hit = s.exclusions.find(key);
+        if (hit != s.exclusions.end()) {
+            ++result.cache_hits;
+            result.verdict = XV_UNREACHABLE;
+            s.reason = "reused " + hit->second.reason;
+            s.proof = hit->second.proof;
+            return;
+        }
+    }
+    std::istringstream record(s.cache.read(key));
+    std::string kind, scope;
+    size_t count = 0;
+    record >> kind >> scope;
+    if (!q.replay_only && kind == "invariant" && scope == s.cache.scope) {
+        std::string id, meta;
+        record >> id;
+        std::getline(record, meta);
+        std::getline(record, meta);
+        std::vector<Invariant> inv;
+        unsigned cmp;
+        Invariant item{};
+        while (inv.size() < 256 && record >> item.pc >> item.test.slot >> cmp >> item.test.value) {
+            if (cmp > XV_GE || item.pc >= f.code.size() || item.test.slot >= f.slots.size() ||
+                item.test.value > mask(f.slots[item.test.slot].bits)) {
+                inv.clear();
+                break;
+            }
+            item.test.cmp = Cmp(cmp);
+            inv.push_back(item);
+        }
+        if (id == digest(key) && !inv.empty() && record.eof()) {
+            auto checked = validate(inv);
+            if (checked.kind == Answer::excluded) {
+                ++result.cache_hits;
+                exclude(checked);
+                return;
+            }
+        }
+    }
+    if (kind == "trace" && scope == s.cache.scope && record >> count && count == f.params) {
+        std::vector<Word> inputs(count);
+        for (auto &x : inputs)
+            record >> x;
+        if (record && valid(inputs) && replay(*this, inputs)) {
+            ++result.cache_hits;
+            accept("replayed cached witness");
+            return;
+        }
+    }
+    size_t limit = q.max_cases ? q.max_cases : 256;
+    bool small = true;
+    size_t combinations = 1;
+    for (auto a : goal.inputs) {
+        if (a.hi - a.lo >= limit / combinations) {
+            small = false;
+            break;
+        }
+        combinations *= size_t(a.hi - a.lo + 1);
+    }
+    bool cyclic = false;
+    for (Id i = 0; i < f.code.size(); ++i)
+        cyclic |= f.code[i].next <= i || f.code[i].alt <= i;
+    if (!q.replay_only && (cyclic || !small || combinations > 1)) {
+        Answer ans;
+        {
+            SolverSlot lease;
+            Timer timer{result.solver_us};
+            ans = scalar(f, goal, timeout());
+            if (ans.kind == Answer::unknown && (cyclic || !small))
+                ans = horn_program(s.program, f, goal, timeout());
+        }
+        if (ans.kind == Answer::excluded) {
+            exclude(ans);
+            return;
+        }
+        if (ans.kind == Answer::possible && valid(ans.inputs)) {
+            try {
+                if (replay(*this, ans.inputs)) {
+                    accept(ans.reason + " (replayed)");
+                    return;
+                }
+            } catch (const std::exception &e) {
+                ans.reason = e.what();
+            }
+        }
+        s.reason = ans.reason;
+    }
+    bool complete = true;
+    std::string gap;
+    for (size_t k = 0; k < (small ? combinations : limit); ++k) {
+        timeout();
+        try {
+            if (replay(*this, args)) {
+                accept("concrete execution");
+                return;
+            }
+        } catch (const std::exception &e) {
+            complete = false;
+            gap = e.what();
+            if (gap.find("budget") != std::string::npos)
+                break;
+        }
+        for (auto a : goal.inputs) {
+            if (args[a.slot] < a.hi) {
+                ++args[a.slot];
+                break;
+            }
+            args[a.slot] = a.lo;
+        }
+    }
+    if (small && complete)
+        exclude({Answer::excluded,
+                 "complete finite replay",
+                 {},
+                 "enumerated " + std::to_string(combinations) + " inputs"});
+    else if (!gap.empty())
+        s.reason = gap;
+    else if (s.reason.empty())
+        s.reason = "input enumeration budget";
+}
+} // namespace xv
+struct xair_verify_session {
+    xv::Session session;
+    xair_verify_session(xv::Program p, const xv_config &cfg) : session(std::move(p), cfg) {}
+};
+extern "C" xair_verify_session *xair_verify_open(const xv_config *cfg, char *err, size_t n) {
+    using namespace xv;
+    try {
+        require(cfg && cfg->files && cfg->file_count && cfg->file_count <= 1024 &&
+                    cfg->flag_count <= 1024 && (!cfg->flag_count || cfg->flags),
+                "invalid configuration");
+        std::vector<std::string> paths, flags;
+        auto entry = str(cfg->entry);
+        for (size_t i = 0; i < cfg->file_count; ++i)
+            paths.push_back(str(cfg->files[i]));
+        for (size_t i = 0; i < cfg->flag_count; ++i)
+            flags.push_back(str(cfg->flags[i]));
+        require(!cfg->graph_json || (paths.size() == 1 && flags.empty()), "graph mode needs one export");
+        auto p = cfg->graph_json ? from_json(paths.front(), entry) : from_clang(paths, entry, flags);
+        return new xair_verify_session(std::move(p), *cfg);
+    } catch (const std::exception &e) {
+        if (err && n)
+            std::snprintf(err, n, "%s", e.what());
+    } catch (...) {
+        if (err && n)
+            std::snprintf(err, n, "source import failed");
+    }
+    return nullptr;
+}
+extern "C" const char *xair_verify_listing(xair_verify_session *handle) {
+    if (!handle)
+        return nullptr;
+    try {
+        auto &s = handle->session;
+        if (!s.listing.empty())
+            return s.listing.c_str();
+        auto &f = s.fn;
+        std::ostringstream text;
+        text << "entry " << f.name << " ABI " << s.program.abi << " scope " << s.cache.scope << "\n";
+        for (xv::Id i = 0; i < f.slots.size(); ++i) {
+            auto &v = f.slots[i];
+            text << (i < f.params ? "parameter" : "slot") << " #" << i << " " << v.name << " "
+                 << (v.pointer ? "ptr"
+                     : v.sign  ? "i"
+                               : "u")
+                 << v.bits << " x" << v.count << "\n";
+        }
+        for (xv::Id j = 0; j < f.code.size(); ++j) {
+            auto &op = f.code[j];
+            text << "#" << j << " " << op.label << " " << xv::operation(op.op) << " " << op.name;
+            if (op.dst != xv::none)
+                text << " dst=#" << op.dst;
+            if (op.a != xv::none)
+                text << " a=#" << op.a;
+            if (op.b != xv::none)
+                text << " b=#" << op.b;
+            if (op.op == xv::Op::constant)
+                text << " value=" << op.imm;
+            if (op.next != xv::none)
+                text << " next=#" << op.next;
+            if (op.alt != xv::none)
+                text << " alt=#" << op.alt;
+            text << "\n";
+        }
+        s.listing = text.str();
+        return s.listing.c_str();
+    } catch (...) {
+        return nullptr;
+    }
+}
+extern "C" xv_result xair_verify_check(xair_verify_session *handle, const xv_request *req) {
+    if (!handle || !req) {
+        xv_result bad{};
+        bad.reason = "invalid request";
+        return bad;
+    }
+    auto &s = handle->session;
+    s.witness.clear();
+    s.trace.clear();
+    s.reason.clear();
+    s.proof.clear();
+    xv::Run run{s, *req, {}};
+    try {
+        run.check();
+    } catch (const std::exception &e) {
+        run.result.verdict = XV_UNKNOWN;
+        try {
+            s.reason = e.what();
+        } catch (...) {
+        }
+    } catch (...) {
+        run.result.verdict = XV_UNKNOWN;
+    }
+    auto &v = run.result;
+    v.elapsed_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(xv::Clock::now() - run.start).count();
+    v.reason = s.reason.c_str();
+    v.proof = s.proof.c_str();
+    v.scope = s.cache.scope.c_str();
+    v.witness = s.witness.data();
+    v.witness_count = s.witness.size();
+    v.trace = s.trace.data();
+    v.trace_count = s.trace.size();
+    return v;
+}
+extern "C" void xair_verify_close(xair_verify_session *handle) {
+    delete handle;
+}

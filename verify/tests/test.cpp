@@ -1,0 +1,192 @@
+#include "xair_verify.h"
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+namespace fs = std::filesystem;
+extern "C" unsigned char reference_loop(unsigned char);
+extern "C" xv_result check_c(xair_verify_session *, const xv_request *);
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    fs::path dir = argv[1];
+    auto tmp =
+        fs::temp_directory_path() /
+        ("xair-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert(fs::create_directory(tmp));
+    auto cache = (tmp / "cache").string();
+    std::unique_ptr<xair_verify_session, decltype(&xair_verify_close)> h(nullptr, xair_verify_close);
+    xv_request q{};
+    auto open = [&](const char *name, bool persist = false, bool graph = false, fs::path source = {}) {
+        if (source.empty())
+            source = dir / (graph ? "graph.json" : "sample.c");
+        auto file = source.string();
+        const char *path = file.c_str();
+        xv_config cfg{};
+        cfg.files = &path;
+        cfg.file_count = 1;
+        cfg.entry = name;
+        cfg.graph_json = graph;
+        cfg.cache_dir = persist ? cache.c_str() : nullptr;
+        char err[512]{};
+        h.reset(xair_verify_open(&cfg, err, sizeof err));
+        if (!h)
+            std::fprintf(stderr, "%s\n", err);
+        assert(h && xair_verify_listing(h.get()));
+        q = {};
+        q.max_cases = 1;
+        q.timeout_ms = 10000;
+        q.target = {"$return", "$result", XV_EQ, 42};
+    };
+    auto check = [&](xv_verdict verdict, xv_proposal status = XV_ABSENT) {
+        auto r = check_c(h.get(), &q);
+        if (r.verdict != verdict || r.proposal != status)
+            std::fprintf(stderr, "%s: %s (%d,%d)\n", q.target.location, r.reason, r.verdict, r.proposal);
+        assert(r.verdict == verdict && r.proposal == status && r.functions && r.ir_bytes);
+        return r;
+    };
+    open("loop");
+    q.target = {"done", "x", XV_EQ, 42};
+    auto first = check(XV_REACHABLE);
+    assert(first.witness_count == 1 && first.trace_count);
+    uint64_t n = first.witness[0];
+    std::vector<uint32_t> trace(first.trace, first.trace + first.trace_count);
+    q.witness = &n;
+    q.witness_count = 1;
+    q.trace = trace.data();
+    q.trace_count = trace.size();
+    check(XV_REACHABLE, XV_ACCEPTED);
+    trace.back()++;
+    check(XV_UNKNOWN, XV_REJECTED);
+    q.trace_count = 0;
+    xv_range zero{"n", 0, 0};
+    q.ranges = &zero;
+    q.range_count = 1;
+    check(XV_UNKNOWN, XV_REJECTED);
+    q.range_count = 0;
+    for (n = 0; n < 256; ++n) {
+        q.target.value = reference_loop((unsigned char)n);
+        check(XV_REACHABLE, XV_ACCEPTED);
+        q.target.value ^= 1;
+        check(XV_UNKNOWN, XV_REJECTED);
+    }
+    q.witness = nullptr;
+    q.witness_count = 0;
+    q.target.value = 43;
+    check(XV_UNREACHABLE);
+    assert(check(XV_UNREACHABLE).cache_hits);
+    q.replay_only = 1;
+    check(XV_UNKNOWN);
+    q.max_cases = 256;
+    assert(check(XV_UNREACHABLE).cases == 256);
+    q.max_steps = 1;
+    check(XV_UNKNOWN);
+    open("loop", false, true);
+    q.target = {"e8ab9fc68fc1b19e7d88.9", "x", XV_EQ, 6};
+    xv_range two{"n", 0, 1};
+    q.ranges = &two;
+    q.range_count = 1;
+    q.max_cases = 2;
+    assert(check(XV_REACHABLE).witness[0] == 1);
+    open("bounded", true);
+    const xv_predicate inv = {"head", "x", XV_LE, 5};
+    const xv_predicate bad = {"head", "x", XV_LE, 4};
+    q.target = {"head", "x", XV_GT, 5};
+    q.invariants = &inv;
+    q.invariant_count = 1;
+    check(XV_UNREACHABLE, XV_ACCEPTED);
+    q.invariants = &bad;
+    check(XV_UNKNOWN, XV_REJECTED);
+    open("bounded", true);
+    q.target = {"head", "x", XV_GT, 5};
+    assert(check(XV_UNREACHABLE).cache_hits == 1);
+    open("update");
+    xv_range fixed{"n", 7, 7};
+    q.ranges = &fixed;
+    q.range_count = 1;
+    q.target = {"#3", "n", XV_EQ, 7};
+    check(XV_REACHABLE);
+    q.after = 1;
+    check(XV_UNREACHABLE);
+    q.target.value = 9;
+    check(XV_REACHABLE);
+    for (auto name : {"via", "alias"}) {
+        open(name);
+        n = 7;
+        q.witness = &n;
+        q.witness_count = 1;
+        q.target.value = name[0] == 'v' ? 8 : 7;
+        check(XV_REACHABLE, XV_ACCEPTED);
+    }
+    open("twice");
+    q.ranges = &fixed;
+    q.range_count = 1;
+    q.target.value = 14;
+    auto rec = check(XV_REACHABLE);
+    assert(rec.cache_hits && rec.summaries == 8);
+    assert(check(XV_REACHABLE).summaries == 0);
+    open("overflow");
+    xv_range mx{"x", 2147483647, 2147483647};
+    q.ranges = &mx;
+    q.range_count = 1;
+    check(XV_UNKNOWN);
+    open("shifted");
+    q.target.value = 520000;
+    assert(check(XV_REACHABLE).witness[0] == 519998);
+    open("sum");
+    q.target.value = 520000;
+    assert(check(XV_REACHABLE).witness[0] == 519993);
+    auto file = tmp / "helper.c";
+    auto change = [&](int i) {
+        std::ofstream(file) << "unsigned inner(unsigned n){return n+" << i
+                            << "u;} unsigned outer(unsigned n){return inner(n);}";
+        open("outer", true, false, file);
+        q.ranges = &fixed;
+        q.range_count = 1;
+        q.target.value = 8;
+    };
+    change(1);
+    std::string scope = check(XV_REACHABLE).scope;
+    change(1);
+    assert(check(XV_REACHABLE).cache_hits);
+    for (auto &entry : fs::directory_iterator(cache))
+        std::ofstream(entry.path()) << "trace " << scope << " 1 9";
+    change(1);
+    assert(!check(XV_REACHABLE).cache_hits);
+    change(2);
+    auto stale = check(XV_UNREACHABLE);
+    assert(!stale.cache_hits && scope != stale.scope);
+    open("test::narrow", false, false, dir / "clang_cpp.cpp");
+    n = 261;
+    q.witness = &n;
+    q.witness_count = 1;
+    q.target.value = 5;
+    check(XV_REACHABLE, XV_ACCEPTED);
+    open("byte_view", false, false, dir / "clang_input.c");
+    n = 4660;
+    q.witness = &n;
+    q.witness_count = 1;
+    q.target.value = 18;
+    check(XV_REACHABLE, XV_ACCEPTED);
+    auto a = (dir / "clang_input.c").string(), b = (dir / "clang_other.c").string();
+    const char *paths[] = {a.c_str(), b.c_str()};
+    xv_config config{};
+    config.files = paths;
+    config.file_count = 2;
+    config.entry = "cross";
+    char error[512]{};
+    h.reset(xair_verify_open(&config, error, sizeof error));
+    assert(h);
+    n = 7;
+    q.target.value = 21;
+    assert(check(XV_REACHABLE, XV_ACCEPTED).functions == 2);
+    config.max_ir_bytes = 1;
+    assert(!xair_verify_open(&config, error, sizeof error));
+    config.max_ir_bytes = 0;
+    config.entry = "uses_global";
+    assert(!xair_verify_open(&config, error, sizeof error));
+    fs::remove_all(tmp);
+}

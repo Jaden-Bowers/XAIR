@@ -1,0 +1,81 @@
+# Native source-state verifier
+
+This optional C++17 library accepts a fixed problem from a client and checks candidate evidence separately. Its public interface is [C](include/xair_verify.h). It links the existing XAIR Symbolic library and Z3. The source path uses Clang or a normalized v1 source export. The other representations and binary lifter are unchanged.
+
+## Build and try it
+
+Use the top-level build with LLVM and Clang 21.1 development files, RapidJSON headers, and the normal XAIR dependencies. The tested target is little-endian x86-64 Ubuntu under WSL with GCC or Clang and Z3 5.0.0. Integer replay uses the compiler's 128-bit integer extension. Set XAIR_VERIFY_JSON to the directory containing rapidjson/document.h when it is outside the include search path.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DXAIR_BUILD_ALL=ON -DXAIR_BUILD_CLANG_CFG=ON -DXAIR_BUILD_VERIFY=ON -DBUILD_TESTING=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+v=build/verify/xair_check
+f=verify/tests/sample.c
+"$v" "$f" loop --list
+"$v" "$f" loop done x eq 42 --witness 7
+"$v" "$f" loop done x eq 43 --cases 1 --repeat 2
+"$v" "$f" loop done x eq 43 --replay
+"$v" "$f" bounded head x gt 5 --invariant head x le 5
+"$v" "$f" twice '$return' '$result' eq 120 --input n 60 60 --repeat 2
+"$v" verify/tests/clang_input.c cross '$return' '$result' eq 21 --file verify/tests/clang_other.c --witness 7
+"$v" verify/tests/graph.json loop e8ab9fc68fc1b19e7d88.9 x eq 6 --graph --input n 0 1
+```
+
+The CLI exits 0 for either definite verdict and 2 for unknown or an error. Read the verdict itself. Use --list for the entry's slots, instruction indices and labels. Select an operation by label, saved ID or #index. $return requires one return operation. $result selects its operand. Queries observe the entry frame before the operation by default. Use --after for the post-state. Repeat --input for inclusive **raw bit-pattern** bounds on separate scalar parameters. The comparison uses the slot's signedness. All CLI numbers are decimal unsigned patterns. Omitted ranges span the type. Repeat --flag to supply shared compiler arguments.
+
+For embedding, link the in-tree CMake target XAIR::verify. Zero-initialize xv_config and xv_request. Open a session per immutable entry and source snapshot. Handle a null session as unknown with the supplied diagnostic. Call xair_verify_check repeatedly on one thread, copy any output arrays or strings before the next query, then call xair_verify_close. Reopen after source changes. See [the API tests](tests/test.cpp) and [C caller](tests/reference.c).
+
+## What a result means
+
+- **Reachable** requires concrete execution to the requested state. Supply one --witness per input in parameter order and optionally repeat --pc for the exact outer-frame trace through the hit. The verifier checks all branches and nested calls. Supplied evidence cannot change input bounds.
+- **Unreachable** requires a full straight-line XAIR Symbolic UNSAT result, a checked inductive proof, or complete finite enumeration with no missing cases. A supplied --invariant applies before its operation. Repeat it to form conjunctions or annotate multiple cut points. Checking uses SMT for initiation, preservation and target exclusion without running Spacer.
+- **Unknown** covers missing semantics, failed checks, exhausted resources and unresolved searches. Proposal status is independent. For example, changing the bound on x in the invariant above to 4 produces a rejected proposal and unknown verdict. Resubmit without evidence to request automatic search.
+- Missing evidence enables local solving, then Spacer where applicable, then bounded replay. Live values and initialization tags cross Horn region boundaries. Derivable candidates require replay. A separate SMT check validates Spacer covers against the encoded transitions. Unsupported or undefined behavior cannot justify an exclusion. --replay disables automatic solvers. The proof field may contain a diagnostic summary, a checked invariant or a witness record. It is not a portable standalone proof for every backend.
+
+## Scope and limits
+
+The semantics cover a sequential, fixed-width integer subset, local objects and arrays, casts and promotions, byte views on little-endian integers, branches, loops, direct calls and selected resolved function pointers. A signed overflow encountered during replay stops that execution. Entry parameters must be scalar integers. Conservative rejection includes ambiguous symbols, many global and external effects, variadic calls, nontrivial C++ lifetime behavior and unsupported evaluation orders. Use trusted normalized graphs matching this ABI and trusted project build inputs. Treat verdicts as scoped to the selected frontend's lowered semantics.
+
+Direct import accepts up to 128 translation units sharing flags, 32 MiB of main files and 512 MiB of accounted AST storage. Lowering follows reachable dependencies. ASTs coexist during import and the v1 reader parses and indexes the complete JSON document. The default 64 MiB IR estimate is checked after lowering. These checks do not cap transient parsing memory. There is no compilation database driver or on-disk paging of the source graph in this target.
+
+Horn search expands acyclic direct scalar calls up to 64 levels, 16,384 instructions and 4,096 slots. Pointer effects, indirect calls and recursion use replay. The recursive cache stores exact completed pure calls for specific inputs, including mutually dependent calls. It cannot infer a general recursive invariant. Replay caps depth at 128, frame accounting at 16 MiB and the outer trace at 65,536 operations. Default query limits are 3,000 ms, 1,000,000 replay steps and 256 enumeration cases. --timeout, --steps and --cases control these separately. Solver witnesses and cache checks are additional replay attempts.
+
+A process allows four concurrent solver calls through the API. The local symbolic context has a 256 MiB budget. Horn search limits relations, terms, time and solver work. There is no hard in-process Z3 memory cap. Linux --isolate puts import and all repeats in one worker with a 2 GiB address-space limit and a 30-second alarm. Timeouts within the library are cooperative. A worker killed by the supervisor gives no definite result for the unfinished query.
+
+## Repeated queries
+
+The session retains up to 4,096 pure value summaries and 16 checked exclusions. A private --cache directory stores records up to 256 KiB each. Manage overall disk usage externally. SHA-256 covers the semantic version, ABI and all lowered dependencies including callee bodies. The query key also includes position, operand, comparison and all input ranges. A changed helper invalidates the caller when reopened. Disk witnesses are replayed and user invariants are checked again. Other disk exclusions are audit records only. Supplied evidence always receives its own check. Pure summaries and fast exclusion reuse are session-local.
+
+## Measurements on 14 December 2026
+
+Release build under WSL. All 35 integrated tests passed. The new API suite compared every byte input with a separately compiled C loop and checked a wrong result for each. Tests also cover later loop visits, malformed traces, invalid invariants, C and C++ inputs, helper changes and corrupt witness records. A separate Clang 21 ASan/UBSan build of the verifier passed the API suite.
+
+The table uses the commands above with --repeat 21. Each row starts with a fresh process. Times are microseconds inside the API, excluding import. The median and nearest-rank p95 use the next 20 queries. Isolated repeats share a single Linux child. Sub-microsecond times round down to zero.
+
+| Query | First | Warm median / p95 | Isolated first | Isolated warm median / p95 |
+|---|---:|---:|---:|---:|
+| Loop 43, Spacer and checked exclusion reuse | 33088 | <1 / 2 | 31533 | <1 / 2 |
+| Loop 43, exhaustive replay | 2460 | 2460 / 2734 | 2570 | 2464 / 2780 |
+| Supplied bound 5, rechecked each time | 11195 | 8820 / 9156 | 10619 | 8579 / 8910 |
+| sum returns 520000, XAIR Symbolic | 6898 | 612 / 714 | 6791 | 613 / 903 |
+| twice(60), pure recursion | 104 | 2 / 4 | 106 | 2 / 3 |
+
+The isolated and in-process scalar medians were close on this machine. These are serial measurements. They do not establish a parallel throughput advantage. The verifier keeps in-process execution as the default.
+
+Selected v1 exports in D:\Datasets\XAIR-test-rep were checked in separate processes with a warm filesystem. Wall time and peak RSS from GNU time include import. Each definite query lowered one function. Use --graph and $return / $result unless an operation is specified.
+
+| Export and entry | Predicate and input range | Result | Wall ms | Peak KiB |
+|---|---|---|---:|---:|
+| zlib/input/project.json gz_intmax | == 2147483647 | reachable | 150 | 124648 |
+| libxml2/input/uri.json is_hex #8 | == 1, c 0–47 | unreachable | 130 | 144028 |
+| libxml2/input/uri.json is_hex #8 | == 1, c 48–57 | reachable | 110 | 140684 |
+| libxml2/input/chvalid.json xmlIsChar | == 0, ch 32–126 | unreachable | 180 | 175364 |
+| libxml2/input/dict.json xmlDictCombineHash | == 0 | unreachable | 30 | 111804 |
+| libxml2/input/encoding.json xmlEncConvertError | == 0, code 0–255 | reachable | 50 | 120748 |
+| lcms/input/cmsalpha.json FormatterPos #15 | == 5, frm 0–255 | unreachable | 120 | 152832 |
+| libxml2/input/parser.json xmlCtxtUseOptions | == 0 | unknown, storage | 190 | 150696 |
+| tinyxml2/input/project.json 8ccb6a5adfd75aa5e831.2779 | == 1 | unknown, method | 30 | 80512 |
+
+Replay agreed on the six finite examples checked separately. The hash example used a checked Spacer exclusion. The examples are selected functional checks and cannot estimate whole-project coverage or accuracy.

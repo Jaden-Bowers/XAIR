@@ -1,0 +1,65 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct xair_verify_session xair_verify_session;
+typedef enum { XV_UNKNOWN, XV_REACHABLE, XV_UNREACHABLE } xv_verdict;
+typedef enum { XV_ABSENT, XV_ACCEPTED, XV_REJECTED, XV_INCOMPLETE } xv_proposal;
+typedef enum { XV_EQ, XV_NE, XV_LT, XV_LE, XV_GT, XV_GE } xv_comparison;
+typedef struct {
+    const char *location; /* operation label, #index or $return (unique return) */
+    const char *slot;     /* unique name or #index */
+    xv_comparison comparison;
+    uint64_t value; /* raw bit pattern */
+} xv_predicate;
+typedef struct {
+    const char *parameter;
+    uint64_t lo, hi;
+} xv_range;
+typedef struct {
+    const char *const *files;
+    size_t file_count;
+    const char *entry;
+    int graph_json;
+    const char *const *flags;
+    size_t flag_count;
+    const char *cache_dir; /* optional private directory */
+    size_t max_ir_bytes;   /* decoded IR budget. Zero selects default */
+} xv_config;
+typedef struct {
+    xv_predicate target;
+    int after;
+    const xv_range *ranges;
+    size_t range_count;
+    const uint64_t *witness; /* concrete argument vector when supplied */
+    size_t witness_count;
+    const uint32_t *trace; /* optional outer-frame PC sequence through target */
+    size_t trace_count;
+    const xv_predicate *invariants;
+    size_t invariant_count;
+    unsigned timeout_ms, max_steps, max_cases; /* zero selects defaults */
+    int replay_only;                           /* disable automatic theorem solvers */
+} xv_request;
+typedef struct {
+    xv_verdict verdict;
+    xv_proposal proposal;
+    /* Pointers valid until next query on this session or close. */
+    const char *reason, *proof, *scope;
+    const uint64_t *witness;
+    size_t witness_count;
+    const uint32_t *trace;
+    size_t trace_count;
+    uint64_t steps, cases, cache_hits, summaries, elapsed_us, ir_bytes, functions;
+    uint64_t solver_us, replay_us;
+} xv_result;
+/* A session owns one immutable source snapshot. Use one thread per session.
+ * On failure open returns NULL and writes a diagnostic if space is supplied. */
+xair_verify_session *xair_verify_open(const xv_config *, char *error, size_t capacity);
+const char *xair_verify_listing(xair_verify_session *);
+xv_result xair_verify_check(xair_verify_session *, const xv_request *);
+void xair_verify_close(xair_verify_session *);
+#ifdef __cplusplus
+}
+#endif

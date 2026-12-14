@@ -1,0 +1,344 @@
+#include "engine.hpp"
+#include <sstream>
+#include <tuple>
+namespace xv {
+namespace {
+struct Cell {
+    const Slot *type;
+    Word id;
+    std::vector<Word> elements, defined;
+    bool live = true;
+};
+struct Frame {
+    std::vector<Cell> cells;
+};
+struct Pointer {
+    Word frame, object;
+    Id slot;
+    Word offset;
+    std::string function;
+};
+struct Hit {};
+struct Machine {
+    Run &r;
+    std::vector<Frame> frames;
+    std::vector<Pointer> pointers{{0, 0, 0, 0, {}}};
+    std::vector<Id> trace;
+    Word serial = 0, allocated = 0;
+    explicit Machine(Run &run) : r(run) {}
+    Word ptr(Pointer p) {
+        require(pointers.size() < 65536, "pointer budget");
+        pointers.push_back(std::move(p));
+        return pointers.size() - 1;
+    }
+    Cell &deref(const Pointer &p) {
+        require(p.function.empty() && p.object && p.frame < frames.size(), "invalid pointer");
+        auto &c = frames.at(p.frame).cells.at(p.slot);
+        require(c.live && c.id == p.object, "expired object");
+        return c;
+    }
+    static size_t stride(const Slot &s) { return (s.bits + 7) / 8; }
+    static Word read(Cell &c) {
+        require(c.live && c.type->count == 1 && c.defined[0] == mask(c.type->bits),
+                "uninitialized or expired value");
+        return c.elements[0];
+    }
+    static void write(Cell &c, Word x) {
+        require(c.live && c.type->count == 1, "invalid destination");
+        auto m = mask(c.type->bits);
+        c.elements[0] = x & m;
+        c.defined[0] = m;
+    }
+    Word access(Word token, const Slot &type, bool store, Word value = 0) {
+        auto p = pointers.at(token);
+        auto &c = deref(p);
+        auto bytes = stride(*c.type);
+        auto index = p.offset / bytes;
+        auto sub = p.offset % bytes;
+        require(index < c.type->count && type.count == 1, "outside object");
+        bool byte = type.bits == 8 && !type.pointer && !c.type->pointer && c.type->bits % 8 == 0;
+        require(byte || (!sub && type.bits == c.type->bits && type.pointer == c.type->pointer),
+                "unsupported memory view");
+        auto shift = unsigned(sub * 8);
+        Word m = mask(type.bits) << shift;
+        if (store) {
+            c.elements[index] = (c.elements[index] & ~m) | ((value << shift) & m);
+            c.defined[index] |= m;
+        }
+        require((c.defined[index] & m) == m, "uninitialized memory");
+        return (c.elements[index] & m) >> shift;
+    }
+    static bool holds(const Predicate &q, Cell &cell) {
+        auto a = number(read(cell), *cell.type), b = number(q.value, *cell.type);
+        switch (q.cmp) {
+        case Cmp::eq:
+            return a == b;
+        case Cmp::ne:
+            return a != b;
+        case Cmp::lt:
+            return a < b;
+        case Cmp::le:
+            return a <= b;
+        case Cmp::gt:
+            return a > b;
+        case Cmp::ge:
+            return a >= b;
+        }
+        throw std::runtime_error("invalid comparison");
+    }
+    Word calculate(const Inst &i, Frame &f) {
+        auto &d = *f.cells.at(i.dst).type;
+        auto &l = f.cells.at(i.a);
+        auto &s = *l.type;
+        auto x = read(l);
+        auto a = number(x, s);
+        if (i.op == Op::cast || i.op == Op::copy) {
+            if (d.bits == 1)
+                return x != 0;
+            require(d.pointer == s.pointer || x == 0, "pointer conversion");
+            return Word(a);
+        }
+        if (i.op == Op::lnot)
+            return !x;
+        auto checked = [&](__int128 v) {
+            if (d.sign) {
+                __int128 lim = __int128(1) << (d.bits - 1);
+                require(v >= -lim && v < lim, "signed overflow");
+            }
+            return Word(v);
+        };
+        if (i.op == Op::neg) {
+            require(!s.pointer, "pointer negation");
+            return checked(-a);
+        }
+        if (i.op == Op::bnot) {
+            require(!s.pointer, "pointer complement");
+            return ~x;
+        }
+        auto &right = f.cells.at(i.b);
+        auto y = read(right);
+        auto b = number(y, *right.type);
+        if (s.pointer || right.type->pointer) {
+            require((i.op == Op::eq || i.op == Op::ne) && (s.pointer || !x) &&
+                        (right.type->pointer || !y),
+                    "unsupported pointer comparison");
+            auto &p = pointers.at(x);
+            auto &q = pointers.at(y);
+            if (x && p.function.empty())
+                deref(p);
+            if (y && q.function.empty())
+                deref(q);
+            if (x && y && p.object != q.object)
+                require(!p.offset && !q.offset, "ambiguous adjacent objects");
+            bool equal = p.object == q.object && p.offset == q.offset && p.function == q.function;
+            return equal == (i.op == Op::eq);
+        }
+        switch (i.op) {
+        case Op::add:
+            return checked(a + b);
+        case Op::sub:
+            return checked(a - b);
+        case Op::mul:
+            return d.sign ? checked(a * b) : x * y;
+        case Op::div:
+        case Op::rem:
+            require(b != 0, "division by zero");
+            require(!s.sign || a != -(__int128(1) << (s.bits - 1)) || b != -1,
+                    "signed division overflow");
+            return Word(i.op == Op::div ? a / b : a % b);
+        case Op::shl:
+        case Op::shr:
+            require(b >= 0 && b < s.bits, "invalid shift");
+            if (i.op == Op::shr)
+                return Word(a >> unsigned(b));
+            require(a >= 0, "negative left shift");
+            return checked(a << unsigned(b));
+        case Op::band:
+            return x & y;
+        case Op::bor:
+            return x | y;
+        case Op::bxor:
+            return x ^ y;
+        case Op::eq:
+            return a == b;
+        case Op::ne:
+            return a != b;
+        case Op::lt:
+            return a < b;
+        case Op::le:
+            return a <= b;
+        case Op::gt:
+            return a > b;
+        case Op::ge:
+            return a >= b;
+        default:
+            throw std::runtime_error("unsupported operation");
+        }
+    }
+    Word call(const Function &fn, const std::vector<Word> &args) {
+        require(args.size() == fn.params && frames.size() < 128, "call signature or depth limit");
+        bool root = frames.empty();
+        auto &cache = r.s.cache;
+        std::string key;
+        if (!root && cache.pure.count(fn.name)) {
+            key = std::to_string(fn.name.size()) + ":" + fn.name;
+            for (auto a : args)
+                key += ":" + std::to_string(a);
+            auto it = cache.known.find(key);
+            if (it != cache.known.end()) {
+                ++r.result.cache_hits;
+                return it->second;
+            }
+        }
+        Frame frame;
+        Word cost = 0;
+        for (auto &s : fn.slots) {
+            cost += sizeof(Cell) + Word(s.count) * 16;
+            require(allocated + cost <= 16 * 1024 * 1024, "frame memory budget");
+            frame.cells.push_back(
+                {&s, ++serial, std::vector<Word>(s.count), std::vector<Word>(s.count)});
+        }
+        allocated += cost;
+        for (Id i = 0; i < args.size(); ++i)
+            write(frame.cells[i], args[i]);
+        frames.push_back(std::move(frame));
+        Id pc = fn.entry;
+        for (;;) {
+            auto &f = frames.back();
+            auto &op = fn.code.at(pc);
+            if (++r.result.steps > (r.request.max_steps ? r.request.max_steps : 1000000u))
+                throw std::runtime_error("step budget");
+            if ((r.result.steps & 255u) == 0)
+                r.timeout();
+            if (root) {
+                if (trace.size() >= 65536)
+                    throw std::runtime_error("trace budget");
+                trace.push_back(pc);
+            }
+            auto hit = [&](bool after) {
+                if (root && r.goal.pc == pc && r.goal.after == after &&
+                    holds(r.goal.test, frames.back().cells.at(r.goal.test.slot))) {
+                    if (r.request.trace_count &&
+                        (trace.size() != r.request.trace_count ||
+                         !std::equal(trace.begin(), trace.end(), r.request.trace)))
+                        return;
+                    throw Hit{};
+                }
+            };
+            hit(false);
+            auto get = [&](Id id) { return read(f.cells.at(id)); };
+            auto put = [&](Word x) { write(f.cells.at(op.dst), x); };
+            Id next = op.next == none ? pc + 1 : op.next;
+            switch (op.op) {
+            case Op::nop:
+                break;
+            case Op::constant:
+                put(op.imm);
+                break;
+            case Op::branch:
+                if (!get(op.a))
+                    next = op.alt;
+                break;
+            case Op::begin:
+            case Op::end: {
+                auto &c = f.cells.at(op.a);
+                c.live = op.op == Op::begin;
+                c.id = ++serial;
+                std::fill(c.defined.begin(), c.defined.end(), 0);
+                break;
+            }
+            case Op::address: {
+                auto &c = f.cells.at(op.a);
+                require(c.live, "address of expired object");
+                put(ptr({frames.size() - 1, c.id, op.a, 0, {}}));
+                break;
+            }
+            case Op::offset: {
+                auto p = pointers.at(get(op.a));
+                auto &c = deref(p);
+                auto b = number(get(op.b), *f.cells.at(op.b).type);
+                require(op.imm && op.imm <= UINT32_MAX, "invalid stride");
+                auto off = __int128(p.offset) + b * op.imm;
+                require(off >= 0 && off <= c.type->count * stride(*c.type), "invalid pointer offset");
+                p.offset = Word(off);
+                put(ptr(p));
+                break;
+            }
+            case Op::load:
+                put(access(get(op.a), *f.cells.at(op.dst).type, false));
+                break;
+            case Op::store:
+                access(get(op.a), *f.cells.at(op.b).type, true, get(op.b));
+                break;
+            case Op::function:
+                put(ptr({0, 0, 0, 0, op.name}));
+                break;
+            case Op::call:
+            case Op::indirect: {
+                auto name = op.op == Op::call ? op.name : pointers.at(get(op.a)).function;
+                auto it = r.s.program.functions.find(name);
+                require(it != r.s.program.functions.end(), "unresolved call " + name);
+                std::vector<Word> actual;
+                for (auto id : op.args) {
+                    auto &src = *f.cells.at(id).type;
+                    auto &dst = it->second.slots.at(actual.size());
+                    require(src.bits == dst.bits && src.pointer == dst.pointer && src.sign == dst.sign,
+                            "unmodeled argument conversion");
+                    actual.push_back(get(id));
+                }
+                if (op.op == Op::indirect) {
+                    for (auto &exit : it->second.code)
+                        if (exit.op == Op::ret) {
+                            require((exit.a == none) == (op.dst == none), "indirect return mismatch");
+                            if (exit.a == none)
+                                continue;
+                            auto &src = it->second.slots.at(exit.a);
+                            auto &dst = *f.cells.at(op.dst).type;
+                            require(src.bits == dst.bits && src.pointer == dst.pointer &&
+                                        src.sign == dst.sign,
+                                    "indirect return type mismatch");
+                        }
+                }
+                auto value = call(it->second, actual);
+                if (op.dst != none)
+                    write(frames.back().cells.at(op.dst), value);
+                break;
+            }
+            case Op::ret: {
+                auto value = op.a == none ? 0 : get(op.a);
+                hit(true);
+                frames.pop_back();
+                allocated -= cost;
+                if (!key.empty()) {
+                    cache.remember(key, value);
+                    ++r.result.summaries;
+                }
+                return value;
+            }
+            case Op::unsupported:
+                throw std::runtime_error("unsupported: " + op.name);
+            default:
+                put(calculate(op, f));
+                break;
+            }
+            hit(true);
+            pc = next;
+        }
+    }
+};
+} // namespace
+bool replay(Run &r, const std::vector<Word> &args) {
+    Timer timer{r.result.replay_us};
+    r.timeout();
+    ++r.result.cases;
+    Machine m(r);
+    try {
+        m.call(r.s.fn, args);
+    } catch (const Hit &) {
+        r.s.witness = args;
+        r.s.trace = std::move(m.trace);
+        return true;
+    }
+    return false;
+}
+} // namespace xv

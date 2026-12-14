@@ -1,0 +1,116 @@
+#pragma once
+#include <cstdint>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace xv {
+using Id = uint32_t;
+using Word = uint64_t;
+constexpr Id none = UINT32_MAX;
+struct Slot {
+    std::string name;
+    unsigned bits = 32; // scalar element width 1..64
+    bool sign = false;
+    Id count = 1;         // >1 for arrays
+    bool pointer = false; // opaque 64-bit pointer token, includes function pointers
+};
+enum class Op {
+    nop,
+    constant,
+    copy,
+    cast,
+    add,
+    sub,
+    mul,
+    div,
+    rem,
+    shl,
+    shr,
+    band,
+    bor,
+    bxor,
+    eq,
+    ne,
+    lt,
+    le,
+    gt,
+    ge,
+    neg,
+    bnot,
+    lnot,
+    branch,
+    ret,
+    call,
+    indirect,
+    address,
+    offset,
+    load,
+    store,
+    function,
+    begin,
+    end,
+    unsupported
+};
+// Slots are local to each function. Parameters first, numbered from zero.
+// a and b are operand slot indices. Comparisons/div/rem/shr use a's signedness.
+// All binary inputs have same width/sign except shifts. copy is same type,
+// cast extends according to source sign, truncates, or converts to bool (1 bit).
+// branch: a ? next : alt. next=none means pc+1. ret a (none for void).
+// call: name + args. indirect: a + args. function: dst=&name.
+// address: dst=&slot[a]. offset: dst=pointer a + b*imm bytes.
+// load: dst=*a. store: *a=b. begin/end: a starts (uninitialized)/ends lifetime.
+// unsupported: reason in name. label must be unique if nonempty.
+struct Inst {
+    Op op = Op::nop;
+    Id dst = none, a = none, b = none;
+    Word imm = 0;
+    Id next = none, alt = none;
+    std::string name, label;
+    std::vector<Id> args;
+};
+struct Function {
+    std::string name;
+    Id params = 0, entry = 0;
+    std::vector<Slot> slots;
+    std::vector<Inst> code;
+};
+struct Program {
+    std::map<std::string, Function> functions;
+    std::string abi;
+};
+Program from_clang(const std::string &path, const std::string &entry,
+                   const std::vector<std::string> &flags);
+Program from_clang(const std::vector<std::string> &paths, const std::string &entry,
+                   const std::vector<std::string> &flags);
+Program from_json(const std::string &path, const std::string &entry);
+struct Range {
+    Id slot;
+    Word lo, hi;
+}; // inclusive raw unsigned, entry params only
+enum class Cmp { eq, ne, lt, le, gt, ge };
+struct Predicate {
+    Id slot;
+    Cmp cmp;
+    Word value;
+}; // signedness of slot
+struct Goal {
+    Id pc;
+    bool after;
+    Predicate test;
+    std::vector<Range> inputs;
+};
+struct Invariant {
+    Id pc;
+    Predicate test;
+}; // conjunction per PC, before
+struct Answer {
+    enum Kind { unknown, possible, excluded } kind = unknown;
+    std::string reason;
+    std::vector<Word> inputs;
+    std::string proof;
+};
+// Invariant checking only if invariants nonempty. possible requires replay.
+Answer horn(const Function &, const Goal &, const std::vector<Invariant> &, unsigned timeout_ms);
+} // namespace xv

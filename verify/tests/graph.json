@@ -1,0 +1,392 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "ast": "FunctionDecl",
+      "name": "loop",
+      "symbol": "loop",
+      "template_instantiation": false,
+      "method": false,
+      "linkage": "external",
+      "id": "e8ab9fc68fc1b19e7d88.0",
+      "kind": "function"
+    },
+    {
+      "name": "unsigned char (unsigned char)",
+      "canonical": "unsigned char (unsigned char)",
+      "dimensions": [],
+      "id": "e8ab9fc68fc1b19e7d88.1",
+      "kind": "type"
+    },
+    {
+      "ast": "ParmVarDecl",
+      "name": "n",
+      "index": 0,
+      "id": "e8ab9fc68fc1b19e7d88.2",
+      "kind": "parameter"
+    },
+    {
+      "name": "unsigned char",
+      "canonical": "unsigned char",
+      "dimensions": [],
+      "id": "e8ab9fc68fc1b19e7d88.3",
+      "kind": "type"
+    },
+    {
+      "id": "e8ab9fc68fc1b19e7d88.4",
+      "kind": "block"
+    },
+    {
+      "ast": "VarDecl",
+      "storage": "stack",
+      "name": "x",
+      "extent": null,
+      "id": "e8ab9fc68fc1b19e7d88.5",
+      "kind": "object"
+    },
+    {
+      "ast": "IntegerLiteral",
+      "value": 0,
+      "id": "e8ab9fc68fc1b19e7d88.6",
+      "kind": "constant"
+    },
+    {
+      "name": "int",
+      "canonical": "int",
+      "dimensions": [],
+      "id": "e8ab9fc68fc1b19e7d88.7",
+      "kind": "type"
+    },
+    {
+      "ast": "ImplicitCastExpr",
+      "opcode": "IntegralCast",
+      "postfix": false,
+      "id": "e8ab9fc68fc1b19e7d88.8",
+      "kind": "operation",
+      "value": 0
+    },
+    {
+      "id": "e8ab9fc68fc1b19e7d88.9",
+      "kind": "block"
+    },
+    {
+      "id": "e8ab9fc68fc1b19e7d88.10",
+      "kind": "block"
+    },
+    {
+      "id": "e8ab9fc68fc1b19e7d88.11",
+      "kind": "block"
+    },
+    {
+      "ast": "ImplicitCastExpr",
+      "opcode": "IntegralCast",
+      "postfix": false,
+      "id": "e8ab9fc68fc1b19e7d88.12",
+      "kind": "operation"
+    },
+    {
+      "ast": "IntegerLiteral",
+      "value": 0,
+      "id": "e8ab9fc68fc1b19e7d88.13",
+      "kind": "constant"
+    },
+    {
+      "ast": "BinaryOperator",
+      "opcode": ">",
+      "postfix": false,
+      "id": "e8ab9fc68fc1b19e7d88.14",
+      "kind": "operation"
+    },
+    {
+      "ast": "IntegerLiteral",
+      "value": 6,
+      "id": "e8ab9fc68fc1b19e7d88.15",
+      "kind": "constant"
+    },
+    {
+      "ast": "CompoundAssignOperator",
+      "opcode": "+=",
+      "postfix": false,
+      "id": "e8ab9fc68fc1b19e7d88.16",
+      "kind": "operation"
+    },
+    {
+      "ast": "UnaryOperator",
+      "opcode": "--",
+      "postfix": false,
+      "id": "e8ab9fc68fc1b19e7d88.17",
+      "kind": "operation"
+    },
+    {
+      "ast": "ReturnStmt",
+      "opcode": "end_scope",
+      "id": "e8ab9fc68fc1b19e7d88.18",
+      "kind": "operation"
+    },
+    {
+      "ast": "ReturnStmt",
+      "opcode": "return",
+      "id": "e8ab9fc68fc1b19e7d88.19",
+      "kind": "operation"
+    }
+  ],
+  "edges": [
+    {
+      "src": "e8ab9fc68fc1b19e7d88.0",
+      "dst": "e8ab9fc68fc1b19e7d88.1",
+      "kind": "type"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.2",
+      "dst": "e8ab9fc68fc1b19e7d88.3",
+      "kind": "type"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.0",
+      "dst": "e8ab9fc68fc1b19e7d88.2",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.0",
+      "dst": "e8ab9fc68fc1b19e7d88.4",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.4",
+      "dst": "e8ab9fc68fc1b19e7d88.5",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.5",
+      "dst": "e8ab9fc68fc1b19e7d88.3",
+      "kind": "type"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.4",
+      "dst": "e8ab9fc68fc1b19e7d88.6",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.6",
+      "dst": "e8ab9fc68fc1b19e7d88.7",
+      "kind": "type"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.4",
+      "dst": "e8ab9fc68fc1b19e7d88.8",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.8",
+      "dst": "e8ab9fc68fc1b19e7d88.3",
+      "kind": "type"
+    },
+    {
+      "index": 0,
+      "src": "e8ab9fc68fc1b19e7d88.6",
+      "dst": "e8ab9fc68fc1b19e7d88.8",
+      "kind": "flow"
+    },
+    {
+      "initializer": true,
+      "block": "e8ab9fc68fc1b19e7d88.4",
+      "after": "e8ab9fc68fc1b19e7d88.8",
+      "src": "e8ab9fc68fc1b19e7d88.8",
+      "dst": "e8ab9fc68fc1b19e7d88.5",
+      "kind": "flow"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.0",
+      "dst": "e8ab9fc68fc1b19e7d88.9",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.0",
+      "dst": "e8ab9fc68fc1b19e7d88.10",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.0",
+      "dst": "e8ab9fc68fc1b19e7d88.11",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.4",
+      "dst": "e8ab9fc68fc1b19e7d88.9",
+      "kind": "next"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.9",
+      "dst": "e8ab9fc68fc1b19e7d88.12",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.12",
+      "dst": "e8ab9fc68fc1b19e7d88.7",
+      "kind": "type"
+    },
+    {
+      "index": 0,
+      "src": "e8ab9fc68fc1b19e7d88.2",
+      "dst": "e8ab9fc68fc1b19e7d88.12",
+      "kind": "flow"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.9",
+      "dst": "e8ab9fc68fc1b19e7d88.13",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.13",
+      "dst": "e8ab9fc68fc1b19e7d88.7",
+      "kind": "type"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.9",
+      "dst": "e8ab9fc68fc1b19e7d88.14",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.14",
+      "dst": "e8ab9fc68fc1b19e7d88.7",
+      "kind": "type"
+    },
+    {
+      "index": 0,
+      "src": "e8ab9fc68fc1b19e7d88.12",
+      "dst": "e8ab9fc68fc1b19e7d88.14",
+      "kind": "flow"
+    },
+    {
+      "index": 1,
+      "src": "e8ab9fc68fc1b19e7d88.13",
+      "dst": "e8ab9fc68fc1b19e7d88.14",
+      "kind": "flow"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.9",
+      "dst": "e8ab9fc68fc1b19e7d88.10",
+      "kind": "true"
+    },
+    {
+      "truth": true,
+      "src": "e8ab9fc68fc1b19e7d88.14",
+      "dst": "e8ab9fc68fc1b19e7d88.10",
+      "kind": "guard"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.9",
+      "dst": "e8ab9fc68fc1b19e7d88.11",
+      "kind": "false"
+    },
+    {
+      "truth": false,
+      "src": "e8ab9fc68fc1b19e7d88.14",
+      "dst": "e8ab9fc68fc1b19e7d88.11",
+      "kind": "guard"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.10",
+      "dst": "e8ab9fc68fc1b19e7d88.15",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.15",
+      "dst": "e8ab9fc68fc1b19e7d88.7",
+      "kind": "type"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.10",
+      "dst": "e8ab9fc68fc1b19e7d88.16",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.16",
+      "dst": "e8ab9fc68fc1b19e7d88.3",
+      "kind": "type"
+    },
+    {
+      "index": 0,
+      "src": "e8ab9fc68fc1b19e7d88.5",
+      "dst": "e8ab9fc68fc1b19e7d88.16",
+      "kind": "flow"
+    },
+    {
+      "index": 1,
+      "src": "e8ab9fc68fc1b19e7d88.15",
+      "dst": "e8ab9fc68fc1b19e7d88.16",
+      "kind": "flow"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.16",
+      "dst": "e8ab9fc68fc1b19e7d88.5",
+      "kind": "flow"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.10",
+      "dst": "e8ab9fc68fc1b19e7d88.17",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.17",
+      "dst": "e8ab9fc68fc1b19e7d88.3",
+      "kind": "type"
+    },
+    {
+      "index": 0,
+      "src": "e8ab9fc68fc1b19e7d88.2",
+      "dst": "e8ab9fc68fc1b19e7d88.17",
+      "kind": "flow"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.17",
+      "dst": "e8ab9fc68fc1b19e7d88.2",
+      "kind": "flow"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.10",
+      "dst": "e8ab9fc68fc1b19e7d88.9",
+      "kind": "next"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.11",
+      "dst": "e8ab9fc68fc1b19e7d88.18",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.5",
+      "dst": "e8ab9fc68fc1b19e7d88.18",
+      "kind": "lifetime_end"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.11",
+      "dst": "e8ab9fc68fc1b19e7d88.19",
+      "kind": "contains"
+    },
+    {
+      "src": "e8ab9fc68fc1b19e7d88.5",
+      "dst": "e8ab9fc68fc1b19e7d88.19",
+      "kind": "return"
+    }
+  ],
+  "diagnostics": [],
+  "metadata": {
+    "frontend": "clang-ast",
+    "coverage": "subset",
+    "units": {
+      "e8ab9fc68fc1b19e7d88": {
+        "id": "e8ab9fc68fc1b19e7d88",
+        "integer_bits": {
+          "short": 16,
+          "int": 32,
+          "long": 64,
+          "long long": 64,
+          "pointer": 64,
+          "char": 8
+        },
+        "char_signed": true,
+        "mode": "semantic"
+      }
+    }
+  }
+}

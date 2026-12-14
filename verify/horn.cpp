@@ -1,0 +1,665 @@
+#include "ir.hpp"
+
+#if __has_include(<c++/z3++.h>)
+#include <c++/z3++.h>
+#else
+#include <z3++.h>
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <deque>
+#include <set>
+#include <sstream>
+#include <unordered_set>
+
+namespace xv {
+namespace {
+using namespace z3;
+using Clock = std::chrono::steady_clock;
+using Terms = std::vector<expr>;
+using Live = std::set<Id>;
+constexpr size_t proof_limit = 256 * 1024;
+
+Answer inconclusive(std::string reason) {
+    return {Answer::unknown, std::move(reason), {}, {}};
+}
+
+void require(bool ok, const char *message) {
+    if (!ok)
+        throw std::runtime_error(message);
+}
+
+// A cut point carries live scalar values, each prefixed by an initialized
+// and live tag, plus immutable copies of the input arguments for witness extraction.
+struct Block {
+    Id pc;
+    Live live;
+    Terms vars;
+    func_decl rel;
+    expr active;
+    Block(context &c, Id p, Live slots, Terms vars_, func_decl pred)
+        : pc(p), live(std::move(slots)), vars(std::move(vars_)), rel(pred),
+          active(c.bool_const(("enter" + std::to_string(p)).c_str())) {}
+};
+
+struct Edge {
+    Id from, to; // none denotes the initial fact (from) or the query (to)
+    expr guard;
+    Terms args;
+};
+
+struct Checker {
+    const Function &fn;
+    const Goal &goal;
+    Clock::time_point deadline;
+    context c;
+    Terms inputs;
+    std::map<Id, Block> blocks;
+    std::map<Id, std::vector<Predicate>> proposals;
+    std::vector<Edge> edges;
+    Live tracked_lifetimes, modified;
+    size_t term_count = 0;
+
+    Checker(const Function &f, const Goal &q, unsigned timeout)
+        : fn(f), goal(q), deadline(Clock::now() + std::chrono::milliseconds(timeout)) {}
+
+    unsigned remaining() const {
+        auto n = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        require(n > 0, "solver deadline");
+        return static_cast<unsigned>(n);
+    }
+
+    expr_vector vector_of(const Terms &args) {
+        expr_vector out(c);
+        for (auto &x : args)
+            out.push_back(x);
+        return out;
+    }
+
+    func_decl relation(const std::string &name, const Terms &args) {
+        sort_vector domain(c);
+        for (auto &x : args)
+            domain.push_back(x.get_sort());
+        return c.function(name.c_str(), domain, c.bool_sort());
+    }
+
+    const Slot &slot(Id id) const {
+        auto &s = fn.slots.at(id);
+        require(s.bits && s.bits <= 64 && !s.pointer && s.count == 1, "non-scalar Horn operand");
+        return s;
+    }
+
+    static Id next(Id pc, const Inst &i) { return i.next == none ? pc + 1 : i.next; }
+
+    void layout() {
+        require(fn.entry < fn.code.size() && goal.pc < fn.code.size(), "invalid location");
+        require(fn.code.size() <= 16384 && fn.slots.size() <= 4096 && fn.params <= 128,
+                "Horn region limit");
+        for (Id i = 0; i < fn.params; ++i)
+            inputs.push_back(c.bv_const(("input" + std::to_string(i)).c_str(), slot(i).bits));
+
+        for (const auto &i : fn.code) {
+            if (i.op == Op::end)
+                tracked_lifetimes.insert(i.a);
+            if (i.op == Op::begin || i.op == Op::end)
+                modified.insert(i.a);
+            if (i.dst != none)
+                modified.insert(i.dst);
+        }
+        std::vector<std::vector<Id>> pred(fn.code.size());
+        std::vector<bool> seen(fn.code.size());
+        std::deque<Id> work{fn.entry};
+        std::set<Id> cuts{fn.entry};
+        std::vector<Live> live(fn.code.size());
+        for (auto &[pc, tests] : proposals) {
+            cuts.insert(pc);
+            for (auto &test : tests)
+                live.at(pc).insert(test.slot);
+        }
+        while (!work.empty()) {
+            Id pc = work.front();
+            work.pop_front();
+            if (seen.at(pc))
+                continue;
+            seen[pc] = true;
+            auto &i = fn.code[pc];
+            if (i.op == Op::ret)
+                continue;
+            auto add = [&](Id dest) {
+                auto &p = pred.at(dest);
+                p.push_back(pc);
+                if (i.op == Op::branch || p.size() > 1)
+                    cuts.insert(dest);
+                work.push_back(dest);
+            };
+            add(next(pc, i));
+            if (i.op == Op::branch)
+                add(i.alt);
+        }
+        auto queued = seen;
+        for (Id pc = 0; pc < seen.size(); ++pc)
+            if (seen[pc])
+                work.push_back(pc);
+        size_t facts = 0;
+        while (!work.empty()) {
+            remaining();
+            Id pc = work.front();
+            work.pop_front();
+            queued[pc] = false;
+            const Inst &i = fn.code[pc];
+            auto &s = live[pc];
+            size_t old = s.size();
+            Id def = i.op == Op::begin || i.op == Op::end ? i.a : i.dst;
+            auto transfer = [&](Id dest) {
+                for (Id id : live.at(dest))
+                    if (id != def)
+                        s.insert(id);
+            };
+            if (i.op != Op::ret)
+                transfer(next(pc, i));
+            if (i.op == Op::branch)
+                transfer(i.alt);
+            if (goal.pc == pc && (!goal.after || goal.test.slot != def))
+                s.insert(goal.test.slot);
+            if (i.op != Op::begin && i.op != Op::end) {
+                // A write through an expired destination must be checked
+                // even if the stored value itself is never used.
+                if (tracked_lifetimes.count(i.dst))
+                    s.insert(i.dst);
+                if (i.a != none)
+                    s.insert(i.a);
+                if (i.b != none)
+                    s.insert(i.b);
+            }
+            if (s.size() != old) {
+                facts += s.size() - old;
+                require(facts <= 262144, "Horn liveness budget");
+                for (auto p : pred[pc])
+                    if (!queued[p]) {
+                        work.push_back(p);
+                        queued[p] = true;
+                    }
+            }
+        }
+        for (Id pc : cuts) {
+            remaining();
+            require(seen.at(pc), "unreachable invariant location");
+            auto &ids = live[pc];
+            Terms vars = inputs;
+            std::string name = "R" + std::to_string(pc);
+            for (Id id : ids)
+                vars.push_back(c.bv_const((name + "_" + std::to_string(id)).c_str(), slot(id).bits + 2));
+            term_count += vars.size();
+            require(term_count <= 65536, "Horn relation budget");
+            blocks.emplace(pc, Block(c, pc, std::move(ids), vars, relation(name, vars)));
+        }
+    }
+
+    expr pack(expr value) { return concat(c.bv_val(3, 2), value); }
+    expr uninit(Id id, bool live = true) {
+        return concat(c.bv_val(live ? 1 : 0, 2), c.bv_val(0, slot(id).bits));
+    }
+    expr initialized(expr cell) {
+        unsigned w = cell.get_sort().bv_size() - 1;
+        return cell.extract(w, w - 1) == c.bv_val(3, 2);
+    }
+    expr alive(expr cell) {
+        unsigned w = cell.get_sort().bv_size() - 2;
+        return cell.extract(w, w) == c.bv_val(1, 1);
+    }
+    expr raw(expr cell) { return cell.extract(cell.get_sort().bv_size() - 3, 0); }
+    expr boolean(expr x, unsigned width) { return ite(x, c.bv_val(1, width), c.bv_val(0, width)); }
+    expr convert(expr x, unsigned width, bool sign) {
+        unsigned src = x.get_sort().bv_size();
+        if (width == 1)
+            return boolean(x != 0, 1);
+        if (src == width)
+            return x;
+        if (width < src)
+            return x.extract(width - 1, 0);
+        return sign ? sext(x, width - src) : zext(x, width - src);
+    }
+    expr compare(expr x, const Predicate &test) {
+        auto &s = slot(test.slot);
+        require(s.bits == 64 || (test.value >> s.bits) == 0, "invalid comparison value");
+        auto val = c.bv_val(test.value, s.bits);
+        switch (test.cmp) {
+        case Cmp::eq:
+            return x == val;
+        case Cmp::ne:
+            return x != val;
+        case Cmp::lt:
+            return s.sign ? x < val : ult(x, val);
+        case Cmp::le:
+            return s.sign ? x <= val : ule(x, val);
+        case Cmp::gt:
+            return s.sign ? x > val : ugt(x, val);
+        case Cmp::ge:
+            return s.sign ? x >= val : uge(x, val);
+        }
+        throw std::runtime_error("invalid predicate");
+    }
+
+    // valid is conjoined into the normal successor and its negation is
+    // separately reachable as an unresolved operation, never silently lost.
+    expr binary(const Inst &i, expr a, expr b, expr &valid) {
+        unsigned w = slot(i.a).bits, dst = slot(i.dst).bits;
+        bool sign = slot(i.a).sign;
+        bool shift = i.op == Op::shl || i.op == Op::shr;
+        require(shift || (slot(i.b).bits == w && slot(i.b).sign == sign), "invalid binary type");
+        require(i.op >= Op::eq || slot(i.dst).sign == sign, "invalid result type");
+        auto narrow = [&](expr wide) {
+            expr low = wide.extract(w - 1, 0);
+            valid = valid && wide == sext(low, w);
+            return low;
+        };
+        switch (i.op) {
+        case Op::eq:
+            return boolean(a == b, dst);
+        case Op::ne:
+            return boolean(a != b, dst);
+        case Op::lt:
+            return boolean(sign ? a < b : ult(a, b), dst);
+        case Op::le:
+            return boolean(sign ? a <= b : ule(a, b), dst);
+        case Op::gt:
+            return boolean(sign ? a > b : ugt(a, b), dst);
+        case Op::ge:
+            return boolean(sign ? a >= b : uge(a, b), dst);
+        case Op::add:
+            return sign ? narrow(sext(a, w) + sext(b, w)) : a + b;
+        case Op::sub:
+            return sign ? narrow(sext(a, w) - sext(b, w)) : a - b;
+        case Op::mul:
+            return sign ? narrow(sext(a, w) * sext(b, w)) : a * b;
+        case Op::band:
+            return a & b;
+        case Op::bor:
+            return a | b;
+        case Op::bxor:
+            return a ^ b;
+        case Op::div:
+        case Op::rem:
+            valid = valid && (b != 0);
+            if (sign)
+                valid = valid && !(a == c.bv_val(Word(1) << (w - 1), w) && b == -1);
+            if (i.op == Op::div)
+                return sign ? a / b : udiv(a, b);
+            return sign ? srem(a, b) : urem(a, b);
+        case Op::shl:
+        case Op::shr: {
+            auto count = zext(b, 64 - slot(i.b).bits);
+            valid = valid && ult(count, c.bv_val(w, 64));
+            if (slot(i.b).sign)
+                valid = valid && b >= 0;
+            expr amount = count.extract(w - 1, 0);
+            if (i.op == Op::shr)
+                return sign ? ashr(a, amount) : lshr(a, amount);
+            if (!sign)
+                return shl(a, amount);
+            valid = valid && a >= 0;
+            return narrow(shl(sext(a, w), zext(amount, w)));
+        }
+        default:
+            throw std::runtime_error("unsupported Horn operation");
+        }
+    }
+
+    void emit(Id from, Id to, expr guard, const std::map<Id, expr> &state) {
+        guard = guard.simplify();
+        if (guard.is_false())
+            return;
+        Terms args = inputs;
+        if (to != none)
+            for (Id id : blocks.at(to).live)
+                args.push_back(state.at(id));
+        term_count += args.size();
+        require(term_count <= 131072, "Horn transition budget");
+        edges.push_back({from, to, guard, std::move(args)});
+    }
+
+    // Collapse a chain with a single predecessor into one transition. UB
+    // and target guards share a query. Every positive answer is replayed.
+    void lower(const Block &src) {
+        Id pc = src.pc;
+        std::map<Id, expr> state;
+        size_t index = inputs.size();
+        for (Id id : src.live)
+            state.emplace(id, src.vars[index++]);
+        expr path = c.bool_val(true);
+        expr hit = c.bool_val(false);
+        auto check = [&] {
+            expr x = state.at(goal.test.slot);
+            expr stop = !initialized(x) || compare(raw(x), goal.test);
+            hit = hit || (path && stop);
+            path = path && !stop;
+        };
+        for (size_t steps = 0;; ++steps) {
+            require(steps < 2048, "Horn segment budget");
+            remaining();
+            const Inst &i = fn.code.at(pc);
+            if (pc == goal.pc && !goal.after)
+                check();
+            expr valid = c.bool_val(true);
+            auto read = [&](Id id) {
+                expr x = state.at(id);
+                valid = valid && initialized(x);
+                return raw(x);
+            };
+            auto write = [&](expr x) {
+                require(x.get_sort().bv_size() == slot(i.dst).bits, "invalid destination width");
+                if (tracked_lifetimes.count(i.dst))
+                    valid = valid && alive(state.at(i.dst));
+                state.insert_or_assign(i.dst, pack(x));
+            };
+            expr cond = c.bool_val(true);
+            switch (i.op) {
+            case Op::nop:
+                break;
+            case Op::begin:
+            case Op::end:
+                state.insert_or_assign(i.a, uninit(i.a, i.op == Op::begin));
+                break;
+            case Op::constant:
+                write(c.bv_val(i.imm, slot(i.dst).bits));
+                break;
+            case Op::copy:
+                require(slot(i.a).sign == slot(i.dst).sign, "invalid copy type");
+                write(read(i.a));
+                break;
+            case Op::cast:
+                write(convert(read(i.a), slot(i.dst).bits, slot(i.a).sign));
+                break;
+            case Op::neg: {
+                require(slot(i.a).sign == slot(i.dst).sign, "invalid negation type");
+                expr a = read(i.a);
+                unsigned w = slot(i.a).bits;
+                if (slot(i.a).sign)
+                    valid = valid && a != c.bv_val(Word(1) << (w - 1), w);
+                write(-a);
+                break;
+            }
+            case Op::bnot:
+                write(~read(i.a));
+                break;
+            case Op::lnot:
+                write(boolean(read(i.a) == 0, slot(i.dst).bits));
+                break;
+            case Op::branch:
+                cond = read(i.a) != 0;
+                break;
+            case Op::ret:
+                if (i.a != none)
+                    read(i.a);
+                break;
+            default: {
+                require(i.op >= Op::add && i.op <= Op::ge, "unsupported Horn operation");
+                expr a = read(i.a), b = read(i.b);
+                write(binary(i, a, b, valid));
+                break;
+            }
+            }
+            hit = hit || (path && !valid);
+            path = path && valid;
+            if (pc == goal.pc && goal.after)
+                check();
+            if (i.op == Op::ret)
+                break;
+            if (i.op == Op::branch) {
+                emit(src.pc, next(pc, i), path && cond, state);
+                emit(src.pc, i.alt, path && !cond, state);
+                break;
+            }
+            pc = next(pc, i);
+            if (blocks.count(pc)) {
+                emit(src.pc, pc, path, state);
+                break;
+            }
+        }
+        emit(src.pc, none, hit, state);
+    }
+
+    void encode() {
+        layout();
+        expr init = c.bool_val(true);
+        for (auto &r : goal.inputs) {
+            auto x = inputs.at(r.slot);
+            auto bits = slot(r.slot).bits;
+            require(bits == 64 || (r.hi >> bits) == 0, "invalid input range");
+            require(r.lo <= r.hi, "invalid input range");
+            init = init && uge(x, c.bv_val(r.lo, bits)) && ule(x, c.bv_val(r.hi, bits));
+        }
+        std::map<Id, expr> state;
+        for (auto id : blocks.at(fn.entry).live)
+            state.emplace(id, id < fn.params ? pack(inputs[id]) : uninit(id));
+        emit(none, fn.entry, init, state);
+        for (auto &kv : blocks)
+            lower(kv.second);
+    }
+
+    check_result check(expr violation) {
+        solver s(c);
+        s.set("rlimit", 20000000u);
+        s.add(violation);
+        s.set("timeout", remaining());
+        auto result = s.check();
+        remaining();
+        return result;
+    }
+
+    expr candidate(Id pc, const Terms &args) {
+        term_count += proposals.at(pc).size();
+        require(term_count <= 262144, "invariant obligation budget");
+        expr result = c.bool_val(true);
+        const Live &live = blocks.at(pc).live;
+        // Live parameters are initialized at entry and immutable ones
+        // still equal their original input. Include these as auxiliary
+        // conjuncts so that every incoming edge must also establish them.
+        size_t index = inputs.size();
+        for (Id id : live) {
+            if (id >= fn.params)
+                break;
+            const auto &x = args.at(index++);
+            result = result && initialized(x);
+            if (!modified.count(id))
+                result = result && raw(x) == inputs[id];
+        }
+        for (auto p : proposals.at(pc)) {
+            auto it = live.find(p.slot);
+            require(it != live.end(), "invalid invariant slot");
+            auto x = args.at(inputs.size() + static_cast<size_t>(std::distance(live.begin(), it)));
+            result = result && initialized(x) && compare(raw(x), p);
+        }
+        return result;
+    }
+
+    // Split the CFG at annotated PCs. Every path that enters an annotation
+    // must establish it. Start each annotated segment with fresh state
+    // constrained solely by the proposal. The rest is an acyclic SSA
+    // encoding, using one disjunction per join rather than enumerating paths.
+    Answer validate() {
+        std::map<Id, expr> incoming;
+        std::map<Id, size_t> degree;
+        std::map<Id, std::vector<Id>> succ;
+        expr constraints = c.bool_val(true), violation = c.bool_val(false);
+        for (auto &[pc, b] : blocks) {
+            remaining();
+            if (proposals.count(pc))
+                constraints = constraints && (b.active == candidate(pc, b.vars));
+            else {
+                degree[pc] = 0;
+                incoming.emplace(pc, c.bool_val(false));
+            }
+        }
+        for (auto &e : edges) {
+            remaining();
+            // Inputs are immutable ghosts. Their domain applies also to
+            // proof segments beginning at an arbitrary annotated state.
+            if (e.from == none)
+                constraints = constraints && e.guard;
+            auto source = e.from == none ? e.guard : blocks.at(e.from).active && e.guard;
+            if (e.to == none)
+                violation = violation || source;
+            else if (proposals.count(e.to)) {
+                violation = violation || (source && !candidate(e.to, e.args));
+            } else {
+                if (degree.count(e.from)) {
+                    succ[e.from].push_back(e.to);
+                    ++degree[e.to];
+                }
+                auto &dest = blocks.at(e.to);
+                expr path = source;
+                for (size_t k = inputs.size(); k < dest.vars.size(); ++k)
+                    path = path && dest.vars[k] == e.args[k];
+                incoming.at(e.to) = incoming.at(e.to) || path;
+            }
+        }
+        std::deque<Id> todo;
+        for (auto [pc, d] : degree)
+            if (d == 0)
+                todo.push_back(pc);
+        size_t n = 0;
+        while (!todo.empty()) {
+            remaining();
+            Id pc = todo.front();
+            todo.pop_front();
+            ++n;
+            // Existential choice at a join: an active PC has a predecessor
+            // but other possible predecessors need not all be taken.
+            constraints = constraints && implies(blocks.at(pc).active, incoming.at(pc));
+            for (auto dst : succ[pc])
+                if (--degree[dst] == 0)
+                    todo.push_back(dst);
+        }
+        if (n != degree.size())
+            return inconclusive("invariant missing on cycle");
+        auto result = check(constraints && violation);
+        if (result == sat)
+            return inconclusive("invalid invariant: entry, step or exclusion failed");
+        if (result != unsat)
+            return inconclusive("invariant checker unknown");
+        std::ostringstream proof;
+        for (auto &[pc, tests] : proposals)
+            for (auto &p : tests)
+                proof << pc << " " << p.slot << " " << static_cast<unsigned>(p.cmp) << " " << p.value
+                      << "\n";
+        require(proof.str().size() <= proof_limit, "proof budget");
+        return {Answer::excluded, "checked inductive invariant", {}, proof.str()};
+    }
+
+    // Extract only candidate inputs from Spacer's derivation. No proof
+    // format or query argument permutation is trusted as a positive verdict.
+    Answer witness(expr answer, func_decl target) {
+        Terms pending{answer};
+        std::unordered_set<unsigned> seen;
+        while (!pending.empty()) {
+            remaining();
+            expr node = pending.back();
+            pending.pop_back();
+            if (!seen.insert(node.id()).second || !node.is_app())
+                continue;
+            require(seen.size() <= 65536, "Horn witness budget");
+            if (node.decl().id() == target.id()) {
+                std::vector<Word> args;
+                for (unsigned k = 0; k < node.num_args(); ++k) {
+                    Word v;
+                    if (!node.arg(k).is_numeral_u64(v))
+                        break;
+                    args.push_back(v);
+                }
+                if (args.size() == inputs.size())
+                    return {Answer::possible, "Horn candidate requires replay", args, {}};
+            }
+            require(pending.size() + node.num_args() <= 131072, "Horn derivation budget");
+            for (unsigned i = 0; i < node.num_args(); ++i)
+                pending.push_back(node.arg(i));
+        }
+        return inconclusive("missing concrete Horn inputs");
+    }
+
+    // Check the invariant supplied by Spacer against the original transitions
+    // in a fresh SMT solver. An unavailable or insufficient cover is unknown.
+    Answer validate_cover(fixedpoint &fp) {
+        std::map<Id, expr> covers;
+        std::ostringstream proof;
+        for (auto &[pc, b] : blocks) {
+            remaining();
+            expr cover = fp.get_cover_delta(-1, b.rel);
+            covers.emplace(pc, cover);
+            proof << pc << " " << cover << "\n";
+            require(proof.tellp() <= static_cast<std::streamoff>(proof_limit), "proof budget");
+        }
+        auto holds = [&](Id pc, const Terms &args) { return covers.at(pc).substitute(vector_of(args)); };
+        expr violation = c.bool_val(false);
+        for (auto &e : edges) {
+            remaining();
+            auto body = e.guard;
+            if (e.from != none)
+                body = body && holds(e.from, blocks.at(e.from).vars);
+            if (e.to != none)
+                body = body && !holds(e.to, e.args);
+            violation = violation || body;
+        }
+        if (check(violation) != unsat)
+            return inconclusive("Horn cover recheck failed");
+        return {Answer::excluded, "checked Spacer invariant", {}, proof.str()};
+    }
+
+    Answer search() {
+        fixedpoint fp(c);
+        auto target = relation("candidate", inputs);
+        fp.register_relation(target);
+        for (auto &kv : blocks)
+            fp.register_relation(kv.second.rel);
+        for (auto &e : edges) {
+            remaining();
+            auto body = e.guard;
+            if (e.from != none) {
+                auto &b = blocks.at(e.from);
+                body = body && b.rel(vector_of(b.vars));
+            }
+            auto consequent =
+                e.to == none ? target(vector_of(e.args)) : blocks.at(e.to).rel(vector_of(e.args));
+            expr rule = implies(body, consequent);
+            auto &vars = e.from == none ? inputs : blocks.at(e.from).vars;
+            if (!vars.empty())
+                rule = forall(vector_of(vars), rule);
+            fp.add_rule(rule, c.str_symbol(""));
+        }
+        params options(c);
+        options.set("engine", "spacer");
+        options.set("timeout", remaining());
+        options.set("rlimit", 20000000u);
+        options.set("spacer.max_level", 4096u);
+        options.set("xform.slice", false);
+        options.set("xform.inline_eager", false);
+        options.set("xform.inline_linear", false);
+        fp.set(options);
+        func_decl_vector goals(c);
+        goals.push_back(target);
+        auto result = fp.query(goals);
+        remaining();
+        if (result == sat)
+            return witness(fp.get_answer(), target);
+        if (result == unsat)
+            return validate_cover(fp);
+        return inconclusive(fp.reason_unknown());
+    }
+};
+} // namespace
+
+Answer horn(const Function &fn, const Goal &goal, const std::vector<Invariant> &invariants,
+            unsigned timeout_ms) {
+    try {
+        Checker checker(fn, goal, timeout_ms);
+        require(invariants.size() <= 1024 && goal.inputs.size() <= 1024, "predicate budget");
+        for (auto &inv : invariants)
+            checker.proposals[inv.pc].push_back(inv.test);
+        checker.encode();
+        return invariants.empty() ? checker.search() : checker.validate();
+    } catch (const std::exception &e) {
+        return inconclusive(e.what());
+    }
+}
+} // namespace xv
