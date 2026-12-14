@@ -93,6 +93,14 @@ typedef struct {
     size_t coverage_blocks;
 } xair_sym_stats;
 
+/* Separate counters preserve the layout of xair_sym_stats. */
+typedef struct {
+    uint64_t full_queries;
+    uint64_t shared_constraints;
+    uint64_t asserted_constraints;
+    uint64_t resets;
+} xair_sym_incremental_stats;
+
 enum {
     XAIR_SYM_CAP_VERIFY = 1u << 0,
     XAIR_SYM_CAP_FORMAT = 1u << 1,
@@ -317,6 +325,8 @@ void xair_sym_context_destroy(xair_sym_context *context);
 /* True only after a solver-backed query has instantiated the lazy Z3 runtime. */
 int xair_sym_context_solver_initialized(const xair_sym_context *context);
 void xair_sym_context_stats(const xair_sym_context *context, xair_sym_stats *out_stats);
+xair_sym_status xair_sym_context_incremental_stats(
+    const xair_sym_context *context, xair_sym_incremental_stats *out_stats);
 void xair_sym_context_set_analysis_options(
     xair_sym_context *context, const xair_analysis_options *options);
 void xair_sym_context_set_taint_mode(xair_sym_context *context, xair_sym_taint_mode mode);
@@ -404,8 +414,19 @@ xair_sym_status xair_sym_memory_store_bytes(
 xair_sym_status xair_sym_memory_load_taint8(
     const xair_sym_state *state, uint64_t address, xair_sym_taint_id *out_taint);
 
+/* An extra condition can select a dependency slice. Use check_full to
+ * establish joint feasibility when the rest of the path is unverified. */
 xair_sym_status xair_sym_check(
     xair_sym_state *state, xair_sym_expr_id extra_condition, xair_sym_sat *out_sat);
+/* Check every assumption and an optional one-bit condition (INVALID_ID
+ * omits it). The condition is temporary. On SAT all requested expressions
+ * are evaluated in one model, low word first, with unused high bits zero.
+ * For count > 0 supply three disjoint count-element arrays. For count == 0
+ * they may be NULL. Errors report UNKNOWN. Valid result arrays are cleared
+ * on error or UNSAT. Expressions must belong to the state's context. */
+xair_sym_status xair_sym_check_full(
+    xair_sym_state *state, xair_sym_expr_id extra_condition, xair_sym_sat *out_sat,
+    const xair_sym_expr_id *expressions, size_t count, uint64_t *out_lo, uint64_t *out_hi);
 /* Call before a load/store adds its validity assumption. SAT means the path
  * permits an unmapped byte or a missing permission. Pass XAIR_BINARY_PERM_READ
  * or XAIR_BINARY_PERM_WRITE. Addresses up to 64 bits are zero-extended.

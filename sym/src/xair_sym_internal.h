@@ -132,6 +132,7 @@ struct xair_sym_context {
     size_t parallel_memory_reserved;
     size_t object_bytes;
     xair_sym_stats stats;
+    xair_sym_incremental_stats incremental_stats;
     xair_sym_taint_node **taints;
     size_t taint_count;
     size_t taint_capacity;
@@ -270,6 +271,11 @@ xair_sym_status xair_sym_solver_check(
     xair_sym_state *state, xair_sym_expr_id extra, xair_sym_sat *out_sat,
     xair_sym_expr_id model_symbol, uint64_t *out_model);
 void xair_sym_solver_runtime_destroy(xair_sym_context *context);
+xair_sym_status xair_sym_solver_full_query(
+    xair_sym_state *state, xair_sym_expr_id extra, xair_sym_sat *out_sat,
+    const xair_sym_expr_id *expressions, size_t count, uint64_t *out_lo, uint64_t *out_hi);
+xair_sym_status xair_sym_solver_model_values(xair_sym_state *state,
+    const xair_sym_expr_id *symbols, size_t count, uint64_t *out_lo, uint64_t *out_hi);
 xair_sym_status xair_sym_solver_model_wide(
     xair_sym_state *state, xair_sym_expr_id symbol,
     uint64_t *out_lo, uint64_t *out_hi);

@@ -12,6 +12,10 @@ typedef struct {
     uint8_t *defined;
 } z3_translation;
 
+/* Bound the number of nested solver scopes, including on long paths. The
+ * base is an immutable constraint chain identified within this context.
+ * No caller-owned state or constraint pointer survives a query. */
+#define FULL_SCOPES 128u
 typedef struct {
     Z3_context context;
     Z3_solver solver;
@@ -21,6 +25,11 @@ typedef struct {
     uint64_t estimated_bytes;
     size_t parallel_memory_reserved;
     size_t parallel_z3_reserved;
+    int full_ready;
+    size_t base_count;
+    uint64_t base_identity;
+    unsigned depth;
+    xair_sym_expr_id scoped[FULL_SCOPES];
 } z3_runtime;
 
 #define XAIR_SYM_PARALLEL_SOLVER_LEASE_MAX (UINT64_C(32) * UINT64_C(1024) * UINT64_C(1024))
@@ -607,6 +616,8 @@ static Z3_ast translate_xair(z3_translation *t, const xair_sym_expr *expr) {
     Z3_ast b = expr->arg_count > 1 ? translate(t, expr->args[1]) : NULL;
     Z3_ast c = expr->arg_count > 2 ? translate(t, expr->args[2]) : NULL;
     uint16_t src_bits = expr->arg_count > 0 ? t->source->expressions[expr->args[0]]->bits : 0;
+    if ((expr->arg_count > 0 && a == NULL) || (expr->arg_count > 1 && b == NULL) ||
+        (expr->arg_count > 2 && c == NULL)) return NULL;
     switch (expr->opcode) {
     case XAIR_OP_ADD: return Z3_mk_bvadd(t->context, a, b);
     case XAIR_OP_SUB: return Z3_mk_bvsub(t->context, a, b);
@@ -671,10 +682,77 @@ static Z3_ast translate(z3_translation *t, xair_sym_expr_id id) {
     return ast;
 }
 
+static xair_sym_status assert_full(z3_translation *t, Z3_solver solver,
+    xair_sym_expr_id id, uint64_t memory_limit) {
+    Z3_ast constraint;
+    if (xair_cancel_token_requested(t->source->analysis.cancel_token)) return XAIR_SYM_ERR_CANCELED;
+    constraint = translate(t, id);
+    if (constraint == NULL) return XAIR_SYM_ERR_UNSUPPORTED;
+    Z3_solver_assert(t->context, solver, as_bool(t->context, constraint));
+    t->source->stats.constraints_submitted++;
+    t->source->incremental_stats.asserted_constraints++;
+    if (Z3_get_estimated_alloc_size() > memory_limit) {
+        t->source->stats.solver_unknown++;
+        return XAIR_SYM_ERR_RESOURCE_LIMIT;
+    }
+    return XAIR_SYM_OK;
+}
+
+static xair_sym_status prepare_full(z3_runtime *r, z3_translation *t,
+    const xair_sym_constraint *head, uint64_t memory_limit) {
+    const xair_sym_constraint *base = head;
+    xair_sym_expr_id suffix[FULL_SCOPES];
+    size_t count = head == NULL ? 0 : head->count;
+    unsigned i, length = 0, shared = 0;
+    int reuse = r->full_ready && count >= r->base_count && count - r->base_count <= FULL_SCOPES;
+    xair_sym_status status;
+    t->source->incremental_stats.full_queries++;
+    if (reuse) {
+        length = (unsigned)(count - r->base_count);
+        for (i = length; i != 0; --i, base = base->parent)
+            suffix[i - 1] = base->expression;
+        reuse = (base == NULL ? 0 : base->identity) == r->base_identity;
+    }
+    if (reuse) {
+        while (shared < r->depth && shared < length && suffix[shared] == r->scoped[shared])
+            ++shared;
+        if (shared < r->depth) {
+            Z3_solver_pop(r->context, r->solver, r->depth - shared);
+            r->depth = shared;
+        }
+        t->source->incremental_stats.shared_constraints += r->base_count + shared;
+    } else {
+        /* Leave room for growth after rebasing. The fixed base contains
+         * a conjunction, so assertion order within it is immaterial. */
+        Z3_solver_reset(r->context, r->solver);
+        t->source->incremental_stats.resets++;
+        r->depth = 0;
+        length = count <= FULL_SCOPES ? (unsigned)count : FULL_SCOPES / 2;
+        base = head;
+        for (i = length; i != 0; --i, base = base->parent)
+            suffix[i - 1] = base->expression;
+        r->base_identity = base == NULL ? 0 : base->identity;
+        r->base_count = count - length;
+        for (; base != NULL; base = base->parent) {
+            status = assert_full(t, r->solver, base->expression, memory_limit);
+            if (status != XAIR_SYM_OK) return status;
+        }
+    }
+    for (i = shared; i < length; ++i) {
+        Z3_solver_push(r->context, r->solver);
+        status = assert_full(t, r->solver, suffix[i], memory_limit);
+        if (status != XAIR_SYM_OK) return status;
+        r->scoped[r->depth++] = suffix[i];
+    }
+    r->full_ready = 1;
+    return XAIR_SYM_OK;
+}
+
 static xair_sym_status solver_query(xair_sym_state *state, xair_sym_expr_id extra,
     xair_sym_sat *out_sat, const xair_sym_expr_id *model_symbols, size_t model_count,
-    uint64_t *out_model_lo, uint64_t *out_model_hi) {
+    uint64_t *out_model_lo, uint64_t *out_model_hi, int full) {
     Z3_context context; Z3_solver solver; Z3_lbool checked;
+    Z3_ast assumption = NULL;
     z3_runtime *runtime = NULL;
     z3_translation translation; xair_sym_constraint *constraint_node; xair_sym_status status = XAIR_SYM_OK;
     z3_cancel_monitor monitor;
@@ -699,9 +777,10 @@ static xair_sym_status solver_query(xair_sym_state *state, xair_sym_expr_id extr
     if (extra != XAIR_SYM_INVALID_ID && extra >= state->context->expression_count) return XAIR_SYM_ERR_BAD_ARG;
     for (model_index = 0; model_index < model_count; ++model_index)
         if (model_symbols[model_index] >= state->context->expression_count) return XAIR_SYM_ERR_BAD_ARG;
-    dependencies = query_dependencies(state, extra);
-    cache_key = query_key(state, extra, dependencies);
-    if (model_count == 0 && query_cache_lookup(state->context, cache_key,
+    /* A cached sliced answer cannot discharge a full-state obligation. */
+    dependencies = full ? UINT64_MAX : query_dependencies(state, extra);
+    cache_key = full ? 0 : query_key(state, extra, dependencies);
+    if (!full && model_count == 0 && query_cache_lookup(state->context, cache_key,
         state->constraints == NULL ? 0 : state->constraints->identity, extra, out_sat)) {
         state->context->stats.solver_cache_hits++;
         return XAIR_SYM_OK;
@@ -726,7 +805,10 @@ static xair_sym_status solver_query(xair_sym_state *state, xair_sym_expr_id extr
     context = runtime->context;
     solver = runtime->solver;
     query_allocation_baseline = Z3_get_estimated_alloc_size();
-    Z3_solver_reset(context, solver);
+    if (!full) {
+        runtime->full_ready = 0;
+        Z3_solver_reset(context, solver);
+    }
     memset(&translation, 0, sizeof(translation)); translation.source = state->context; translation.context = context;
     translation.cache = runtime->cache;
     translation.defined = runtime->defined;
@@ -745,7 +827,12 @@ static xair_sym_status solver_query(xair_sym_state *state, xair_sym_expr_id extr
         Z3_solver_set_params(context, solver, params);
         Z3_params_dec_ref(context, params);
     }
-    for (constraint_node = state->constraints; constraint_node != NULL; constraint_node = constraint_node->parent) {
+    if (full) {
+        status = prepare_full(runtime, &translation, state->constraints, memory_limit);
+        if (status != XAIR_SYM_OK) goto solver_done;
+    }
+    for (constraint_node = full ? NULL : state->constraints; constraint_node != NULL;
+         constraint_node = constraint_node->parent) {
         if (!constraint_selected(state, constraint_node, dependencies)) {
             state->context->stats.constraints_sliced++;
             continue;
@@ -763,7 +850,8 @@ static xair_sym_status solver_query(xair_sym_state *state, xair_sym_expr_id extr
     if (extra != XAIR_SYM_INVALID_ID) {
         Z3_ast condition = translate(&translation, extra);
         if (condition == NULL) { status = XAIR_SYM_ERR_UNSUPPORTED; goto solver_done; }
-        Z3_solver_assert(context, solver, as_bool(context, condition));
+        if (full) assumption = as_bool(context, condition);
+        else Z3_solver_assert(context, solver, as_bool(context, condition));
         if (Z3_get_estimated_alloc_size() > memory_limit) {
             state->context->stats.solver_unknown++;
             status = XAIR_SYM_ERR_RESOURCE_LIMIT;
@@ -782,7 +870,8 @@ static xair_sym_status solver_query(xair_sym_state *state, xair_sym_expr_id extr
     }
     state->context->stats.solver_queries++;
     query_started = xair_monotonic_milliseconds();
-    checked = Z3_solver_check(context, solver);
+    checked = assumption == NULL ? Z3_solver_check(context, solver) :
+        Z3_solver_check_assumptions(context, solver, 1, &assumption);
     {
         uint64_t duration = xair_monotonic_milliseconds() - query_started;
         state->context->stats.solver_query_ms_total += duration;
@@ -817,15 +906,20 @@ static xair_sym_status solver_query(xair_sym_state *state, xair_sym_expr_id extr
         status = XAIR_SYM_ERR_CANCELED;
         goto solver_done;
     }
-    if (model_count == 0) {
+    if (!full && model_count == 0) {
         status = query_cache_insert(state->context, cache_key,
             state->constraints == NULL ? 0 : state->constraints->identity, extra, *out_sat);
         if (status != XAIR_SYM_OK) goto solver_done;
     }
     if (model_count != 0 && checked == Z3_L_TRUE) {
         Z3_model model = Z3_solver_get_model(context, solver);
+        if (model == NULL) { status = XAIR_SYM_ERR_SOLVER; goto solver_done; }
         Z3_model_inc_ref(context, model);
         for (model_index = 0; model_index < model_count; ++model_index) {
+            if (full && xair_cancel_token_requested(state->context->analysis.cancel_token)) {
+                status = XAIR_SYM_ERR_CANCELED;
+                break;
+            }
             uint16_t bits = state->context->expressions[model_symbols[model_index]]->bits;
             Z3_ast symbol = translate(&translation, model_symbols[model_index]);
             Z3_ast low = symbol;
@@ -846,6 +940,11 @@ static xair_sym_status solver_query(xair_sym_state *state, xair_sym_expr_id extr
                 status = XAIR_SYM_ERR_SOLVER;
                 break;
             }
+            if (full && memory_limit != UINT64_MAX && Z3_get_estimated_alloc_size() > memory_limit) {
+                status = XAIR_SYM_ERR_RESOURCE_LIMIT;
+                state->context->stats.solver_unknown++;
+                break;
+            }
         }
         Z3_model_dec_ref(context, model);
     }
@@ -856,6 +955,7 @@ solver_done:
         (void)xair_thread_join(&monitor_thread, &ignored);
     }
     if (status == XAIR_SYM_ERR_CANCELED) state->context->stats.solver_canceled++;
+    if (full && status != XAIR_SYM_OK) runtime->full_ready = 0;
     {
         xair_sym_status accounting = runtime_account_query(state->context, runtime,
             query_allocation_baseline, &parallel_lease);
@@ -876,15 +976,21 @@ xair_sym_status xair_sym_solver_check(xair_sym_state *state, xair_sym_expr_id ex
     xair_sym_sat *out_sat, xair_sym_expr_id model_symbol, uint64_t *out_model) {
     uint64_t high = 0;
     if (out_model == NULL)
-        return solver_query(state, extra, out_sat, NULL, 0, NULL, NULL);
-    return solver_query(state, extra, out_sat, &model_symbol, 1, out_model, &high);
+        return solver_query(state, extra, out_sat, NULL, 0, NULL, NULL, 0);
+    return solver_query(state, extra, out_sat, &model_symbol, 1, out_model, &high, 0);
+}
+
+xair_sym_status xair_sym_solver_full_query(xair_sym_state *state, xair_sym_expr_id extra,
+    xair_sym_sat *out_sat, const xair_sym_expr_id *symbols, size_t count,
+    uint64_t *out_lo, uint64_t *out_hi) {
+    return solver_query(state, extra, out_sat, symbols, count, out_lo, out_hi, 1);
 }
 
 xair_sym_status xair_sym_solver_model_values(xair_sym_state *state,
     const xair_sym_expr_id *symbols, size_t count, uint64_t *out_lo, uint64_t *out_hi) {
     xair_sym_sat sat;
     xair_sym_status status = solver_query(state, XAIR_SYM_INVALID_ID, &sat,
-        symbols, count, out_lo, out_hi);
+        symbols, count, out_lo, out_hi, 0);
     if (status != XAIR_SYM_OK) return status;
     return sat == XAIR_SYM_SAT ? XAIR_SYM_OK : XAIR_SYM_ERR_INFEASIBLE;
 }

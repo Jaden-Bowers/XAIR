@@ -48,6 +48,7 @@ add_library(xair_sym STATIC
     src/xair_sym_snapshot.c
     src/xair_sym_parallel.c
     src/xair_sym_solver_z3.c
+    src/xair_sym_full.c
     src/xair_sym_exec.c
 )
 target_include_directories(xair_sym PUBLIC
@@ -75,6 +76,12 @@ target_link_libraries(xair_sym_solver_model_tests PRIVATE xair_sym)
 xair_apply_warnings(xair_sym_solver_model_tests)
 xair_keep_asserts(xair_sym_solver_model_tests)
 add_test(NAME xair_sym_solver_model_tests COMMAND xair_sym_solver_model_tests)
+
+add_executable(xair_sym_full_tests tests/test_full_solver.c)
+target_link_libraries(xair_sym_full_tests PRIVATE xair_sym)
+xair_apply_warnings(xair_sym_full_tests)
+xair_keep_asserts(xair_sym_full_tests)
+add_test(NAME xair_sym_full_tests COMMAND xair_sym_full_tests)
 add_executable(xair_sym_snapshot_fresh_tests tests/test_snapshot_fresh.c)
 target_link_libraries(xair_sym_snapshot_fresh_tests PRIVATE xair_sym)
 xair_apply_warnings(xair_sym_snapshot_fresh_tests)
@@ -128,6 +135,10 @@ add_executable(xair_sym_benchmark tests/benchmark_sym.c)
 target_link_libraries(xair_sym_benchmark PRIVATE xair_sym)
 xair_apply_warnings(xair_sym_benchmark)
 add_test(NAME xair_sym_benchmark_smoke COMMAND xair_sym_benchmark)
+add_executable(xair_sym_full_benchmark tests/benchmark_full.c)
+target_link_libraries(xair_sym_full_benchmark PRIVATE xair_sym)
+xair_apply_warnings(xair_sym_full_benchmark)
+add_test(NAME xair_sym_full_benchmark_smoke COMMAND xair_sym_full_benchmark)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(NAME xair_sym_opcode_capabilities
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_opcode_capabilities.py)

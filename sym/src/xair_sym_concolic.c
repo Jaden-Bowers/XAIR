@@ -4,10 +4,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Kept local while xair_sym_internal.h is being changed by the Phase 6 owner. */
-xair_sym_status xair_sym_solver_model_values(xair_sym_state *state,
-    const xair_sym_expr_id *symbols, size_t count, uint64_t *out_lo, uint64_t *out_hi);
-
 xair_sym_status xair_sym_trace_create(xair_sym_trace **out_trace) {
     xair_sym_trace *trace;
     if (out_trace == NULL) return XAIR_SYM_ERR_BAD_ARG;
