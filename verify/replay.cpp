@@ -11,6 +11,7 @@ struct Cell {
     bool live = true;
 };
 struct Frame {
+    const Function *fn = nullptr;
     std::vector<Cell> cells;
 };
 struct Pointer {
@@ -53,6 +54,7 @@ struct Machine {
     Word access(Word token, const Slot &type, bool store, Word value = 0) {
         auto p = pointers.at(token);
         auto &c = deref(p);
+        require(!frames.at(p.frame).fn->records.count(p.slot), "whole record memory view");
         auto bytes = stride(*c.type);
         auto index = p.offset / bytes;
         auto sub = p.offset % bytes;
@@ -130,7 +132,10 @@ struct Machine {
             if (y && q.function.empty())
                 deref(q);
             if (x && y && p.object != q.object)
-                require(!p.offset && !q.offset, "ambiguous adjacent objects");
+                require(!p.offset && !q.offset &&
+                            (!p.function.empty() || !frames.at(p.frame).fn->records.count(p.slot)) &&
+                            (!q.function.empty() || !frames.at(q.frame).fn->records.count(q.slot)),
+                        "ambiguous adjacent objects");
             bool equal = p.object == q.object && p.offset == q.offset && p.function == q.function;
             return equal == (i.op == Op::eq);
         }
@@ -198,6 +203,7 @@ struct Machine {
             }
         }
         Frame frame;
+        frame.fn = &fn;
         Word cost = 0;
         for (auto &s : fn.slots) {
             cost += sizeof(Cell) + Word(s.count) * 16;
@@ -252,6 +258,19 @@ struct Machine {
                 c.live = op.op == Op::begin;
                 c.id = ++serial;
                 std::fill(c.defined.begin(), c.defined.end(), 0);
+                break;
+            }
+            case Op::field: {
+                auto p = pointers.at(get(op.a));
+                deref(p);
+                require(!p.offset, "field outside object");
+                auto &owner = frames.at(p.frame);
+                auto &members = owner.fn->records.at(p.slot);
+                auto member = members.find(op.name);
+                require(member != members.end(), "incompatible record layout");
+                auto &field = owner.cells.at(member->second);
+                require(field.live, "expired field");
+                put(ptr({p.frame, field.id, member->second, 0, {}}));
                 break;
             }
             case Op::address: {

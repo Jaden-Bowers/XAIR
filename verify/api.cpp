@@ -61,21 +61,126 @@ Id location(const Function &f, const char *p) {
 Predicate predicate(const Function &f, Id pc, const xv_predicate &q) {
     auto id = str(q.slot) == "$result" && f.code.at(pc).op == Op::ret ? f.code[pc].a : slot(f, q.slot);
     auto &v = f.slots.at(id);
-    require(!v.pointer && v.count == 1 && q.value <= mask(v.bits) && unsigned(q.comparison) <= XV_GE,
+    require(!f.records.count(id) && !v.pointer && v.count == 1 && q.value <= mask(v.bits) &&
+                unsigned(q.comparison) <= XV_GE,
             "invalid scalar predicate");
     return {id, Cmp(q.comparison), q.value};
 }
 const char *operation(Op op) {
-    static const char *names[] = {
-        "nop",     "constant", "copy", "cast",  "add",      "sub",    "mul",    "div",        "rem",
-        "shl",     "shr",      "and",  "or",    "xor",      "eq",     "ne",     "lt",         "le",
-        "gt",      "ge",       "neg",  "bnot",  "lnot",     "branch", "return", "call",       "indirect",
-        "address", "offset",   "load", "store", "function", "begin",  "end",    "unsupported"};
+    static const char *names[] = {"nop",    "constant", "copy",     "cast",    "add",         "sub",
+                                  "mul",    "div",      "rem",      "shl",     "shr",         "and",
+                                  "or",     "xor",      "eq",       "ne",      "lt",          "le",
+                                  "gt",     "ge",       "neg",      "bnot",    "lnot",        "branch",
+                                  "return", "call",     "indirect", "address", "offset",      "load",
+                                  "store",  "function", "begin",    "end",     "unsupported", "field"};
     return names[unsigned(op)];
+}
+// Explicit, narrower domain. Reuse parameter cells as the actual backing
+// storage and append a binding prologue to preserve every original PC.
+Program bindObjects(Program p, const xv_config &cfg) {
+    auto &f = p.functions.at(cfg.entry);
+    require(!cfg.alias_count || (cfg.distinct_objects && cfg.aliases && cfg.alias_count <= f.params),
+            "invalid alias configuration");
+    std::map<Id, Id> aliases;
+    for (size_t j = 0; j < cfg.alias_count; ++j) {
+        auto a = slot(f, cfg.aliases[j].parameter), b = slot(f, cfg.aliases[j].owner);
+        require(a != b && f.object_inputs.count(a) && f.object_inputs.count(b) &&
+                    aliases.emplace(a, b).second,
+                "invalid record alias");
+        auto &left = f.object_inputs.at(a), &right = f.object_inputs.at(b);
+        require(!left.empty() && left.size() == right.size(), "incompatible record aliases");
+        for (auto &[key, s] : left)
+            require(right.count(key), "incompatible field layouts");
+    }
+    for (auto &[a, b] : aliases)
+        require(!aliases.count(b), "alias chains are unsupported");
+    if (cfg.distinct_objects && !f.object_inputs.empty()) {
+        std::unordered_set<std::string> used;
+        for (auto &[name, fn] : p.functions)
+            for (auto &op : fn.code) {
+                require(op.op != Op::indirect && !(op.op == Op::call && op.name == f.name),
+                        "object-bound entry cannot be called recursively");
+                if (op.op == Op::field)
+                    used.insert(op.name);
+            }
+        std::vector<Slot> params;
+        std::vector<Id> map(f.slots.size(), none);
+        decltype(f.records) fields;
+        for (Id j = 0; j < f.params; ++j) {
+            if (!f.slots[j].pointer) {
+                map[j] = params.size();
+                params.push_back(f.slots[j]);
+                continue;
+            }
+            require(f.object_inputs.count(j), "unsupported pointer binding");
+            if (aliases.count(j))
+                continue;
+            for (auto &[key, s] : f.object_inputs.at(j))
+                if (used.count(key)) {
+                    fields[j][key] = s.pointer ? none : Id(params.size());
+                    if (!s.pointer)
+                        params.push_back(s);
+                }
+            require(fields.count(j), "no modeled fields for object input");
+        }
+        require(params.size() <= 64, "object input budget");
+        f.params = params.size();
+        for (Id j = 0; j < f.slots.size(); ++j)
+            if (map[j] == none) {
+                map[j] = params.size();
+                params.push_back(f.slots[j]);
+            }
+        f.slots = std::move(params);
+        for (auto &op : f.code) {
+            for (auto *arg : {&op.dst, &op.a, &op.b})
+                if (*arg != none)
+                    *arg = map.at(*arg);
+            for (auto &arg : op.args)
+                arg = map.at(arg);
+        }
+        auto old = std::move(f.records);
+        f.records.clear();
+        for (auto &[owner, members] : old)
+            for (auto &[key, id] : members)
+                f.records[map.at(owner)][key] = map.at(id);
+        Id entry = f.entry;
+        f.entry = f.code.size();
+        for (auto &[param, members] : fields) {
+            for (auto &[key, id] : members)
+                if (id == none) {
+                    id = f.slots.size();
+                    f.slots.push_back(f.object_inputs.at(param).at(key));
+                    auto &zero = f.code.emplace_back();
+                    zero.op = Op::constant;
+                    zero.dst = id;
+                }
+            Id root = f.slots.size();
+            f.slots.push_back({"$object" + std::to_string(param), 8});
+            f.records[root] = std::move(members);
+            auto &i = f.code.emplace_back();
+            i.op = Op::address;
+            i.dst = map.at(param);
+            i.a = root;
+        }
+        for (auto &[alias, owner] : aliases) {
+            auto &i = f.code.emplace_back();
+            i.op = Op::copy;
+            i.dst = map.at(alias);
+            i.a = map.at(owner);
+        }
+        f.code.back().next = entry;
+        p.abi += ":nonnull-records:null-pointer-fields";
+        for (auto &[alias, owner] : aliases)
+            p.abi += ":alias(" + std::to_string(alias) + "," + std::to_string(owner) + ")";
+    }
+    for (auto &[name, fn] : p.functions)
+        fn.object_inputs.clear();
+    return p;
 }
 } // namespace
 Session::Session(Program p, const xv_config &cfg)
-    : program(std::move(p)), fn(program.functions.at(cfg.entry)), cache(program, cfg.cache_dir) {
+    : program(bindObjects(std::move(p), cfg)), fn(program.functions.at(cfg.entry)),
+      cache(program, cfg.cache_dir) {
     size_t max = cfg.max_ir_bytes ? cfg.max_ir_bytes : 64u * 1024 * 1024;
     for (auto &[key, f] : program.functions) {
         require(key == f.name && f.params <= f.slots.size() && f.entry < f.code.size(),
@@ -86,6 +191,9 @@ Session::Session(Program p, const xv_config &cfg)
             require(v.bits && v.bits <= 64 && v.count && (!v.pointer || v.bits == 64), "invalid slot");
             bytes += v.name.size();
         }
+        for (auto &[owner, members] : f.records)
+            for (auto &[key, id] : members)
+                bytes += sizeof(key) + sizeof(id) + key.size();
         for (auto &op : f.code)
             bytes += op.name.size() + op.label.size() + op.args.capacity() * sizeof(Id);
         require(bytes <= max, "decoded IR budget");

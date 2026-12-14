@@ -79,7 +79,16 @@ inline void specialize_memory(Function &f, Goal &goal) {
             upper.at(j).reset();
             points.at(j) = {};
         };
-        if (i.op == Op::begin || i.op == Op::end) {
+        if (i.op == Op::branch) {
+            if (slots.at(i.a).pointer) {
+                if (address(i.a, true).null)
+                    next = i.alt;
+            } else {
+                guard(constants.at(i.a).has_value() && live.at(i.a));
+                if (!*constants.at(i.a))
+                    next = i.alt;
+            }
+        } else if (i.op == Op::begin || i.op == Op::end) {
             auto &s = slots.at(i.a);
             live[i.a] = i.op == Op::begin;
             ++generations[i.a];
@@ -101,7 +110,14 @@ inline void specialize_memory(Function &f, Goal &goal) {
             }
             guard(!slots.at(i.dst).pointer && slots.at(i.dst).count == 1 && live.at(i.dst));
             invalidate(i.dst);
+            constants[i.dst] = result;
             emit(Op::constant, i.dst, none, none, result);
+        } else if (i.op == Op::field) {
+            auto p = address(i.a);
+            guard(!p.index && p.dynamic == none && slots.at(i.dst).pointer && live.at(i.dst));
+            auto member = f.records.at(p.object).at(i.name);
+            guard(live.at(member));
+            points.at(i.dst) = {member, generations.at(member)};
         } else if (i.op == Op::address) {
             guard(live.at(i.a) && live.at(i.dst) && slots.at(i.dst).pointer && !slots.at(i.a).pointer);
             points.at(i.dst) = {i.a, generations.at(i.a)};
@@ -125,32 +141,39 @@ inline void specialize_memory(Function &f, Goal &goal) {
             points.at(i.dst) = address(i.a, true);
         } else if (i.op == Op::load || i.op == Op::store) {
             auto p = address(i.a);
+            guard(!f.records.count(p.object));
             bool load = i.op == Op::load;
             auto &s = slots.at(p.object);
             Id val = load ? i.dst : i.b;
             auto &t = slots.at(val);
-            guard(!t.pointer && t.count == 1 && s.bits == t.bits && s.sign == t.sign && live.at(val));
-            invalidate(load ? val : p.object);
-            auto transfer = [&](Id index) {
-                auto c = cell(p.object, index);
-                return emit(Op::copy, load ? val : c, load ? c : val);
-            };
-            if (p.dynamic == none)
-                transfer(p.index);
-            else {
-                // The offset's upper bound proves the last arm is exhaustive.
-                std::vector<Id> jumps;
-                for (Id k = 0; k + 1 < s.count; ++k) {
-                    auto key = temp(f.slots.at(p.dynamic)), cond = temp({"", 1});
-                    emit(Op::constant, key, none, none, k);
-                    emit(Op::eq, cond, p.dynamic, key);
-                    auto br = emit(Op::branch, none, cond);
-                    jumps.push_back(transfer(k));
-                    code[br].alt = code.size();
+            guard(t.pointer == s.pointer && t.count == 1 && s.bits == t.bits && s.sign == t.sign &&
+                  live.at(val));
+            if (t.pointer) {
+                guard(!p.index && p.dynamic == none && s.count == 1);
+                points.at(load ? val : p.object) = address(load ? p.object : val, true);
+            } else {
+                invalidate(load ? val : p.object);
+                auto transfer = [&](Id index) {
+                    auto c = cell(p.object, index);
+                    return emit(Op::copy, load ? val : c, load ? c : val);
+                };
+                if (p.dynamic == none)
+                    transfer(p.index);
+                else {
+                    // The offset's upper bound proves the last arm is exhaustive.
+                    std::vector<Id> jumps;
+                    for (Id k = 0; k + 1 < s.count; ++k) {
+                        auto key = temp(f.slots.at(p.dynamic)), cond = temp({"", 1});
+                        emit(Op::constant, key, none, none, k);
+                        emit(Op::eq, cond, p.dynamic, key);
+                        auto br = emit(Op::branch, none, cond);
+                        jumps.push_back(transfer(k));
+                        code[br].alt = code.size();
+                    }
+                    transfer(s.count - 1);
+                    for (auto j : jumps)
+                        code[j].next = code.size();
                 }
-                transfer(s.count - 1);
-                for (auto j : jumps)
-                    code[j].next = code.size();
             }
         } else {
             guard(i.op != Op::branch && i.op != Op::indirect && i.op != Op::function &&
@@ -187,7 +210,18 @@ inline void specialize_memory(Function &f, Goal &goal) {
             break;
         pc = next;
     }
-    guard(target != none);
+    if (target == none) {
+        // A statically determined branch skipped the goal. Ask Horn to
+        // validate the complete remaining path, including undefined reads.
+        guard(!code.empty() && code.back().op == Op::ret);
+        auto ret = code.back();
+        code.pop_back();
+        auto flag = temp({"", 1});
+        emit(Op::constant, flag);
+        target = emit(Op::ret, none, ret.a);
+        goal.after = true;
+        goal.test = {flag, Cmp::eq, 1};
+    }
     goal.pc = target;
     f.entry = 0;
     f.code = std::move(code);

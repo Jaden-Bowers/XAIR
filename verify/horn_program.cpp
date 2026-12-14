@@ -55,6 +55,9 @@ struct Expand {
             check(id == none || id < f.slots.size());
             return id == none ? none : base + id;
         };
+        for (auto &[owner, fields] : f.records)
+            for (auto &[key, id] : fields)
+                out.records[slot(owner)][key] = slot(id);
         Id start = reserve(f.code.size());
         for (Id pc = 0; pc < f.code.size(); ++pc) {
             if ((pc & 255u) == 0)
@@ -62,6 +65,8 @@ struct Expand {
             auto &src = f.code[pc];
             Inst i;
             i.op = src.op;
+            if (i.op == Op::field)
+                i.name = src.name;
             i.imm = src.imm;
             i.a = slot(src.a);
             i.b = slot(src.b);
@@ -122,7 +127,21 @@ struct Expand {
                     goal.pc = landing;
 
                 Id setup = reserve(callee.slots.size() + callee.params);
-                Id entry = body(callee, landing, i.dst);
+                // Pointers can escape through a field in the caller. Retire
+                // every addressable callee cell on all returns, including
+                // explicit returns that bypass lexical cleanup.
+                Id cleanup = landing;
+                if (std::any_of(callee.code.begin(), callee.code.end(),
+                                [](auto &op) { return op.op == Op::address; })) {
+                    for (Id j = 0; j < callee.slots.size(); ++j) {
+                        Id end = reserve(1);
+                        out.code[end].op = Op::end;
+                        out.code[end].a = child + j;
+                        out.code[end].next = cleanup;
+                        cleanup = end;
+                    }
+                }
+                Id entry = body(callee, cleanup, i.dst);
                 Id at = setup;
                 for (Id j = 0; j < callee.slots.size(); ++j) {
                     auto &reset = out.code[at++];

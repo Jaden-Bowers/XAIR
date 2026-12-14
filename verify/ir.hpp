@@ -52,7 +52,8 @@ enum class Op {
     function,
     begin,
     end,
-    unsupported
+    unsupported,
+    field
 };
 // Slots are local to each function. Parameters first, numbered from zero.
 // a and b are operand slot indices. Comparisons/div/rem/shr use a's signedness.
@@ -76,6 +77,10 @@ struct Function {
     Id params = 0, entry = 0;
     std::vector<Slot> slots;
     std::vector<Inst> code;
+    // Each root owns distinct storage cells. Keys include the record type,
+    // layout and field path, so aliases through other frames resolve identically.
+    std::map<Id, std::map<std::string, Id>> records;
+    std::map<Id, std::map<std::string, Slot>> object_inputs;
 };
 struct Program {
     std::map<std::string, Function> functions;

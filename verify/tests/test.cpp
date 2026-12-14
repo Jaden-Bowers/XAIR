@@ -21,7 +21,8 @@ int main(int argc, char **argv) {
     auto cache = (tmp / "cache").string();
     std::unique_ptr<xair_verify_session, decltype(&xair_verify_close)> h(nullptr, xair_verify_close);
     xv_request q{};
-    auto open = [&](const char *name, bool persist = false, bool graph = false, fs::path source = {}) {
+    auto open = [&](const char *name, bool persist = false, bool graph = false, fs::path source = {},
+                    bool objects = false) {
         if (source.empty())
             source = dir / (graph ? "graph.json" : "sample.c");
         auto file = source.string();
@@ -30,6 +31,7 @@ int main(int argc, char **argv) {
         cfg.files = &path;
         cfg.file_count = 1;
         cfg.entry = name;
+        cfg.distinct_objects = objects;
         cfg.graph_json = graph;
         cfg.cache_dir = persist ? cache.c_str() : nullptr;
         char err[512]{};
@@ -244,5 +246,80 @@ int main(int argc, char **argv) {
     config.max_ir_bytes = 0;
     config.entry = "uses_global";
     assert(!xair_verify_open(&config, error, sizeof error));
+    auto records = dir / "records.c";
+    for (auto name : {"together", "nested", "link_alias"}) {
+        open(name, false, false, records);
+        q.target.value = 50000;
+        unsigned delta = std::string(name) == "together" ? 10 : std::string(name) == "nested" ? 12 : 5;
+        assert(check(XV_REACHABLE).witness[0] == 50000 - delta);
+        q.replay_only = 1;
+        q.witness = &n;
+        q.witness_count = 1;
+        for (n = 0; n < 256; ++n) {
+            q.target.value = n + delta;
+            check(XV_REACHABLE, XV_ACCEPTED);
+            ++q.target.value;
+            check(XV_UNKNOWN, XV_REJECTED);
+        }
+    }
+    open("apart", false, false, records);
+    q.target.value = 6;
+    check(XV_UNREACHABLE);
+    q.target.value = 5;
+    check(XV_REACHABLE);
+    open("stale", false, false, records);
+    check(XV_UNKNOWN);
+    open("dangling", false, false, records);
+    check(XV_UNKNOWN);
+    open("array_member", false, false, records);
+    q.target.value = 50000;
+    assert(check(XV_REACHABLE).witness[0] == 49993);
+    q.target.value = 50001;
+    check(XV_UNREACHABLE);
+    open("bound", false, false, records);
+    check(XV_UNKNOWN);
+    open("bound", false, false, records, true);
+    xv_range bindings[] = {{"left.x", 5, 5}, {"right.x", 9, 9}, {"n", 7, 7}};
+    q.ranges = bindings;
+    q.range_count = 3;
+    q.target.value = 16;
+    assert(check(XV_REACHABLE).witness_count == 3);
+    q.target.value = 14;
+    check(XV_UNREACHABLE);
+    std::string before = check(XV_UNREACHABLE).scope;
+    auto pathName = records.string();
+    const char *path = pathName.c_str();
+    xv_config grouped{};
+    grouped.entry = "bound";
+    grouped.files = &path;
+    grouped.file_count = 1;
+    grouped.distinct_objects = 1;
+    xv_alias alias = {"right", "left"};
+    grouped.aliases = &alias;
+    grouped.alias_count = 1;
+    h.reset(xair_verify_open(&grouped, error, sizeof error));
+    assert(h);
+    q.ranges = bindings + 2;
+    q.range_count = 1;
+    assert(check(XV_REACHABLE).scope != before);
+    q.target.value = 15;
+    check(XV_UNREACHABLE);
+    alias.owner = "n";
+    assert(!xair_verify_open(&grouped, error, sizeof error));
+    open("read_link", false, false, records, true);
+    q.target = {"#0", "p.value", XV_EQ, 123};
+    assert(check(XV_REACHABLE).witness[0] == 123);
+    q.target = {"#4", "$result", XV_EQ, 0};
+    check(XV_UNREACHABLE);
+    q.target = {"#13", "$result", XV_EQ, 76543};
+    assert(check(XV_REACHABLE).witness[0] == 76543);
+    std::string fileName = records.string();
+    const char *recordPath = fileName.c_str();
+    config.file_count = 1;
+    config.files = &recordPath;
+    for (auto name : {"overlap", "bits"}) {
+        config.entry = name;
+        assert(!xair_verify_open(&config, error, sizeof error));
+    }
     fs::remove_all(tmp);
 }

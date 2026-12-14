@@ -38,6 +38,26 @@ For embedding, link the in-tree CMake target XAIR::verify. Zero-initialize xv_co
 
 ## Scope and limits
 
+### Records and aliasing
+
+See the [field-sensitive benchmark](fields.md) for the default and conditional sweeps. The graph benchmark driver uses source-objects for the conditional sweep.
+
+Direct Clang import uses a separate cell per supported leaf of each local C structure or trivial, standard-layout C++ aggregate. Keys include the record type, size, byte offset, declared field type and nested path. Direct member access, a pointer to the same member, and an access through a helper share that cell. Local pointer members and bounded one-dimensional integer array members are supported. A pointer to a dead object or expired field cannot establish a verdict. Unions, bit-fields, overlapping fields, unsupported packing, whole-record copies, arbitrary reinterpretation and nontrivial C++ lifetimes remain unsupported. The saved v1 graphs lack reliable ABI field offsets. Their declaration offsets refer to text in a source file. This implementation leaves v1 field accesses unsupported.
+
+Entry pointer arguments still yield unknown by default. With **--objects** each supported record pointer denotes a separate live, nonnull object. Referenced integer fields become scalar inputs. Modeled pointer fields start null. Use **--alias right left** to make right and left refer to one object instead. This enables object binding and uses the owner's field names. Alias chains, unsupported pointer parameters and recursive calls back into a bound entry are rejected. These assumptions change the query domain. An exclusion under this model says nothing about omitted initial states.
+
+```sh
+v=build/verify/xair_check
+f=verify/tests/records.c
+"$v" "$f" bound --list --objects
+"$v" "$f" bound '$return' '$result' eq 14 --objects --input n 7 7 --input right.x 9 9
+"$v" "$f" bound '$return' '$result' eq 14 --alias right left --input n 7 7
+```
+
+The first check excludes 14 because writing 7 through left leaves right.x at 9. The alias check replays a witness for 14 because both reads see 7. Use the listing for input order and the current scope for persisted evidence. In C, rebuild clients with the extended zero-initialized xv_config and use distinct_objects, aliases and alias_count. The object binding prologue runs before the original entry PC. The original operation numbers remain stable within the same lowered function.
+
+### Remaining limits
+
 The semantics cover a sequential, fixed-width integer subset, local objects and arrays, casts and promotions, byte views on little-endian integers, branches, loops, direct calls and selected resolved function pointers. A signed overflow encountered during replay stops that execution. Entry parameters must be scalar integers. Conservative rejection includes ambiguous symbols, many global and external effects, variadic calls, nontrivial C++ lifetime behavior and unsupported evaluation orders. Use trusted normalized graphs matching this ABI and trusted project build inputs. Treat verdicts as scoped to the selected frontend's lowered semantics.
 
 Direct import accepts up to 128 translation units sharing flags, 32 MiB of main files and 512 MiB of accounted AST storage. Lowering follows reachable dependencies. ASTs coexist during import. The default 64 MiB IR estimate is checked after lowering. These checks do not cap transient parsing memory. Supply flags explicitly.

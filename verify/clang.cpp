@@ -91,7 +91,6 @@ class Lower {
     ASTContext &ctx;
     Function f;
     std::map<const ValueDecl *, Id> locals;
-    std::map<std::pair<const ValueDecl *, const ValueDecl *>, Id> fields;
     std::set<Id> objects;
     std::set<std::string> names;
     std::vector<Id> live;
@@ -181,17 +180,39 @@ class Lower {
     };
     Place locate(const Expr *e) {
         e = e->IgnoreParens();
-        scalar(e->getType());
+        if (!e->getType()->isRecordType() && !e->getType()->isArrayType())
+            scalar(e->getType());
         if (auto *r = dyn_cast<DeclRefExpr>(e))
             return {local(r), none};
-        if (auto *member = dyn_cast<MemberExpr>(e); member && !member->isArrow()) {
-            auto *base = dyn_cast<DeclRefExpr>(member->getBase()->IgnoreParens());
-            if (base) {
-                auto it = fields.find({base->getDecl(), member->getMemberDecl()});
-                if (it != fields.end())
-                    return {it->second, none};
+        if (auto *m = dyn_cast<MemberExpr>(e)) {
+            std::string key;
+            while (true) {
+                auto *field = dyn_cast<FieldDecl>(m->getMemberDecl());
+                if (!field)
+                    reject("non-field member");
+                key = fieldKey(field) + key;
+                auto *base = m->getBase()->IgnoreParens();
+                if (!m->isArrow()) {
+                    if (auto *parent = dyn_cast<MemberExpr>(base)) {
+                        m = parent;
+                        continue;
+                    }
+                    if (auto *ref = dyn_cast<DeclRefExpr>(base)) {
+                        auto root = local(ref);
+                        auto &members = f.records.at(root);
+                        if (!members.count(key))
+                            reject("unknown field layout");
+                        return {members.at(key), none};
+                    }
+                    auto *u = dyn_cast<UnaryOperator>(base);
+                    if (!u || u->getOpcode() != UO_Deref)
+                        reject("unmodeled record owner");
+                    base = u->getSubExpr();
+                }
+                Id addr = result({"", 64, false, 1, true}, Op::field, eval(base));
+                f.code.back().name = key;
+                return {none, addr};
             }
-            reject("unsupported aggregate access");
         }
         if (auto *u = dyn_cast<UnaryOperator>(e); u && u->getOpcode() == UO_Deref)
             return {none, eval(u->getSubExpr())};
@@ -358,6 +379,10 @@ class Lower {
         case CK_IntegralToBoolean:
             return convert(eval(e, effects), scalar(c->getType()));
         case CK_ArrayToPointerDecay:
+            if (isa<MemberExpr>(e->IgnoreParens())) {
+                Place p = locate(e);
+                return p.ptr == none ? reference(p.object) : p.ptr;
+            }
             if (auto *ref = dyn_cast<DeclRefExpr>(e->IgnoreParens()))
                 return reference(local(ref));
             reject("nonlocal array decay");
@@ -430,8 +455,8 @@ class Lower {
             }
             auto *arg = u->getSubExpr();
             if (u->getOpcode() == UO_AddrOf) {
-                if (isa<MemberExpr>(arg->IgnoreParens()))
-                    reject("escaping aggregate field");
+                if (isa<MemberExpr>(arg->IgnoreParens()) && arg->getType()->isRecordType())
+                    reject("escaping nested aggregate");
                 if (arg->getType()->isFunctionType())
                     return eval(arg);
                 Place p = locate(arg);
@@ -525,6 +550,97 @@ class Lower {
         reject("unmodeled expression " + std::string(e->getStmtClassName()));
     }
 
+    const RecordDecl *recordOf(QualType t) const {
+        auto *rt = t->getAs<RecordType>();
+        if (!rt || t.isVolatileQualified())
+            return nullptr;
+        auto *r = rt->getDecl()->getDefinition();
+        if (!r || r->isUnion() || r->hasAttr<PackedAttr>() || r->hasFlexibleArrayMember())
+            return nullptr;
+        if (auto *c = dyn_cast<CXXRecordDecl>(r))
+            if (!c->isAggregate() || !c->isTrivial() || !c->isStandardLayout() || c->getNumBases())
+                return nullptr;
+        return r;
+    }
+    std::string fieldKey(const FieldDecl *field) const {
+        auto t = ctx.getRecordType(field->getParent());
+        if (!recordOf(t) || field->isBitField() || field->getName().empty() ||
+            field->hasAttr<PackedAttr>() || field->hasAttr<NoUniqueAddressAttr>() ||
+            field->getType().isVolatileQualified())
+            reject("unsupported record layout");
+        auto bits = ctx.getFieldOffset(field);
+        if (bits % 8)
+            reject("unaligned field");
+        return t.getCanonicalType().getAsString() + "@" + std::to_string(ctx.getTypeSize(t)) + ":" +
+               std::to_string(bits / 8) + "." + field->getNameAsString() + ":" +
+               field->getType().getCanonicalType().getAsString() + "/";
+    }
+    void recordFields(const RecordDecl *r, Id root, const std::string &path, const std::string &prefix,
+                      const InitListExpr *list, bool zero, bool external, unsigned depth = 0) {
+        if (depth > 12)
+            reject("nested record depth");
+        unsigned n = 0;
+        for (auto *field : r->fields()) {
+            if (++recordWork > 4096)
+                reject("record field budget");
+            auto type = field->getType();
+            auto key = prefix + fieldKey(field), name = path + "." + field->getNameAsString();
+            auto *value = list && n < list->getNumInits() ? list->getInit(n) : nullptr;
+            ++n;
+            bool clear = zero || isa_and_nonnull<ImplicitValueInitExpr>(value);
+            if (auto *sub = recordOf(type)) {
+                auto *children = dyn_cast_or_null<InitListExpr>(value);
+                if (!children && value && !clear)
+                    reject("aggregate copy");
+                recordFields(sub, root, name, key, children, clear, external, depth + 1);
+                continue;
+            }
+            if (external &&
+                ((!type->isIntegerType() && !type->isPointerType()) || type->isEnumeralType()))
+                continue;
+            if (auto *arr = ctx.getAsConstantArrayType(type)) {
+                auto elem = arr->getElementType();
+                auto s = scalar(elem);
+                auto count = arr->getSize().getLimitedValue(4097);
+                if (!count || count > 4096 || s.pointer || s.bits == 1)
+                    reject("unsupported array field");
+                s.name = name;
+                s.count = Id(count);
+                auto id = add(s);
+                f.records[root].emplace(key, id);
+                objects.insert(id);
+                live.push_back(id);
+                emit(Op::begin, none, id);
+                auto *items = dyn_cast_or_null<InitListExpr>(value);
+                if (value && !items && !clear)
+                    reject("unsupported array field initializer");
+                if (clear || items)
+                    arrayInit(id, elem, s.count, items);
+                continue;
+            }
+            auto s = scalar(type);
+            s.name = name;
+            if (external) {
+                f.object_inputs[root].emplace(key, s);
+                continue;
+            }
+            Id id = add(s);
+            f.records[root].emplace(key, id);
+            objects.insert(id);
+            live.push_back(id);
+            emit(Op::begin, none, id);
+            if (clear)
+                emit(Op::constant, id);
+            else if (value) {
+                if (!ctx.getLangOpts().CPlusPlus && value->HasSideEffects(ctx))
+                    reject("unspecified field initializer order");
+                emit(Op::copy, id, convert(eval(value), s));
+            }
+        }
+        if (list && n < list->getNumInits())
+            reject("aggregate shape");
+    }
+    unsigned recordWork = 0;
     void declare(const VarDecl *decl, bool parameter) {
         if (parameter) {
             // Adjusted array parameters are pointer types. Check the original
@@ -553,34 +669,17 @@ class Lower {
             locals.emplace(decl, local(ref));
             return;
         }
-        // Scalar replacement is exact only for nonescaping local records.
-        // No layout, padding, user code or overlapping lifetimes are inferred.
-        if (auto *record = t->getAsCXXRecordDecl(); record && !parameter) {
+        if (t->isRecordType() && !parameter) {
+            auto *record = recordOf(t);
             auto *init = dyn_cast_or_null<InitListExpr>(decl->getInit());
-            if (!record->isAggregate() || !record->isTrivial() || record->isUnion() ||
-                record->getNumBases() || t.isVolatileQualified() || !init || init->hasArrayFiller())
+            if (!record || (!init && decl->hasInit()) || (init && init->hasArrayFiller()))
                 reject("unsupported aggregate initialization");
-            unsigned index = 0;
-            for (auto *field : record->fields()) {
-                if (field->isBitField() || field->hasAttr<NoUniqueAddressAttr>() ||
-                    field->getName().empty() || !field->getType()->isIntegerType() ||
-                    index >= init->getNumInits())
-                    reject("unsupported aggregate field");
-                Slot s = scalar(field->getType());
-                s.name = decl->getNameAsString() + "." + field->getNameAsString();
-                Id id = add(s);
-                fields.emplace(std::make_pair(decl, field), id);
-                objects.insert(id);
-                live.push_back(id);
-                emit(Op::begin, none, id);
-                auto *value = init->getInit(index++);
-                if (isa<ImplicitValueInitExpr>(value))
-                    emit(Op::constant, id);
-                else
-                    emit(Op::copy, id, convert(eval(value), s));
-            }
-            if (index != init->getNumInits())
-                reject("unsupported aggregate shape");
+            Id root = add({decl->getNameAsString(), 8});
+            locals.emplace(decl, root);
+            live.push_back(root);
+            emit(Op::begin, none, root);
+            f.records[root];
+            recordFields(record, root, decl->getNameAsString(), "", init, false, false);
             return;
         }
         Slot s = scalar(elem);
@@ -615,15 +714,21 @@ class Lower {
             return;
         }
         auto *list = dyn_cast<InitListExpr>(init);
-        if (!list || list->getNumInits() > s.count)
+        if (!list)
             reject("array initializer");
+        arrayInit(dst, elem, s.count, list);
+    }
+    void arrayInit(Id dst, QualType elem, Id count, const InitListExpr *list) {
+        unsigned supplied = list ? list->getNumInits() : 0;
+        if (supplied > count)
+            reject("array initializer size");
         Id base = reference(dst);
-        for (unsigned j = 0; j < s.count; ++j) {
-            if (j < list->getNumInits() && list->getInit(j)->HasSideEffects(ctx))
+        for (unsigned j = 0; j < count; ++j) {
+            if (j < supplied && list->getInit(j)->HasSideEffects(ctx))
                 reject("effectful array initializer");
             Id index = result({"", 32}, Op::constant, none, none, j);
             Id ptr = result({"", 64, false, 1, true}, Op::offset, base, index, stride(elem));
-            Id value = j < list->getNumInits() && !isa<ImplicitValueInitExpr>(list->getInit(j))
+            Id value = j < supplied && !isa<ImplicitValueInitExpr>(list->getInit(j))
                            ? eval(list->getInit(j))
                            : result(scalar(elem), Op::constant);
             emit(Op::store, none, ptr, value);
@@ -764,6 +869,20 @@ class Lower {
             declare(p, true);
         f.params = fd->getNumParams();
         statement(fd->getBody());
+        for (auto *p : fd->parameters()) {
+            auto type = p->getType();
+            if (!type->isPointerType())
+                continue;
+            auto *r = recordOf(type->getPointeeType());
+            if (!r)
+                continue;
+            auto id = locals.at(p);
+            try {
+                recordFields(r, id, f.slots[id].name, "", nullptr, false, true);
+            } catch (const std::runtime_error &) {
+                f.object_inputs.erase(id);
+            }
+        }
         if (fd->getReturnType()->isVoidType())
             emit(Op::ret);
         else if (fd->isMain())

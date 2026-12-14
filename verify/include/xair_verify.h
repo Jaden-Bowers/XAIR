@@ -19,14 +19,22 @@ typedef struct {
     uint64_t lo, hi;
 } xv_range;
 typedef struct {
+    const char *parameter, *owner; /* both entry record pointers */
+} xv_alias;
+typedef struct {
     const char *const *files;
     size_t file_count;
     const char *entry;
     int graph_json;
     const char *const *flags;
     size_t flag_count;
-    const char *cache_dir; /* optional private directory */
-    size_t max_ir_bytes;   /* decoded IR budget. Zero selects default */
+    const char *cache_dir;   /* optional private directory */
+    size_t max_ir_bytes;     /* decoded IR budget. Zero selects default */
+    int distinct_objects;    /* bind supported entry record pointers to separate,
+                               live nonnull objects with symbolic integer fields
+                               and initially null pointer fields */
+    const xv_alias *aliases; /* optional exceptions to distinct_objects */
+    size_t alias_count;
 } xv_config;
 typedef struct {
     xv_predicate target;

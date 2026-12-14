@@ -24,7 +24,8 @@ int run(int argc, char **argv) {
     if (argc < 4)
         throw std::runtime_error(
             "usage: xair_check FILE ENTRY --list | LOCATION SLOT eq|ne|le|lt|ge|gt VALUE "
-            "[--after] [--graph] [--input NAME LO HI] [--witness VALUE] [--pc INDEX] "
+            "[--after] [--graph] [--objects] [--alias PARAM OWNER] [--input NAME LO HI] [--witness "
+            "VALUE] [--pc INDEX] "
             "[--invariant LOCATION SLOT CMP VALUE] [--file PATH] [--flag ARG] [--cache DIRECTORY] "
             "[--timeout MS] [--steps N] [--cases N] [--replay] [--repeat N] [--isolate]");
     xv_config cfg{};
@@ -32,6 +33,7 @@ int run(int argc, char **argv) {
     xv_request q{};
     std::vector<const char *> paths{argv[1]}, flags;
     std::vector<xv_range> ranges;
+    std::vector<xv_alias> aliases;
     std::vector<uint64_t> witness;
     std::vector<uint32_t> trace;
     std::vector<xv_predicate> props;
@@ -69,7 +71,12 @@ int run(int argc, char **argv) {
             q.after = 1;
         else if (opt == "--graph")
             cfg.graph_json = 1;
-        else if (opt == "--flag")
+        else if (opt == "--objects")
+            cfg.distinct_objects = 1;
+        else if (opt == "--alias") {
+            cfg.distinct_objects = 1;
+            aliases.push_back({arg(), arg()});
+        } else if (opt == "--flag")
             flags.push_back(arg());
         else if (opt == "--file")
             paths.push_back(arg());
@@ -98,6 +105,8 @@ int run(int argc, char **argv) {
         } else if (opt != "--isolate")
             throw std::runtime_error("unknown option " + opt);
     }
+    cfg.aliases = aliases.data();
+    cfg.alias_count = aliases.size();
     cfg.files = paths.data();
     cfg.file_count = paths.size();
     cfg.flags = flags.data();

@@ -18,12 +18,13 @@ int main(int argc, char **argv) try {
     }
     if (argc < 3)
         throw runtime_error("usage: xair_graph pack source.json snapshot.xvg | bench snapshot.xvg | "
-                            "source file [flags...]");
+                            "source file [flags...] | source-objects file [flags...]");
     const char *path = argv[2];
     auto measure = [&](const string &id, const xv::LoadEntry &load) {
         auto start = chrono::steady_clock::now();
         xv_config cfg{};
         cfg.entry = id.c_str();
+        cfg.distinct_objects = string(argv[1]) == "source-objects";
         unique_ptr<xair_verify_session> session;
         string status = "import", why, pc = "-";
         try {
@@ -62,7 +63,7 @@ int main(int argc, char **argv) try {
              << '\t' << elapsed << '\t' << r.solver_us << '\t' << r.replay_us << '\t' << r.ir_bytes
              << '\t' << why << '\n';
     };
-    if (string(argv[1]) == "source")
+    if (string(argv[1]) == "source" || string(argv[1]) == "source-objects")
         xv::each_source(path, vector<string>(argv + 3, argv + argc), measure);
     else if (string(argv[1]) == "bench" && argc == 3) {
         xv::Store db(path, false);

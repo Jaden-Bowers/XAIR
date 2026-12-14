@@ -48,6 +48,14 @@ Cache::Cache(const Program &p, const char *directory) : dir(directory ? director
             if (v.pointer)
                 safe = false;
         }
+        for (auto &[base, fields] : f.records) {
+            put("record");
+            put(std::to_string(base));
+            for (auto &[name, id] : fields) {
+                put(name);
+                put(std::to_string(id));
+            }
+        }
         for (auto &i : f.code) {
             put("op");
             put(std::to_string(int(i.op)));
