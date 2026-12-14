@@ -110,6 +110,9 @@ class Lower {
         ~Depth() { --n; }
     };
 
+    static std::string storageType(QualType t) {
+        return t.getCanonicalType().getUnqualifiedType().getAsString();
+    }
     Slot scalar(QualType t) const {
         if (t.isVolatileQualified() || t.isRestrictQualified() || t.hasAddressSpace() ||
             t->isAtomicType())
@@ -117,11 +120,27 @@ class Lower {
         if (t->isPointerType()) {
             if (ctx.getTypeSize(t) != 64 || t->getPointeeType().isVolatileQualified())
                 reject("unsupported pointer type");
-            return {"", 64, false, 1, true};
+            return {"", 64, false, 1, true, false, storageType(t->getPointeeType())};
         }
-        if (!t->isIntegerType() || t->isEnumeralType() || t->isBitIntType() || ctx.getTypeSize(t) > 64)
+        auto name = storageType(t);
+        if (t->isEnumeralType()) {
+            auto *decl = t->castAs<EnumType>()->getDecl();
+            if ((ctx.getLangOpts().CPlusPlus && !decl->isFixed()) || decl->getIntegerType().isNull())
+                reject("enum without supported underlying domain");
+            t = decl->getIntegerType();
+        }
+        if (t->isSpecificBuiltinType(BuiltinType::Float) ||
+            t->isSpecificBuiltinType(BuiltinType::Double))
+            return {"", unsigned(ctx.getTypeSize(t)), false, 1, false, true, name};
+        if (!t->isIntegerType() || t->isBitIntType() || ctx.getTypeSize(t) > 64)
             reject("unsupported scalar " + t.getAsString());
-        return {"", t->isBooleanType() ? 1u : unsigned(ctx.getTypeSize(t)), t->isSignedIntegerType()};
+        return {"",
+                t->isBooleanType() ? 1u : unsigned(ctx.getTypeSize(t)),
+                t->isSignedIntegerType(),
+                1,
+                false,
+                false,
+                name};
     }
     Id add(Slot s) {
         if (f.slots.size() >= 65536)
@@ -154,7 +173,7 @@ class Lower {
     Id convert(Id src, Slot to) {
         if (src == none || f.slots[src].pointer != to.pointer)
             reject("invalid conversion");
-        if (f.slots[src].bits == to.bits && f.slots[src].sign == to.sign)
+        if (f.slots[src].bits == to.bits && f.slots[src].sign == to.sign && f.slots[src].fp == to.fp)
             return src;
         return result(to, Op::cast, src);
     }
@@ -185,12 +204,13 @@ class Lower {
         if (auto *r = dyn_cast<DeclRefExpr>(e))
             return {local(r), none};
         if (auto *m = dyn_cast<MemberExpr>(e)) {
-            std::string key;
+            std::string key, path;
             while (true) {
                 auto *field = dyn_cast<FieldDecl>(m->getMemberDecl());
                 if (!field)
                     reject("non-field member");
                 key = fieldKey(field) + key;
+                path = "." + field->getNameAsString() + path;
                 auto *base = m->getBase()->IgnoreParens();
                 if (!m->isArrow()) {
                     if (auto *parent = dyn_cast<MemberExpr>(base)) {
@@ -208,6 +228,24 @@ class Lower {
                     if (!u || u->getOpcode() != UO_Deref)
                         reject("unmodeled record owner");
                     base = u->getSubExpr();
+                }
+                auto t = e->getType();
+                if (!t->isRecordType() && !t->isArrayType()) {
+                    auto member = scalar(t);
+                    member.name = path;
+                    auto owner = storageType(base->getType()->getPointeeType());
+                    f.heap_types[owner][key] = member;
+                    if (member.pointer) {
+                        auto target = t->getPointeeType();
+                        if (target->isIntegerType() || target->isRealFloatingType() ||
+                            target->isEnumeralType()) {
+                            try {
+                                auto cell = scalar(target);
+                                f.heap_types[member.type][""] = cell;
+                            } catch (const std::runtime_error &) {
+                            }
+                        }
+                    }
                 }
                 Id addr = result({"", 64, false, 1, true}, Op::field, eval(base));
                 f.code.back().name = key;
@@ -358,6 +396,19 @@ class Lower {
                 scalar(e->getType());
                 return eval(e, effects);
             }
+            if (source->isVoidType() && target->isObjectType() && !target->isPointerType() &&
+                !target->isArrayType()) {
+                auto id = result(scalar(c->getType()), Op::view, eval(e, effects));
+                f.code.back().name = storageType(target);
+                return id;
+            }
+            if (!source->isEnumeralType() && !target->isEnumeralType() && !source->isBooleanType() &&
+                !target->isBooleanType() && !source->isBitIntType() && !target->isBitIntType() &&
+                ((source->isSignedIntegerType() && target->isUnsignedIntegerType() &&
+                  ctx.hasSameUnqualifiedType(ctx.getCorrespondingUnsignedType(source), target)) ||
+                 (target->isSignedIntegerType() && source->isUnsignedIntegerType() &&
+                  ctx.hasSameUnqualifiedType(ctx.getCorrespondingUnsignedType(target), source))))
+                return eval(e, effects);
             if (!target->isCharType() || !source->isIntegerType() || source->isBooleanType())
                 reject("unsupported pointer view");
             scalar(source);
@@ -376,6 +427,10 @@ class Lower {
         case CK_LValueToRValue:
             return read(locate(e), e->getType());
         case CK_IntegralCast:
+        case CK_FloatingCast:
+        case CK_FloatingToIntegral:
+        case CK_IntegralToFloating:
+        case CK_FloatingToBoolean:
         case CK_IntegralToBoolean:
             return convert(eval(e, effects), scalar(c->getType()));
         case CK_ArrayToPointerDecay:
@@ -424,7 +479,15 @@ class Lower {
         e = e->IgnoreParens();
         if (auto *c = dyn_cast<CastExpr>(e))
             return castValue(c, effects);
+        if (auto *literal = dyn_cast<FloatingLiteral>(e))
+            return result(scalar(e->getType()), Op::constant, none, none,
+                          literal->getValue().bitcastToAPInt().getZExtValue());
         if (auto *r = dyn_cast<DeclRefExpr>(e)) {
+            if (auto *ec = dyn_cast<EnumConstantDecl>(r->getDecl())) {
+                auto s = scalar(e->getType());
+                return result(s, Op::constant, none, none,
+                              ec->getInitVal().extOrTrunc(s.bits).getZExtValue());
+            }
             if (auto *fd = dyn_cast<FunctionDecl>(r->getDecl())) {
                 Id dst = add({"", 64, false, 1, true});
                 f.code[emit(Op::function, dst)].name = units.request(fd);
@@ -595,8 +658,8 @@ class Lower {
                 recordFields(sub, root, name, key, children, clear, external, depth + 1);
                 continue;
             }
-            if (external &&
-                ((!type->isIntegerType() && !type->isPointerType()) || type->isEnumeralType()))
+            if (external && !type->isIntegerType() && !type->isEnumeralType() &&
+                !type->isPointerType() && !type->isRealFloatingType())
                 continue;
             if (auto *arr = ctx.getAsConstantArrayType(type)) {
                 auto elem = arr->getElementType();
@@ -675,6 +738,7 @@ class Lower {
             if (!record || (!init && decl->hasInit()) || (init && init->hasArrayFiller()))
                 reject("unsupported aggregate initialization");
             Id root = add({decl->getNameAsString(), 8});
+            f.slots[root].type = storageType(t);
             locals.emplace(decl, root);
             live.push_back(root);
             emit(Op::begin, none, root);
@@ -874,8 +938,17 @@ class Lower {
             if (!type->isPointerType())
                 continue;
             auto *r = recordOf(type->getPointeeType());
-            if (!r)
+            if (!r) {
+                auto target = type->getPointeeType();
+                if (target->isIntegerType() || target->isRealFloatingType() ||
+                    target->isEnumeralType()) {
+                    try {
+                        f.pointees.emplace(locals.at(p), scalar(target));
+                    } catch (const std::runtime_error &) {
+                    }
+                }
                 continue;
+            }
             auto id = locals.at(p);
             try {
                 recordFields(r, id, f.slots[id].name, "", nullptr, false, true);
@@ -954,6 +1027,7 @@ std::vector<std::string> checkedFlags(const std::vector<std::string> &flags) {
     result.emplace_back("-Werror=implicit-function-declaration");
     result.emplace_back("-Werror=incompatible-pointer-types");
     result.emplace_back("-Werror=unsequenced");
+    result.emplace_back("-ffp-contract=off");
     return result;
 }
 } // namespace

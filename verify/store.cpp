@@ -1,9 +1,12 @@
 #include "store.hpp"
+#include "engine.hpp"
 #include <fstream>
+#include <iomanip>
 #include <rapidjson/document.h>
 #include <rapidjson/istreamwrapper.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
+#include <sstream>
 #include <stdexcept>
 namespace xv {
 namespace {
@@ -176,5 +179,160 @@ std::vector<std::string> Store::rows(const char *sql, std::string_view key) cons
         check(p && bytes <= 67108864, "graph lookup budget");
         result.emplace_back(reinterpret_cast<const char *>(p), n);
     }
+}
+namespace {
+// Trusted, immutable typed snapshots. Each independently checksummed row
+// holds exactly one entry closure, including the original PC and slot IDs.
+std::string encodeProgram(const Program &p) {
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << "XVI2 " << std::quoted(p.abi) << '\n';
+    auto slot = [&](const Slot &s) {
+        out << std::quoted(s.name) << ' ' << s.bits << ' ' << s.sign << ' ' << s.count << ' '
+            << s.pointer << ' ' << s.fp << ' ' << std::quoted(s.type) << '\n';
+    };
+    for (auto &[name, f] : p.functions) {
+        out << "F " << std::quoted(name) << ' ' << f.params << ' ' << f.entry << '\n';
+        for (auto &s : f.slots) {
+            out << "S ";
+            slot(s);
+        }
+        for (auto &[base, fields] : f.records)
+            for (auto &[key, id] : fields)
+                out << "R " << base << ' ' << std::quoted(key) << ' ' << id << '\n';
+        for (auto &[base, fields] : f.object_inputs)
+            for (auto &[key, s] : fields) {
+                out << "M " << base << ' ' << std::quoted(key) << ' ';
+                slot(s);
+            }
+        for (auto &[id, s] : f.pointees) {
+            out << "P " << id << ' ';
+            slot(s);
+        }
+        for (auto &[type, fields] : f.heap_types)
+            for (auto &[key, s] : fields) {
+                out << "T " << std::quoted(type) << ' ' << std::quoted(key) << ' ';
+                slot(s);
+            }
+        for (auto &i : f.code) {
+            out << "I " << unsigned(i.op) << ' ' << i.dst << ' ' << i.a << ' ' << i.b << ' ' << i.imm
+                << ' ' << i.next << ' ' << i.alt << ' ' << std::quoted(i.name) << ' '
+                << std::quoted(i.label) << ' ' << i.args.size();
+            for (auto id : i.args)
+                out << ' ' << id;
+            out << '\n';
+        }
+    }
+    out << "E\n";
+    check(bool(out), "snapshot serialization failed");
+    return out.str();
+}
+Program decodeProgram(const std::string &row) {
+    std::istringstream in(row);
+    in.imbue(std::locale::classic());
+    Program p;
+    std::string version;
+    in >> version >> std::quoted(p.abi);
+    check(version == "XVI2", "unknown native snapshot version");
+    Function *f = nullptr;
+    auto slot = [&] {
+        Slot s;
+        in >> std::quoted(s.name) >> s.bits >> s.sign >> s.count >> s.pointer >> s.fp >>
+            std::quoted(s.type);
+        check(in && s.bits && s.bits <= 64 && s.count && s.count <= 4096, "bad snapshot slot");
+        return s;
+    };
+    char tag;
+    while (in >> tag) {
+        if (tag == 'E') {
+            in >> std::ws;
+            check(in.eof(), "trailing snapshot data");
+            return p;
+        }
+        if (tag == 'F') {
+            std::string name;
+            in >> std::quoted(name);
+            check(!name.empty() && !p.functions.count(name) && p.functions.size() < 4096,
+                  "bad snapshot function");
+            f = &p.functions[name];
+            f->name = name;
+            in >> f->params >> f->entry;
+            continue;
+        }
+        check(f, "missing function");
+        if (tag == 'S') {
+            check(f->slots.size() < 65536, "snapshot slot budget");
+            f->slots.push_back(slot());
+            continue;
+        }
+        if (tag == 'I') {
+            unsigned code = 0;
+            size_t n = 0;
+            Inst i;
+            in >> code >> i.dst >> i.a >> i.b >> i.imm >> i.next >> i.alt >> std::quoted(i.name) >>
+                std::quoted(i.label) >> n;
+            check(in && code <= unsigned(Op::choose) && n <= 65536 && f->code.size() < 131072,
+                  "bad snapshot operation");
+            i.op = Op(code);
+            i.args.resize(n);
+            for (auto &arg : i.args)
+                in >> arg;
+            check(bool(in), "bad arguments");
+            f->code.push_back(std::move(i));
+            continue;
+        }
+        if (tag == 'T') {
+            std::string owner, key;
+            in >> std::quoted(owner) >> std::quoted(key);
+            check(!owner.empty() && f->heap_types[owner].emplace(key, slot()).second,
+                  "invalid heap schema");
+            continue;
+        }
+        Id base = none;
+        in >> base;
+        check(base < f->slots.size(), "invalid field owner");
+        if (tag == 'P') {
+            f->pointees.emplace(base, slot());
+            continue;
+        }
+        std::string key;
+        in >> std::quoted(key);
+        if (tag == 'M')
+            f->object_inputs[base].emplace(key, slot());
+        else if (tag == 'R') {
+            Id member = none;
+            in >> member;
+            check(member < f->slots.size(), "invalid field index");
+            f->records[base].emplace(key, member);
+        } else
+            throw std::runtime_error("invalid snapshot tag");
+    }
+    throw std::runtime_error("incomplete snapshot");
+}
+} // namespace
+void Store::lift(const std::string &path, const std::vector<std::string> &flags) {
+    exec(db, "BEGIN; CREATE TABLE f(id TEXT PRIMARY KEY,body TEXT,checksum TEXT,error TEXT);");
+    Statement insert(db, "INSERT INTO f VALUES(?,?,?,?)");
+    each_source(path, flags, [&](const std::string &id, const LoadEntry &load) {
+        std::string data, error;
+        try {
+            data = encodeProgram(load(id));
+        } catch (const std::runtime_error &e) {
+            error = e.what();
+        }
+        insert.insert({id, data, digest(id + "\n" + data), error});
+    });
+    exec(db, "PRAGMA user_version=2; COMMIT;");
+}
+Program Store::load(const std::string &entry) const {
+    auto error = rows("SELECT error FROM f WHERE id=?", entry);
+    check(error.size() == 1, "missing native snapshot entry");
+    if (!error.front().empty())
+        throw std::runtime_error(error.front());
+    auto row = rows("SELECT body FROM f WHERE id=?", entry);
+    check(row.size() == 1 && digest(entry + "\n" + row.front()) ==
+                                 rows("SELECT checksum FROM f WHERE id=?", entry).at(0),
+          "snapshot checksum mismatch");
+    return decodeProgram(row.front());
 }
 } // namespace xv

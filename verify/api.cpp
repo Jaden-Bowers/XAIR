@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "heap.hpp"
 #include "horn_program.hpp"
 #include <atomic>
 #include <charconv>
@@ -67,18 +68,22 @@ Predicate predicate(const Function &f, Id pc, const xv_predicate &q) {
     return {id, Cmp(q.comparison), q.value};
 }
 const char *operation(Op op) {
-    static const char *names[] = {"nop",    "constant", "copy",     "cast",    "add",         "sub",
-                                  "mul",    "div",      "rem",      "shl",     "shr",         "and",
-                                  "or",     "xor",      "eq",       "ne",      "lt",          "le",
-                                  "gt",     "ge",       "neg",      "bnot",    "lnot",        "branch",
-                                  "return", "call",     "indirect", "address", "offset",      "load",
-                                  "store",  "function", "begin",    "end",     "unsupported", "field"};
+    static const char *names[] = {
+        "nop",    "constant", "copy",        "cast",    "add",    "sub",   "mul",   "div",
+        "rem",    "shl",      "shr",         "and",     "or",     "xor",   "eq",    "ne",
+        "lt",     "le",       "gt",          "ge",      "neg",    "bnot",  "lnot",  "branch",
+        "return", "call",     "indirect",    "address", "offset", "load",  "store", "function",
+        "begin",  "end",      "unsupported", "field",   "view",   "choose"};
     return names[unsigned(op)];
 }
 // Explicit, narrower domain. Reuse parameter cells as the actual backing
 // storage and append a binding prologue to preserve every original PC.
 Program bindObjects(Program p, const xv_config &cfg) {
     auto &f = p.functions.at(cfg.entry);
+    if (cfg.heap_objects) {
+        require(!cfg.distinct_objects && !cfg.alias_count, "use one pointer input model");
+        bind_heap(p, f, cfg.heap_objects);
+    }
     require(!cfg.alias_count || (cfg.distinct_objects && cfg.aliases && cfg.alias_count <= f.params),
             "invalid alias configuration");
     std::map<Id, Id> aliases;
@@ -156,6 +161,7 @@ Program bindObjects(Program p, const xv_config &cfg) {
                 }
             Id root = f.slots.size();
             f.slots.push_back({"$object" + std::to_string(param), 8});
+            f.slots.back().type = f.slots.at(map.at(param)).type;
             f.records[root] = std::move(members);
             auto &i = f.code.emplace_back();
             i.op = Op::address;
@@ -175,6 +181,10 @@ Program bindObjects(Program p, const xv_config &cfg) {
     }
     for (auto &[name, fn] : p.functions)
         fn.object_inputs.clear();
+    for (auto &[name, fn] : p.functions) {
+        fn.pointees.clear();
+        fn.heap_types.clear();
+    }
     return p;
 }
 } // namespace
@@ -189,7 +199,8 @@ Session::Session(Program p, const xv_config &cfg)
                  sizeof(Slot) * f.slots.capacity();
         for (auto &v : f.slots) {
             require(v.bits && v.bits <= 64 && v.count && (!v.pointer || v.bits == 64), "invalid slot");
-            bytes += v.name.size();
+            bytes += v.name.size() + v.type.size();
+            require(!v.fp || (!v.pointer && (v.bits == 32 || v.bits == 64)), "invalid floating type");
         }
         for (auto &[owner, members] : f.records)
             for (auto &[key, id] : members)
@@ -216,6 +227,9 @@ void Run::check() {
         require(!v.pointer && v.count == 1, "entry requires scalar bindings");
         goal.inputs.push_back({i, 0, mask(v.bits)});
     }
+    for (auto &op : f.code)
+        if (op.op == Op::choose)
+            goal.inputs.at(op.a).hi = op.args.size();
     std::unordered_set<Id> seen;
     for (size_t j = 0; j < q.range_count; ++j) {
         auto &a = q.ranges[j];
@@ -372,6 +386,33 @@ void Run::check() {
     bool cyclic = false;
     for (Id i = 0; i < f.code.size(); ++i)
         cyclic |= f.code[i].next <= i || f.code[i].alt <= i;
+    // Bit-blasting floating division can consume the entire budget before
+    // replay sees even the endpoints. Try evenly spaced raw inputs first
+    // for small straight-line kernels. A miss never proves exclusion.
+    if (!small && !cyclic && !q.replay_only && f.params == 1 && f.code.size() <= 128 &&
+        std::any_of(f.slots.begin(), f.slots.end(), [](auto &v) { return v.fp; }) &&
+        std::none_of(f.code.begin(), f.code.end(), [](auto &i) {
+            return i.op == Op::call || i.op == Op::indirect || i.op == Op::branch;
+        })) {
+        auto &range = goal.inputs.front();
+        size_t samples = std::min<size_t>(limit, 256);
+        auto probe = args;
+        for (size_t k = 0; k < samples; ++k) {
+            timeout();
+            probe[0] = range.lo + Word(__uint128_t(range.hi - range.lo) * k /
+                                       std::max<size_t>(1, samples - 1));
+            try {
+                if (replay(*this, probe)) {
+                    accept("replayed floating-point sample");
+                    return;
+                }
+            } catch (const std::runtime_error &) {
+                // Leave invalid inputs to the symbolic checker.
+                break;
+            }
+        }
+        limit -= samples;
+    }
     if (!q.replay_only && (cyclic || !small || combinations > 1)) {
         Answer ans;
         {
@@ -465,13 +506,21 @@ extern "C" const char *xair_verify_listing(xair_verify_session *handle) {
         auto &f = s.fn;
         std::ostringstream text;
         text << "entry " << f.name << " ABI " << s.program.abi << " scope " << s.cache.scope << "\n";
+        std::map<xv::Id, size_t> choices;
+        for (auto &op : f.code)
+            if (op.op == xv::Op::choose)
+                choices[op.a] = op.args.size();
         for (xv::Id i = 0; i < f.slots.size(); ++i) {
             auto &v = f.slots[i];
             text << (i < f.params ? "parameter" : "slot") << " #" << i << " " << v.name << " "
                  << (v.pointer ? "ptr"
+                     : v.fp    ? "f"
                      : v.sign  ? "i"
                                : "u")
-                 << v.bits << " x" << v.count << "\n";
+                 << v.bits << " x" << v.count;
+            if (choices.count(i))
+                text << " selector 0.." << choices.at(i);
+            text << "\n";
         }
         for (xv::Id j = 0; j < f.code.size(); ++j) {
             auto &op = f.code[j];

@@ -10,6 +10,8 @@
 #include <vector>
 namespace fs = std::filesystem;
 extern "C" unsigned char reference_loop(unsigned char);
+extern "C" uint32_t reference_adjust(uint32_t);
+extern "C" unsigned reference_alias(unsigned, unsigned);
 extern "C" xv_result check_c(xair_verify_session *, const xv_request *);
 int main(int argc, char **argv) {
     assert(argc == 2);
@@ -22,7 +24,7 @@ int main(int argc, char **argv) {
     std::unique_ptr<xair_verify_session, decltype(&xair_verify_close)> h(nullptr, xair_verify_close);
     xv_request q{};
     auto open = [&](const char *name, bool persist = false, bool graph = false, fs::path source = {},
-                    bool objects = false) {
+                    bool objects = false, unsigned heap = 0) {
         if (source.empty())
             source = dir / (graph ? "graph.json" : "sample.c");
         auto file = source.string();
@@ -32,6 +34,7 @@ int main(int argc, char **argv) {
         cfg.file_count = 1;
         cfg.entry = name;
         cfg.distinct_objects = objects;
+        cfg.heap_objects = heap;
         cfg.graph_json = graph;
         cfg.cache_dir = persist ? cache.c_str() : nullptr;
         char err[512]{};
@@ -321,5 +324,139 @@ int main(int argc, char **argv) {
         config.entry = name;
         assert(!xair_verify_open(&config, error, sizeof error));
     }
+    auto types = dir / "types.c";
+    open("signed_view", false, false, types);
+    q.target.value = 0x80000000;
+    assert(check(XV_REACHABLE).witness[0] == q.target.value);
+    open("signed_store", false, false, types);
+    q.target.value = 0;
+    check(XV_UNREACHABLE);
+    open("test::stage", false, false, dir / "clang_cpp.cpp");
+    q.target.value = 1;
+    assert(check(XV_REACHABLE).witness[0] == 252);
+    open("narrow", false, false, types);
+    xv_range tie{"d", 0x3ff0000010000000ull, 0x3ff0000010000000ull};
+    q.ranges = &tie;
+    q.range_count = 1;
+    q.target.value = 0x3f800000;
+    check(XV_REACHABLE);
+    ++q.target.value;
+    check(XV_UNREACHABLE);
+    ++tie.lo;
+    ++tie.hi;
+    check(XV_REACHABLE);
+    open("from_int", false, false, types);
+    q.max_cases = 5;
+    xv_range span{"n", 100, 200};
+    q.ranges = &span;
+    q.range_count = 1;
+    q.target.value = 0x43160000; // 150.0f
+    auto sampled = check(XV_REACHABLE);
+    assert(sampled.cases == 3 && sampled.witness[0] == 150);
+    open("from_int", false, false, types);
+    q.target.value = 0x3fc00000;
+    check(XV_UNREACHABLE);
+    open("adjust", false, false, types);
+    q.target.value = 0x3f800000;
+    assert(reference_adjust(check(XV_REACHABLE).witness[0]) == 0x3f800000);
+    q.witness = &n;
+    q.witness_count = 1;
+    uint32_t seed = 1327;
+    for (unsigned j = 0; j < 4096; ++j) {
+        seed = 1664525u * seed + 1013904223u;
+        n = seed;
+        if ((seed & 0x7f800000u) == 0x7f800000u)
+            continue;
+        q.target.value = reference_adjust(seed);
+        check(XV_REACHABLE, XV_ACCEPTED);
+        q.target.value ^= 1;
+        check(XV_UNKNOWN, XV_REJECTED);
+    }
+    open("advance", false, false, types);
+    q.target.value = 9;
+    assert(check(XV_REACHABLE).witness[0] == 3);
+    q.target.value = 2;
+    check(XV_UNREACHABLE);
+    open("negative", false, false, types);
+    q.target.value = 1;
+    assert(check(XV_REACHABLE).witness[0] >= 0x80000000);
+    open("isnan_test", false, false, types);
+    q.target.value = 1;
+    auto nan = check(XV_REACHABLE).witness[0];
+    assert((nan & 0x7ff0000000000000ull) == 0x7ff0000000000000ull && (nan & 0xfffffffffffffull));
+    open("truth", false, false, types);
+    q.target.value = 0;
+    n = 1ull << 63;
+    q.witness = &n;
+    q.witness_count = 1;
+    check(XV_REACHABLE, XV_ACCEPTED);
+    open("truncation", false, false, types);
+    n = 0x41e0000000000000ull;
+    q.witness = &n;
+    q.witness_count = 1;
+    check(XV_UNKNOWN, XV_INCOMPLETE);
+    n = 0xbff8000000000000ull;
+    q.target.value = UINT32_MAX;
+    check(XV_REACHABLE, XV_ACCEPTED);
+    open("roundtrip", false, false, types);
+    assert(check(XV_REACHABLE).witness[0] == 42);
+    open("invalid", false, false, types);
+    check(XV_UNKNOWN);
+    open("aliasPair", false, false, types, false, 2);
+    q.target = {"#18", "$result", XV_EQ, 11};
+    auto match = check(XV_REACHABLE);
+    assert(match.witness[0] && match.witness[0] == match.witness[1]);
+    q.target.value = 7;
+    auto separate = check(XV_REACHABLE);
+    assert(separate.witness[0] != separate.witness[1]);
+    q.target.value = 12;
+    check(XV_UNREACHABLE);
+    for (uint64_t a = 0; a <= 2; ++a)
+        for (uint64_t b = 0; b <= 2; ++b) {
+            uint64_t args[] = {a, b, 0, 0};
+            q.witness = args;
+            q.witness_count = 4;
+            q.target = {a && b ? "#18" : "#10", "$result", XV_EQ, reference_alias(a, b)};
+            check(XV_REACHABLE, XV_ACCEPTED);
+        }
+    auto typed = tmp / "lift.xvi";
+    {
+        xv::Store db(typed.string(), true);
+        db.lift(types.string(), {});
+        assert(sqlite3_exec(db.db, "UPDATE f SET body = body || ' ' WHERE id = 'adjust'", nullptr,
+                            nullptr, nullptr) == SQLITE_OK);
+        bool rejected = false;
+        try {
+            db.load("adjust");
+        } catch (const std::runtime_error &e) {
+            rejected = std::string(e.what()) == "snapshot checksum mismatch";
+        }
+        assert(rejected);
+    }
+    std::string direct;
+    for (bool indexed : {false, true}) {
+        open("mixed", false, indexed, indexed ? typed : types, false, 2);
+        auto mixed = check(XV_REACHABLE);
+        assert(mixed.witness[0]);
+        open("hop", false, indexed, indexed ? typed : types, false, 2);
+        auto listing = std::string(xair_verify_listing(h.get()));
+        if (indexed)
+            assert(listing == direct);
+        else
+            direct = listing;
+        xv_range chain[] = {{"p.ref", 1, 1}, {"p[1].next.ref", 2, 2}, {"p[2].value", 1, 99999}};
+        q.ranges = chain;
+        q.range_count = 3;
+        q.target = {"#17", "$result", XV_EQ, 55555};
+        check(XV_REACHABLE);
+        q.target.value = 100000;
+        check(XV_UNREACHABLE);
+    }
+    open("twice_hop", false, true, typed, false, 2);
+    check(XV_REACHABLE);
+    xv_range nullRoot{"p.ref", 0, 0};
+    q.ranges = &nullRoot;
+    q.range_count = 1;
+    check(XV_UNKNOWN);
     fs::remove_all(tmp);
 }

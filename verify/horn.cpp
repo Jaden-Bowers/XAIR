@@ -220,10 +220,61 @@ struct Checker {
             return x.extract(width - 1, 0);
         return sign ? sext(x, width - src) : zext(x, width - src);
     }
+    z3::sort floatSort(unsigned width) {
+        require(width == 32 || width == 64, "floating width");
+        return width == 32 ? c.fpa_sort<32>() : c.fpa_sort<64>();
+    }
+    expr floating(expr x) { return x.mk_from_ieee_bv(floatSort(x.get_sort().bv_size())); }
+    expr floatCompare(Cmp op, expr a, expr b) {
+        switch (op) {
+        case Cmp::eq:
+            return fp_eq(a, b);
+        case Cmp::ne:
+            return !fp_eq(a, b);
+        case Cmp::lt:
+            return a < b;
+        case Cmp::le:
+            return a <= b;
+        case Cmp::gt:
+            return a > b;
+        case Cmp::ge:
+            return a >= b;
+        }
+        throw std::runtime_error("floating comparison");
+    }
+    expr truth(expr bits, Id id) { return slot(id).fp ? !floating(bits).mk_is_zero() : bits != 0; }
+    expr castValue(const Inst &i, expr bits, expr &valid) {
+        auto &src = slot(i.a), &dst = slot(i.dst);
+        if (dst.fp) {
+            auto sort = floatSort(dst.bits);
+            auto val = src.fp     ? fpa_to_fpa(floating(bits), sort)
+                       : src.sign ? sbv_to_fpa(bits, sort)
+                                  : ubv_to_fpa(bits, sort);
+            return val.mk_to_ieee_bv();
+        }
+        if (!src.fp)
+            return convert(bits, dst.bits, src.sign);
+        if (dst.bits == 1)
+            return boolean(truth(bits, i.a), 1);
+        auto a = floating(bits);
+        auto rm = Z3_mk_fpa_round_toward_zero(c);
+        expr rounded(c, Z3_mk_fpa_round_to_integral(c, rm, a));
+        expr result(c, dst.sign ? Z3_mk_fpa_to_sbv(c, rm, a, dst.bits)
+                                : Z3_mk_fpa_to_ubv(c, rm, a, dst.bits));
+        // Compare against exact powers of two. Converting INT_MAX back
+        // to float would round up and incorrectly admit one more value.
+        unsigned width = dst.bits - (dst.sign ? 1 : 0);
+        auto limit = ubv_to_fpa(shl(c.bv_val(1, 65), int(width)), a.get_sort());
+        auto low = dst.sign ? -limit : ubv_to_fpa(c.bv_val(0, 1), a.get_sort());
+        valid = valid && rounded >= low && rounded < limit;
+        return result;
+    }
     expr compare(expr x, const Predicate &test) {
         auto &s = slot(test.slot);
         require(s.bits == 64 || (test.value >> s.bits) == 0, "invalid comparison value");
         auto val = c.bv_val(test.value, s.bits);
+        if (s.fp)
+            return floatCompare(test.cmp, floating(x), floating(val));
         switch (test.cmp) {
         case Cmp::eq:
             return x == val;
@@ -246,6 +297,25 @@ struct Checker {
     expr binary(const Inst &i, expr a, expr b, expr &valid) {
         unsigned w = slot(i.a).bits, dst = slot(i.dst).bits;
         bool sign = slot(i.a).sign;
+        if (slot(i.a).fp || slot(i.b).fp) {
+            require(slot(i.a).fp && slot(i.b).fp && slot(i.b).bits == w, "floating operands");
+            auto x = floating(a), y = floating(b);
+            if (i.op >= Op::eq && i.op <= Op::ge)
+                return boolean(floatCompare(Cmp(unsigned(i.op) - unsigned(Op::eq)), x, y), dst);
+            require(slot(i.dst).fp && dst == w, "floating destination");
+            switch (i.op) {
+            case Op::add:
+                return (x + y).mk_to_ieee_bv();
+            case Op::sub:
+                return (x - y).mk_to_ieee_bv();
+            case Op::mul:
+                return (x * y).mk_to_ieee_bv();
+            case Op::div:
+                return (x / y).mk_to_ieee_bv();
+            default:
+                throw std::runtime_error("unsupported floating operation");
+            }
+        }
         bool shift = i.op == Op::shl || i.op == Op::shr;
         require(shift || (slot(i.b).bits == w && slot(i.b).sign == sign), "invalid binary type");
         require(i.op >= Op::eq || slot(i.dst).sign == sign, "invalid result type");
@@ -369,12 +439,16 @@ struct Checker {
                 write(read(i.a));
                 break;
             case Op::cast:
-                write(convert(read(i.a), slot(i.dst).bits, slot(i.a).sign));
+                write(castValue(i, read(i.a), valid));
                 break;
             case Op::neg: {
                 require(slot(i.a).sign == slot(i.dst).sign, "invalid negation type");
                 expr a = read(i.a);
                 unsigned w = slot(i.a).bits;
+                if (slot(i.a).fp) {
+                    write(a ^ c.bv_val(Word(1) << (w - 1), w));
+                    break;
+                }
                 if (slot(i.a).sign)
                     valid = valid && a != c.bv_val(Word(1) << (w - 1), w);
                 write(-a);
@@ -384,10 +458,10 @@ struct Checker {
                 write(~read(i.a));
                 break;
             case Op::lnot:
-                write(boolean(read(i.a) == 0, slot(i.dst).bits));
+                write(boolean(!truth(read(i.a), i.a), slot(i.dst).bits));
                 break;
             case Op::branch:
-                cond = read(i.a) != 0;
+                cond = truth(read(i.a), i.a);
                 break;
             case Op::ret:
                 if (i.a != none)
@@ -534,6 +608,21 @@ struct Checker {
         }
         if (n != degree.size())
             return inconclusive("invariant missing on cycle");
+        if (proposals.empty()) {
+            solver smt(c);
+            smt.add(constraints && violation);
+            smt.set("timeout", remaining());
+            auto status = smt.check();
+            if (status == unsat)
+                return {Answer::excluded, "complete acyclic SMT", {}, "all encoded paths excluded"};
+            if (status != sat)
+                return inconclusive("acyclic SMT unknown");
+            auto solution = smt.get_model();
+            std::vector<Word> args;
+            for (auto &x : inputs)
+                args.push_back(solution.eval(x, true).get_numeral_uint64());
+            return {Answer::possible, "acyclic SMT candidate", args, {}};
+        }
         auto result = check(constraints && violation);
         if (result == sat)
             return inconclusive("invalid invariant: entry, step or exclusion failed");
@@ -657,6 +746,9 @@ Answer horn(const Function &fn, const Goal &goal, const std::vector<Invariant> &
         for (auto &inv : invariants)
             checker.proposals[inv.pc].push_back(inv.test);
         checker.encode();
+        for (auto &s : fn.slots)
+            if (s.fp)
+                return checker.validate();
         return invariants.empty() ? checker.search() : checker.validate();
     } catch (const std::exception &e) {
         return inconclusive(e.what());

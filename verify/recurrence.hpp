@@ -18,7 +18,7 @@ inline std::optional<Linear> recurrence(const Function &f) {
     if (arg.sign || arg.bits < 2 || arg.bits > 64)
         return {};
     for (auto &s : f.slots)
-        if (s.pointer || s.count != 1 || !s.bits || s.bits > 64)
+        if (s.fp || s.pointer || s.count != 1 || !s.bits || s.bits > 64)
             return {};
     enum Tag { unset, constant, input, zero, nonzero, previous, recursive };
     struct Value {

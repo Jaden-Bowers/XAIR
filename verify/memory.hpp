@@ -3,6 +3,9 @@
 #include <optional>
 
 namespace xv {
+struct NeedChoice {
+    Id selector;
+};
 // Specialize straight-line memory operations after expanding calls. Pointers
 // denote object generations, never numeric addresses. Every alias of an
 // element reads and writes the same scalar slot. Preserve the entry PC map.
@@ -13,6 +16,7 @@ inline void specialize_memory(Function &f, Goal &goal) {
     struct Address {
         Id object = none, generation = 0, index = 0, dynamic = none;
         bool null = false;
+        Id selector = none;
     };
     auto slots = f.slots;
     std::vector<Address> points(slots.size());
@@ -50,6 +54,8 @@ inline void specialize_memory(Function &f, Goal &goal) {
     auto address = [&](Id id, bool nullable = false) {
         guard(slots.at(id).pointer && live.at(id));
         auto p = points.at(id);
+        if (p.selector != none)
+            throw NeedChoice{p.selector};
         if (nullable && p.null)
             return p;
         guard(p.object != none && live.at(p.object) && generations.at(p.object) == p.generation);
@@ -79,7 +85,21 @@ inline void specialize_memory(Function &f, Goal &goal) {
             upper.at(j).reset();
             points.at(j) = {};
         };
-        if (i.op == Op::branch) {
+        if (i.op == Op::choose) {
+            auto &range = goal.inputs.at(i.a);
+            guard(range.slot == i.a && range.hi <= i.args.size());
+            auto &p = points.at(i.dst);
+            p = {};
+            if (range.lo != range.hi)
+                p.selector = i.a;
+            else if (range.lo == 0)
+                p.null = true;
+            else {
+                p.object = i.args.at(range.lo - 1);
+                p.generation = generations.at(p.object);
+            }
+        } else if (i.op == Op::branch) {
+            guard(!slots.at(i.a).fp);
             if (slots.at(i.a).pointer) {
                 if (address(i.a, true).null)
                     next = i.alt;
@@ -105,13 +125,20 @@ inline void specialize_memory(Function &f, Goal &goal) {
             bool result = a.null;
             if (i.op != Op::lnot) {
                 auto b = address(i.b, true);
-                guard(a.null || b.null);
-                result = (a.null == b.null) == (i.op == Op::eq);
+                guard(a.null || b.null ||
+                      (!a.index && !b.index && a.dynamic == none && b.dynamic == none &&
+                       f.records.count(a.object) == f.records.count(b.object)));
+                bool equal = a.null ? b.null : !b.null && a.object == b.object;
+                result = equal == (i.op == Op::eq);
             }
             guard(!slots.at(i.dst).pointer && slots.at(i.dst).count == 1 && live.at(i.dst));
             invalidate(i.dst);
             constants[i.dst] = result;
             emit(Op::constant, i.dst, none, none, result);
+        } else if (i.op == Op::view) {
+            auto p = address(i.a, true);
+            guard(p.null || (!slots.at(p.object).pointer && slots.at(p.object).type == i.name));
+            points.at(i.dst) = p;
         } else if (i.op == Op::field) {
             auto p = address(i.a);
             guard(!p.index && p.dynamic == none && slots.at(i.dst).pointer && live.at(i.dst));
@@ -146,8 +173,8 @@ inline void specialize_memory(Function &f, Goal &goal) {
             auto &s = slots.at(p.object);
             Id val = load ? i.dst : i.b;
             auto &t = slots.at(val);
-            guard(t.pointer == s.pointer && t.count == 1 && s.bits == t.bits && s.sign == t.sign &&
-                  live.at(val));
+            guard(t.pointer == s.pointer && t.count == 1 && s.bits == t.bits &&
+                  t.fp == s.fp && live.at(val));
             if (t.pointer) {
                 guard(!p.index && p.dynamic == none && s.count == 1);
                 points.at(load ? val : p.object) = address(load ? p.object : val, true);
@@ -155,7 +182,8 @@ inline void specialize_memory(Function &f, Goal &goal) {
                 invalidate(load ? val : p.object);
                 auto transfer = [&](Id index) {
                     auto c = cell(p.object, index);
-                    return emit(Op::copy, load ? val : c, load ? c : val);
+                    // Corresponding signed and unsigned views share the same storage bits.
+                    return emit(s.sign == t.sign ? Op::copy : Op::cast, load ? val : c, load ? c : val);
                 };
                 if (p.dynamic == none)
                     transfer(p.index);
@@ -186,6 +214,11 @@ inline void specialize_memory(Function &f, Goal &goal) {
                 std::optional<Word> c, limit;
                 if (i.op == Op::constant)
                     c = i.imm & mask(s.bits);
+                if (i.op == Op::lnot && !slots.at(i.a).fp && constants.at(i.a))
+                    c = !*constants.at(i.a);
+                if (i.op == Op::cast && !s.fp && !slots.at(i.a).fp && constants.at(i.a))
+                    c = s.bits == 1 ? Word(*constants.at(i.a) != 0)
+                                    : Word(number(*constants.at(i.a), slots.at(i.a))) & mask(s.bits);
                 if (i.op == Op::copy) {
                     c = constants.at(i.a);
                     limit = upper.at(i.a);

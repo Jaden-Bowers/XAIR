@@ -1,5 +1,18 @@
 #include "sample.c"
+#include "types.c"
 #include "xair_verify.h"
+#include <string.h>
+uint32_t reference_adjust(uint32_t bits) {
+    float x;
+    memcpy(&x, &bits, sizeof x);
+    float y = adjust(x);
+    memcpy(&bits, &y, sizeof bits);
+    return bits;
+}
+unsigned reference_alias(unsigned a, unsigned b) {
+    unsigned v[2] = {0, 0};
+    return aliasPair(a ? &v[a - 1] : 0, b ? &v[b - 1] : 0);
+}
 
 unsigned char reference_loop(unsigned char n) {
     return loop(n);

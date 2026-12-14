@@ -38,6 +38,10 @@ For embedding, link the in-tree CMake target XAIR::verify. Zero-initialize xv_co
 
 ## Scope and limits
 
+See [typed source verification and benchmarks](types.md) for the new `.xvi` format, floating-point queries, enums and the finite input heap. Rebuild C clients and zero-initialize `xv_config` because it now includes `heap_objects`.
+
+`xair_graph lift file.c file.xvi` stores Clang layouts and independently loadable entry closures. Open an entry with `xair_check file.xvi ENTRY --list --graph --heap 2`. The optional heap gives typed pointer inputs independent selectors for null and shared objects. Exclusions apply only to the selected pool size and types.
+
 ### Records and aliasing
 
 See the [field-sensitive benchmark](fields.md) for the default and conditional sweeps. The graph benchmark driver uses source-objects for the conditional sweep.
@@ -58,7 +62,7 @@ The first check excludes 14 because writing 7 through left leaves right.x at 9. 
 
 ### Remaining limits
 
-The semantics cover a sequential, fixed-width integer subset, local objects and arrays, casts and promotions, byte views on little-endian integers, branches, loops, direct calls and selected resolved function pointers. A signed overflow encountered during replay stops that execution. Entry parameters must be scalar integers. Conservative rejection includes ambiguous symbols, many global and external effects, variadic calls, nontrivial C++ lifetime behavior and unsupported evaluation orders. Use trusted normalized graphs matching this ABI and trusted project build inputs. Treat verdicts as scoped to the selected frontend's lowered semantics.
+The semantics cover a sequential, fixed-width integer subset, local objects and arrays, casts and promotions, byte views on little-endian integers, branches, loops, direct calls and selected resolved function pointers. A signed overflow encountered during replay stops that execution. Direct Clang and typed snapshots also support scalar IEEE binary32 and binary64 and selected enum types. Conservative rejection includes ambiguous symbols, many global and external effects, variadic calls, nontrivial C++ lifetime behavior and unsupported evaluation orders. Use trusted normalized graphs matching this ABI and trusted project build inputs. Treat verdicts as scoped to the selected frontend's lowered semantics.
 
 Direct import accepts up to 128 translation units sharing flags, 32 MiB of main files and 512 MiB of accounted AST storage. Lowering follows reachable dependencies. ASTs coexist during import. The default 64 MiB IR estimate is checked after lowering. These checks do not cap transient parsing memory. Supply flags explicitly.
 

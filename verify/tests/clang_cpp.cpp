@@ -1,4 +1,8 @@
 namespace test {
+enum class Stage : signed char { cold = -4, ready = 7 };
+int stage(Stage s) {
+    return s == Stage::cold;
+}
 unsigned reference(unsigned value) {
     unsigned &alias = value;
     alias += 3u;

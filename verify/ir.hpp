@@ -16,6 +16,8 @@ struct Slot {
     bool sign = false;
     Id count = 1;         // >1 for arrays
     bool pointer = false; // opaque 64-bit pointer token, includes function pointers
+    bool fp = false;      // IEEE binary32 or binary64, carried as raw bits
+    std::string type{};   // canonical storage type, or pointee type on a pointer
 };
 enum class Op {
     nop,
@@ -53,7 +55,9 @@ enum class Op {
     begin,
     end,
     unsupported,
-    field
+    field,
+    view,
+    choose
 };
 // Slots are local to each function. Parameters first, numbered from zero.
 // a and b are operand slot indices. Comparisons/div/rem/shr use a's signedness.
@@ -81,6 +85,8 @@ struct Function {
     // layout and field path, so aliases through other frames resolve identically.
     std::map<Id, std::map<std::string, Id>> records;
     std::map<Id, std::map<std::string, Slot>> object_inputs;
+    std::map<Id, Slot> pointees;
+    std::map<std::string, std::map<std::string, Slot>> heap_types;
 };
 struct Program {
     std::map<std::string, Function> functions;

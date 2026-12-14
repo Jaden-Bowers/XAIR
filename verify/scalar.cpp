@@ -140,6 +140,9 @@ struct Local {
 };
 } // namespace
 Answer scalar(const Function &f, const Goal &g, unsigned ms) {
+    for (auto &s : f.slots)
+        if (s.fp)
+            return {};
     // A first-visit exclusion is insufficient if the target can recur.
     for (Id pc = 0; pc < f.code.size(); ++pc)
         if (f.code[pc].op == Op::end || f.code[pc].next <= pc || f.code[pc].alt <= pc)

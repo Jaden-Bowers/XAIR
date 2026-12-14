@@ -35,6 +35,7 @@ typedef struct {
                                and initially null pointer fields */
     const xv_alias *aliases; /* optional exceptions to distinct_objects */
     size_t alias_count;
+    unsigned heap_objects; /* 1..16 objects per input type, 0 disables symbolic input heap */
 } xv_config;
 typedef struct {
     xv_predicate target;

@@ -36,8 +36,8 @@ struct Expand {
     }
 
     static void match(const Slot &a, const Slot &b) {
-        check(a.bits == b.bits && a.sign == b.sign && a.pointer == b.pointer && a.count == 1 &&
-              b.count == 1);
+        check(a.bits == b.bits && a.sign == b.sign && a.fp == b.fp && a.pointer == b.pointer &&
+              a.count == 1 && b.count == 1);
     }
 
     Id body(const Function &f, Id resume = none, Id result = none) {
@@ -49,7 +49,7 @@ struct Expand {
         for (auto &s : f.slots) {
             check(s.count && s.bits > 0 && s.bits <= 64);
             // Names can be large and are unnecessary in the expanded IR.
-            out.slots.push_back({"", s.bits, s.sign, s.count, s.pointer});
+            out.slots.push_back({"", s.bits, s.sign, s.count, s.pointer, s.fp, s.type});
         }
         auto slot = [&](Id id) {
             check(id == none || id < f.slots.size());
@@ -65,12 +65,15 @@ struct Expand {
             auto &src = f.code[pc];
             Inst i;
             i.op = src.op;
-            if (i.op == Op::field)
+            if (i.op == Op::field || i.op == Op::view)
                 i.name = src.name;
             i.imm = src.imm;
             i.a = slot(src.a);
             i.b = slot(src.b);
             i.dst = slot(src.dst);
+            if (src.op == Op::choose)
+                for (auto obj : src.args)
+                    i.args.push_back(slot(obj));
             if (i.op != Op::ret) {
                 Id next = src.next == none ? pc + 1 : src.next;
                 check(next < f.code.size());
@@ -174,6 +177,47 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
         Expand e{program, goal, Clock::now() + std::chrono::milliseconds(timeout_ms), {}, {}};
         e.out.params = f.params;
         e.out.entry = e.body(f);
+        if (std::any_of(e.out.code.begin(), e.out.code.end(),
+                        [](auto &i) { return i.op == Op::choose; })) {
+            // Partition only selectors observed along this path. Scalar
+            // fields stay symbolic. No partial partition can prove exclusion.
+            std::vector<Goal> pending{e.goal};
+            size_t visited = 0, proved = 0;
+            bool incomplete = false;
+            while (!pending.empty()) {
+                e.remaining();
+                check(++visited <= 4096);
+                Goal g = std::move(pending.back());
+                pending.pop_back();
+                try {
+                    auto body = e.out;
+                    specialize_memory(body, g);
+                    auto ans = horn(body, g, {}, e.remaining());
+                    if (ans.kind == Answer::possible)
+                        return ans;
+                    if (ans.kind == Answer::excluded)
+                        ++proved;
+                    else
+                        incomplete = true;
+                } catch (NeedChoice choice) {
+                    auto &r = g.inputs.at(choice.selector);
+                    check(r.lo < r.hi && r.hi <= 16);
+                    for (Word k = r.lo; k <= r.hi; ++k) {
+                        auto child = g;
+                        child.inputs[choice.selector] = {choice.selector, k, k};
+                        pending.push_back(std::move(child));
+                    }
+                } catch (const std::exception &) {
+                    incomplete = true;
+                }
+            }
+            if (incomplete || !proved)
+                return {Answer::unknown, "incomplete heap partition", {}, {}};
+            return {Answer::excluded,
+                    "checked finite heap partitions",
+                    {},
+                    "excluded " + std::to_string(proved) + " disjoint cases"};
+        }
         specialize_memory(e.out, e.goal);
         return horn(e.out, e.goal, {}, e.remaining());
     } catch (const std::exception &ex) {

@@ -633,6 +633,8 @@ struct Lower {
 } // namespace
 
 Program from_json(const std::string &path, const std::string &entry) {
+    if (path.size() >= 4 && path.substr(path.size() - 4) == ".xvi")
+        return Store(path, false).load(entry);
     bool indexed = path.size() >= 4 && path.substr(path.size() - 4) == ".xvg";
     Store db(indexed ? path : "", !indexed);
     if (!indexed)

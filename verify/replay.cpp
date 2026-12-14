@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "numeric.hpp"
 #include "recurrence.hpp"
 #include <sstream>
 #include <tuple>
@@ -72,6 +73,8 @@ struct Machine {
         return (c.elements[index] & m) >> shift;
     }
     static bool holds(const Predicate &q, Cell &cell) {
+        if (cell.type->fp)
+            return fpCompare(q.cmp, decode(read(cell), *cell.type), decode(q.value, *cell.type));
         auto a = number(read(cell), *cell.type), b = number(q.value, *cell.type);
         switch (q.cmp) {
         case Cmp::eq:
@@ -94,6 +97,12 @@ struct Machine {
         auto &l = f.cells.at(i.a);
         auto &s = *l.type;
         auto x = read(l);
+        if (s.fp || d.fp) {
+            if (i.b != none)
+                require(f.cells.at(i.b).type->fp && f.cells.at(i.b).type->bits == s.bits,
+                        "mixed floating operands");
+            return fpEval(i.op, x, s, d, i.b == none ? 0 : read(f.cells.at(i.b)));
+        }
         auto a = number(x, s);
         if (i.op == Op::cast || i.op == Op::copy) {
             if (d.bits == 1)
@@ -249,7 +258,8 @@ struct Machine {
                 put(op.imm);
                 break;
             case Op::branch:
-                if (!get(op.a))
+                if (f.cells.at(op.a).type->fp ? decode(get(op.a), *f.cells.at(op.a).type).isZero()
+                                              : !get(op.a))
                     next = op.alt;
                 break;
             case Op::begin:
@@ -258,6 +268,30 @@ struct Machine {
                 c.live = op.op == Op::begin;
                 c.id = ++serial;
                 std::fill(c.defined.begin(), c.defined.end(), 0);
+                break;
+            }
+            case Op::view: {
+                auto token = get(op.a);
+                if (token) {
+                    auto &p = pointers.at(token);
+                    auto &cell = deref(p);
+                    require(!cell.type->pointer && cell.type->type == op.name &&
+                                p.offset % stride(*cell.type) == 0,
+                            "incompatible pointer recovery");
+                }
+                put(token);
+                break;
+            }
+            case Op::choose: {
+                auto selected = get(op.a);
+                if (!selected) {
+                    put(0);
+                    break;
+                }
+                auto id = op.args.at(selected - 1);
+                auto &cell = f.cells.at(id);
+                require(cell.live, "expired input object");
+                put(ptr({frames.size() - 1, cell.id, id, 0, {}}));
                 break;
             }
             case Op::field: {
@@ -308,7 +342,8 @@ struct Machine {
                 for (auto id : op.args) {
                     auto &src = *f.cells.at(id).type;
                     auto &dst = it->second.slots.at(actual.size());
-                    require(src.bits == dst.bits && src.pointer == dst.pointer && src.sign == dst.sign,
+                    require(src.bits == dst.bits && src.pointer == dst.pointer && src.sign == dst.sign &&
+                                src.fp == dst.fp,
                             "unmodeled argument conversion");
                     actual.push_back(get(id));
                 }
@@ -321,7 +356,7 @@ struct Machine {
                             auto &src = it->second.slots.at(exit.a);
                             auto &dst = *f.cells.at(op.dst).type;
                             require(src.bits == dst.bits && src.pointer == dst.pointer &&
-                                        src.sign == dst.sign,
+                                        src.sign == dst.sign && src.fp == dst.fp,
                                     "indirect return type mismatch");
                         }
                 }

@@ -24,7 +24,8 @@ int run(int argc, char **argv) {
     if (argc < 4)
         throw std::runtime_error(
             "usage: xair_check FILE ENTRY --list | LOCATION SLOT eq|ne|le|lt|ge|gt VALUE "
-            "[--after] [--graph] [--objects] [--alias PARAM OWNER] [--input NAME LO HI] [--witness "
+            "[--after] [--graph] [--objects] [--heap N] [--alias PARAM OWNER] [--input NAME LO HI] "
+            "[--witness "
             "VALUE] [--pc INDEX] "
             "[--invariant LOCATION SLOT CMP VALUE] [--file PATH] [--flag ARG] [--cache DIRECTORY] "
             "[--timeout MS] [--steps N] [--cases N] [--replay] [--repeat N] [--isolate]");
@@ -71,7 +72,11 @@ int run(int argc, char **argv) {
             q.after = 1;
         else if (opt == "--graph")
             cfg.graph_json = 1;
-        else if (opt == "--objects")
+        else if (opt == "--heap") {
+            cfg.heap_objects = small();
+            if (!cfg.heap_objects || cfg.heap_objects > 16)
+                throw std::runtime_error("heap size must be 1..16");
+        } else if (opt == "--objects")
             cfg.distinct_objects = 1;
         else if (opt == "--alias") {
             cfg.distinct_objects = 1;
