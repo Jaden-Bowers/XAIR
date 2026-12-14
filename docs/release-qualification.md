@@ -87,7 +87,7 @@ After placing the six producer records in a results directory, run:
 ```text
 python tools/finalize_qualification.py \
   --results qualification/results \
-  --xair-root . --cfg-root ../xair_cfg --sym-root ../xair_sym \
+  --xair-root . --cfg-root cfg --sym-root sym \
   --build-options qualification/build-options.json
 ```
 

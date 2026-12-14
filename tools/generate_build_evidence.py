@@ -54,7 +54,7 @@ def committed_file(repo: pathlib.Path, path: pathlib.Path) -> tuple[str, bytes]:
     except ValueError as exc:
         raise ValueError(f"contract source is outside its repository: {path}") from exc
     git_bytes(repo, "ls-files", "--error-unmatch", "--", relative)
-    committed = git_bytes(repo, "show", f"HEAD:{relative}")
+    committed = git_bytes(repo, "show", f"HEAD:./{relative}")
     difference = subprocess.run(
         ["git", "-C", str(repo), "diff", "--quiet", "HEAD", "--", relative],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,

@@ -325,17 +325,27 @@ def main() -> int:
         assert result.returncode != 0 and "must name a test_ function" in result.stderr
 
     with tempfile.TemporaryDirectory(prefix="xair-manifest-cleanliness-") as temporary:
-        root = pathlib.Path(temporary)
-        repos = {name: root / name for name in ("xair", "xair_cfg", "xair_sym")}
-        for repo in repos.values():
-            initialize_repo(repo)
-            (repo / "tracked.txt").write_text("tracked\n", encoding="utf-8")
+        root = pathlib.Path(temporary) / "xair"
+        initialize_repo(root)
+        repos = {"xair": root, "xair_cfg": root / "cfg", "xair_sym": root / "sym"}
+        for name, repo in repos.items():
+            repo.mkdir(exist_ok=True)
+            (repo / "tracked.txt").write_bytes(name.encode())
         (repos["xair"] / ".gitignore").write_text(
             "/qualification/results/\n/qualification/build-options.json\n",
             encoding="utf-8",
         )
-        for repo in repos.values():
-            git_commit_all(repo, "fixture")
+        git_commit_all(root, "fixture")
+        sbom = load("generate_sbom")
+        evidence = load("generate_build_evidence")
+        digests = set()
+        commits = set()
+        for name, repo in repos.items():
+            sha, commit = sbom.repo_digest(repo, source_root=root)
+            digests.add(sha)
+            commits.add(commit)
+            assert evidence.committed_file(repo, repo / "tracked.txt") == ("tracked.txt", name.encode())
+        assert len(digests) == 3 and len(commits) == 1
         results = repos["xair"] / "qualification" / "results"
         results.mkdir(parents=True)
         manifest_module = load("generate_qualification_manifest")

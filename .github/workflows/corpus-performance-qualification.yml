@@ -3,16 +3,6 @@ name: Corpus and performance qualification
 on:
   workflow_dispatch:
     inputs:
-      cfg_repository:
-        required: true
-        type: string
-      sym_repository:
-        required: true
-        type: string
-      component_ref:
-        required: false
-        default: AIRCE-prep
-        type: string
       corpus_manifest_path:
         description: Absolute path to private category-attested corpus manifest on the qualification runner
         required: true
@@ -37,16 +27,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: suite/xair
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.cfg_repository }}
-          ref: ${{ inputs.component_ref }}
-          path: suite/xair_cfg
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.sym_repository }}
-          ref: ${{ inputs.component_ref }}
-          path: suite/xair_sym
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -74,8 +54,8 @@ jobs:
         run: |
           printf '{"xair":"%s","xair_cfg":"%s","xair_sym":"%s"}\n' \
             "$(git -C suite/xair rev-parse HEAD)" \
-            "$(git -C suite/xair_cfg rev-parse HEAD)" \
-            "$(git -C suite/xair_sym rev-parse HEAD)" > source-commits.json
+            "$(git -C suite/xair/cfg rev-parse HEAD)" \
+            "$(git -C suite/xair/sym rev-parse HEAD)" > source-commits.json
           python suite/xair/tools/generate_benchmarks.py --output-dir benchmarks
       - name: Qualify private corpus
         shell: bash

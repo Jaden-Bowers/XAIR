@@ -1,11 +1,10 @@
 # Unified build
 
-The `xair` checkout is the top-level CMake project for XA IR. With sibling
-`xair_cfg` and `xair_sym` checkouts, the default build creates the core, CFG,
+The XAIR checkout includes `cfg/` and `sym/`. The default build creates the core, CFG,
 symbolic, Zydis, Z3, test, and tool targets from one configuration. Zydis
 5.0.0 and Z3 5.0.0 are pinned; local source checkouts may be selected with
 `XAIR_ZYDIS_ROOT` and `XAIR_Z3_SOURCE_ROOT`. If absent, CMake fetches the
-pinned sources. Prebuilt Z3 libraries and Python environments are never used.
+pinned sources. The [source frontend](../python/README.md) runs separately with Python and Clang.
 
 ```console
 cmake -S xair -B build -DXAIR_STRICT_WARNINGS=ON
@@ -20,13 +19,11 @@ libraries are position independent on Linux. Windows release packaging uses
 `XAIR_STATIC_MSVC_RUNTIME=ON`. Install rules export `XAIR::xair`, `XAIR::cfg`,
 and `XAIR::sym` and install their public headers.
 
-Each component remains independently configurable when all three repositories
-are sibling directories. Component CMake files discover those exact sibling
-names and contain no workstation-specific paths.
+Configure `cfg/` or `sym/` directly to build a component with its dependencies.
+Use `-DXAIR_BUILD_ALL=OFF` at the root for a core-only build.
 
 CI uses `.github/workflows/phase1-clean-build.yml` as a reusable or manually
-dispatched workflow. Supply the GitHub repository names for the sibling
-`xair_cfg` and `xair_sym` projects; every compiler and ThreadSanitizer job
+dispatched workflow. Every compiler and ThreadSanitizer job
 configures in a new runner-temporary directory.
 
 ThreadSanitizer is supported on native Linux with Clang or GCC. Some WSL

@@ -3,16 +3,6 @@ name: Final AIRECE qualification gate
 on:
   workflow_dispatch:
     inputs:
-      cfg_repository:
-        required: true
-        type: string
-      sym_repository:
-        required: true
-        type: string
-      component_ref:
-        required: false
-        default: AIRCE-prep
-        type: string
       build_run_id:
         required: true
         type: string
@@ -40,16 +30,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: suite/xair
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.cfg_repository }}
-          ref: ${{ inputs.component_ref }}
-          path: suite/xair_cfg
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.sym_repository }}
-          ref: ${{ inputs.component_ref }}
-          path: suite/xair_sym
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -100,7 +80,7 @@ jobs:
           COVERAGE_RUN_ID: ${{ inputs.coverage_run_id }}
           CORPUS_PERFORMANCE_RUN_ID: ${{ inputs.corpus_performance_run_id }}
           RELEASE_RUN_ID: ${{ inputs.release_run_id }}
-          COMPONENT_REF: ${{ inputs.component_ref }}
+          COMPONENT_REF: ${{ github.sha }}
         run: |
           python - <<'PY'
           import json, os
@@ -118,7 +98,7 @@ jobs:
         run: >-
           python suite/xair/tools/finalize_qualification.py
           --results qualification/results
-          --xair-root suite/xair --cfg-root suite/xair_cfg --sym-root suite/xair_sym
+          --xair-root suite/xair --cfg-root suite/xair/cfg --sym-root suite/xair/sym
           --build-options qualification/build-options.json
       - uses: actions/upload-artifact@v4
         if: always()

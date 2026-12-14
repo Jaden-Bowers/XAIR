@@ -15,8 +15,9 @@ def git(repo: pathlib.Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout.strip()
 
 
-def repo_digest(repo: pathlib.Path) -> tuple[str, str]:
-    if not (repo / ".git").exists():
+def repo_digest(repo: pathlib.Path, *, source_root: pathlib.Path | None = None) -> tuple[str, str]:
+    expected = source_root or repo
+    if not (expected / ".git").exists() or pathlib.Path(git(repo, "rev-parse", "--show-toplevel")).resolve() != expected.resolve():
         raise ValueError(f"source repository is missing Git provenance: {repo}")
     if git(repo, "status", "--porcelain", "--untracked-files=normal"):
         raise ValueError(f"source repository is dirty: {repo}")
@@ -60,11 +61,10 @@ def main() -> int:
     parser.add_argument("--created", help="SPDX timestamp; defaults to SOURCE_DATE_EPOCH or current UTC")
     args = parser.parse_args()
     root = args.root.resolve()
-    workspace = root.parent
     definitions = (
         ("SPDXRef-XAIR", "xair", root, args.xair_version, "NOASSERTION", "LicenseRef-XAIR-Proprietary"),
-        ("SPDXRef-XAIR-CFG", "xair_cfg", workspace / "xair_cfg", args.cfg_version, "NOASSERTION", "LicenseRef-XAIR-Proprietary"),
-        ("SPDXRef-XAIR-SYM", "xair_sym", workspace / "xair_sym", args.sym_version, "NOASSERTION", "LicenseRef-XAIR-Proprietary"),
+        ("SPDXRef-XAIR-CFG", "xair_cfg", root / "cfg", args.cfg_version, "NOASSERTION", "LicenseRef-XAIR-Proprietary"),
+        ("SPDXRef-XAIR-SYM", "xair_sym", root / "sym", args.sym_version, "NOASSERTION", "LicenseRef-XAIR-Proprietary"),
         ("SPDXRef-Zydis", "Zydis", args.zydis_root.resolve(), args.zydis_version, "https://github.com/zyantific/zydis", "MIT"),
         ("SPDXRef-Zycore", "Zycore", (args.zydis_root / "dependencies" / "zycore").resolve(), args.zycore_version, "https://github.com/zyantific/zycore", "MIT"),
         ("SPDXRef-Z3", "Z3", args.z3_root.resolve(), args.z3_version, "https://github.com/Z3Prover/z3", "MIT"),
@@ -72,7 +72,8 @@ def main() -> int:
     packages: list[dict[str, object]] = []
     try:
         for spdx_id, name, repo, version, upstream, license_id in definitions:
-            checksum, commit = repo_digest(repo)
+            source_root = root if name in ("xair_cfg", "xair_sym") else repo
+            checksum, commit = repo_digest(repo, source_root=source_root)
             packages.append(package(spdx_id, name, version, upstream, license_id, checksum, commit))
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))

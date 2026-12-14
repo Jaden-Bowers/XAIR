@@ -2,32 +2,7 @@ name: Phase 1 clean build
 
 on:
   workflow_dispatch:
-    inputs:
-      cfg_repository:
-        description: GitHub repository containing xair_cfg
-        required: true
-        type: string
-      sym_repository:
-        description: GitHub repository containing xair_sym
-        required: true
-        type: string
-      component_ref:
-        description: Branch or tag to test in both component repositories
-        required: false
-        default: AIRCE-prep
-        type: string
   workflow_call:
-    inputs:
-      cfg_repository:
-        required: true
-        type: string
-      sym_repository:
-        required: true
-        type: string
-      component_ref:
-        required: false
-        default: AIRCE-prep
-        type: string
 
 jobs:
   clean-build:
@@ -47,18 +22,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: suite/xair
-      - name: Check out xair_cfg
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.cfg_repository }}
-          ref: ${{ inputs.component_ref }}
-          path: suite/xair_cfg
-      - name: Check out xair_sym
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.sym_repository }}
-          ref: ${{ inputs.component_ref }}
-          path: suite/xair_sym
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -124,18 +87,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: suite/xair
-      - name: Check out xair_cfg
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.cfg_repository }}
-          ref: ${{ inputs.component_ref }}
-          path: suite/xair_cfg
-      - name: Check out xair_sym
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.sym_repository }}
-          ref: ${{ inputs.component_ref }}
-          path: suite/xair_sym
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -164,16 +115,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: suite/xair
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.cfg_repository }}
-          ref: ${{ inputs.component_ref }}
-          path: suite/xair_cfg
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.sym_repository }}
-          ref: ${{ inputs.component_ref }}
-          path: suite/xair_sym
       - uses: actions/download-artifact@v4
         with:
           pattern: build-*
@@ -195,7 +136,7 @@ jobs:
           --metadata linux=Release=build-evidence/metadata-gcc-Release.json
           --metadata windows=Debug=build-evidence/metadata-msvc-Debug.json
           --metadata windows=Release=build-evidence/metadata-msvc-Release.json
-          --xair-root suite/xair --cfg-root suite/xair_cfg --sym-root suite/xair_sym
+          --xair-root suite/xair --cfg-root suite/xair/cfg --sym-root suite/xair/sym
           --contract-manifest suite/xair/qualification/contract-tests.json
           --output builds.json
       - uses: actions/upload-artifact@v4

@@ -19,7 +19,7 @@ CMakeUserPresets.json
 /qualification/build-options.json
 /.z3-trace
 docs/*
-!docs/AIRECE_READINESS_PLAN.md
+/experiments/source-flow/REACHABILITY.md
 !docs/semantics.md
 !docs/x86-instruction-support.csv
 !docs/x86-instruction-support.md

@@ -1,8 +1,12 @@
 # XAIR
 
-XAIR is a C library and intermediate representation for binary analysis. It
-lifts x86 and x86-64 instructions into typed SSA values with explicit memory,
-control flow, flags, effects, and source provenance.
+XAIR analyzes x86 and x86-64 binaries and offers a preview [direct C/C++ frontend](python/README.md).
+The native libraries include the SSA lifter, [CFG recovery](cfg/README.md) and
+[symbolic execution and taint analysis](sym/README.md). Both frontends export
+program graph v1 for Python queries. Source extraction runs without a target build.
+The optional Clang 21.1 LibTooling adapter imports the compiler CFG, C++ lifetime
+events and record layouts. [Build and query the source tools](python/README.md)
+for interprocedural symbolic execution and indirect pointer analysis.
 
 ## Build
 

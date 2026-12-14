@@ -30,7 +30,7 @@ def main() -> int:
     args = parser.parse_args()
     root = args.ir_root.resolve()
     errors: list[str] = []
-    for component in ("xair", "xair_cfg", "xair_sym"):
+    for component in ("xair", "xair/cfg", "xair/sym"):
         license_path = root / component / "LICENSE"
         license_text = " ".join(license_path.read_text(encoding="utf-8").split()) if license_path.is_file() else ""
         if not all(clause in license_text for clause in (
