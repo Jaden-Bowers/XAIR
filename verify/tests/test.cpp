@@ -573,5 +573,145 @@ int main(int argc, char **argv) {
     q.ranges = &external;
     q.range_count = 1;
     check(XV_UNKNOWN);
+    auto effects = dir / "effects.c";
+    auto savedEffects = tmp / "effects.xvi";
+    {
+        xv::Store db(savedEffects.string(), true);
+        db.lift(effects.string(), {"--partial", "--allocators"});
+    }
+    for (bool graph : {false, true}) {
+        auto source = graph ? savedEffects : effects;
+        open("allocated_record", false, graph, source);
+        q.target.location = "#23";
+        uint64_t args[] = {42, 0};
+        q.witness = args;
+        q.witness_count = 2;
+        check(XV_REACHABLE, XV_ACCEPTED);
+        open("small_record", false, graph, source);
+        n = 0;
+        q.target.value = 0;
+        q.witness = &n;
+        q.witness_count = 1;
+        check(XV_UNKNOWN, XV_INCOMPLETE);
+        open("store", false, graph, source, false, 1, 4);
+        q.target = {"$exit", "$changed", XV_EQ, 1};
+        uint64_t same[] = {1, 42, 2, 3, 4};
+        q.witness = same;
+        q.witness_count = 5;
+        check(XV_UNKNOWN, XV_REJECTED);
+        q.target.slot = "$written";
+        check(XV_REACHABLE, XV_ACCEPTED);
+        q.target.slot = "$changed";
+        same[1] = 41;
+        check(XV_REACHABLE, XV_ACCEPTED);
+        open("lookup", false, graph, source);
+        q.target.value = 99;
+        check(XV_UNREACHABLE);
+    }
+    open("cms_sample", false, true, savedEffects);
+    q.target.location = "#16";
+    q.target.value = 0;
+    n = 0;
+    q.witness = &n;
+    q.witness_count = 1;
+    check(XV_REACHABLE, XV_ACCEPTED);
+    q.target.location = "#10";
+    q.target.value = 1;
+    n = 1;
+    check(XV_REACHABLE, XV_ACCEPTED);
+    auto effect = [&](const char *name, const char *kind = "$changed") {
+        open(name, false, false, effects, false, 1, 4);
+        q.target = {"$exit", kind, XV_EQ, 1};
+    };
+    for (auto name : {"store", "helper", "poke", "conditional"}) {
+        effect(name);
+        auto proof = check(XV_REACHABLE);
+        assert(proof.witness[0] == 1);
+        if (std::string(name) == "conditional")
+            assert(proof.witness[1] == 923);
+    }
+    for (auto name : {"dispose", "dispose_pair", "private_only"}) {
+        open(name, false, false, effects, false, 2, 1, true);
+        q.target = {"$exit", "$released", XV_EQ, 1};
+        uint64_t inputs[] = {1, 0};
+        q.witness = inputs;
+        q.witness_count = 2;
+        if (std::string(name) == "dispose") {
+            q.witness_count = 1;
+            check(XV_REACHABLE, XV_ACCEPTED);
+            inputs[0] = 0;
+            check(XV_UNKNOWN, XV_REJECTED);
+            inputs[0] = 1;
+            q.target.slot = "$changed";
+            check(XV_UNKNOWN, XV_INCOMPLETE);
+        } else if (std::string(name) == "dispose_pair") {
+            inputs[1] = 2;
+            check(XV_REACHABLE, XV_ACCEPTED);
+            inputs[1] = 1;
+            check(XV_UNKNOWN, XV_INCOMPLETE);
+        } else
+            check(XV_UNKNOWN, XV_REJECTED);
+    }
+    for (auto name : {"restore_value", "touch"}) {
+        effect(name);
+        check(XV_UNREACHABLE);
+        effect(name, "$written");
+        check(XV_REACHABLE);
+    }
+    effect("scratch", "$written");
+    check(XV_UNREACHABLE);
+    for (auto name : {"string_copy", "allocated_copy"}) {
+        effect(name);
+        q.max_cases = 256;
+        check(XV_REACHABLE);
+    }
+    open("lookup", false, false, effects);
+    assert((check(XV_REACHABLE).witness[0] & 3) == 1);
+    q.target.value = 99;
+    check(XV_UNREACHABLE);
+    open("local_table", false, false, effects);
+    q.target.value = 7;
+    assert((check(XV_REACHABLE).witness[0] & 3) == 1);
+    open("literal", false, false, effects);
+    q.target.value = 8;
+    check(XV_REACHABLE);
+    open("equal", false, false, effects, false, 1, 4);
+    uint64_t cat[] = {1, 99, 97, 116, 0};
+    q.witness = cat;
+    q.witness_count = 5;
+    q.target.value = 1;
+    check(XV_REACHABLE, XV_ACCEPTED);
+    open("match", false, false, effects, false, 1, 4);
+    q.witness = cat;
+    q.witness_count = 5;
+    q.target.value = 1;
+    check(XV_REACHABLE, XV_ACCEPTED);
+    for (auto name : {"allocate", "resize"}) {
+        open(name, false, false, effects);
+        q.target.location = std::string(name) == "allocate" ? "#26" : "#32";
+        uint64_t values[] = {42, 0};
+        q.witness = values;
+        q.witness_count = 2;
+        check(XV_REACHABLE, XV_ACCEPTED);
+        values[1] = 2;
+        check(XV_REACHABLE, XV_ACCEPTED);
+    }
+    for (auto name : {"expired", "uninit"}) {
+        open(name, false, false, effects);
+        n = 0;
+        q.witness = &n;
+        q.witness_count = 1;
+        check(XV_UNKNOWN, XV_INCOMPLETE);
+    }
+    open("fail", false, false, effects);
+    q.target.value = 1;
+    q.max_cases = 8;
+    assert(check(XV_REACHABLE).witness[0] == 1);
+    for (auto name : {"move4", "convert8"}) {
+        open(name, false, false, effects, false, 2, 4, true);
+        q.target = {"$exit", "$changed", XV_EQ, 1};
+        q.max_cases = 256;
+        check(XV_REACHABLE);
+    }
     fs::remove_all(tmp);
 }

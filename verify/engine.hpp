@@ -29,6 +29,25 @@ inline Word mask(unsigned bits) {
     require(bits && bits <= 64, "invalid integer width");
     return UINT64_MAX >> (64 - bits);
 }
+inline bool constantData(const std::string &name) {
+    return name.rfind("@array:", 0) == 0 || name.rfind("@literal:", 0) == 0;
+}
+inline std::vector<Word> constantWords(const Inst &op) {
+    auto pos = op.name.rfind(':');
+    require(pos != std::string::npos && op.imm >= 8 && op.imm <= 64 && op.imm % 8 == 0,
+            "invalid constant format");
+    auto digits = op.imm / 4;
+    auto n = op.name.size() - pos - 1;
+    require(n && n % digits == 0 && n / digits <= 4096, "invalid constant size");
+    std::vector<Word> result(n / digits);
+    for (auto &x : result)
+        for (unsigned k = 0; k < op.imm; k += 4) {
+            auto ch = op.name.at(++pos);
+            require((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'), "invalid literal digit");
+            x |= Word(ch <= '9' ? ch - '0' : ch - 'a' + 10) << k;
+        }
+    return result;
+}
 inline __int128 number(Word raw, const Slot &s) {
     Word m = mask(s.bits);
     return s.sign && (raw & (Word(1) << (s.bits - 1))) ? __int128(raw) - __int128(m) - 1 : __int128(raw);

@@ -36,9 +36,36 @@ For embedding, link the in-tree CMake target XAIR::verify. Zero-initialize xv_co
 - **Unknown** covers missing semantics, failed checks, exhausted resources and unresolved searches. Proposal status is independent. For example, changing the bound on x in the invariant above to 4 produces a rejected proposal and unknown verdict. Resubmit without evidence to request automatic search.
 - Missing evidence enables local solving, then Spacer where applicable, then bounded replay. Live values and initialization tags cross Horn region boundaries. Derivable candidates require replay. A separate SMT check validates Spacer covers against the encoded transitions. Unsupported or undefined behavior cannot justify an exclusion. --replay disables automatic solvers. The proof field may contain a diagnostic summary, a checked invariant or a witness record. It is not a portable standalone proof for every backend.
 
+## Caller memory at normal return
+
+See the [effects benchmark](effects.md) for the original return queries and both new queries on the previously skipped functions.
+
+```sh
+v=build/verify/xair_check
+"$v" verify/tests/effects.c restore_value '$exit' '$written' eq 1 --heap 1
+"$v" verify/tests/effects.c restore_value '$exit' '$changed' eq 1 --heap 1
+"$v" verify/tests/effects.c fail '$return' '$result' eq 1 --input '$alloc_fail' 1 1
+```
+
+Use `$exit` as the C API location and `$written`, `$changed` or `$released` as its slot. Compare with 0 or 1 using EQ or NE. The query ranges over all normal returns of the entry. Leave `after` clear. An effect query requires `heap_objects` and at least one modeled pointer input. Use `buffer_elements` for arrays. A missing object domain gives unknown.
+
+`$written` asks whether a store to modeled caller storage occurred during the execution, including stores in callees. `$changed` compares final contents with their original bit patterns or pointer identities. Writing the same value or restoring the original counts only for `$written`. Input construction, by-value arguments, scratch variables and new private allocations are excluded. The model does not track arbitrary global mutations or I/O. Pointer and floating field changes can require concrete replay. Unresolved paths do not establish exclusion.
+
+`$released` explicitly assumes input pool roots are individually freeable allocations. It asks whether a modeled free released at least one such root before a normal return. Freeing null or a newly allocated private block does not count. A release invalidates the object and its modeled fields. A repeated free or an interior free stops replay. This contract applies only to the release query. Other queries leave caller ownership unspecified.
+
+## Arrays, library calls and allocation
+
+The importer preserves ordinary string literals and up to 4,096 elements of a constant-initialized, nonvolatile, read-only integer array with a visible definition. Missing definitions, mutable global arrays, pointer tables and writes into immutable data remain unsupported. Ambiguous comparisons of separately emitted string literals can stop replay.
+
+The verifier recognizes Clang builtins for bounded byte operations, strlen, strcpy, memchr and comparisons against zero using memcmp, strcmp and strncmp. The comparison models supply only the specified sign. Dynamic library operations generally require concrete replay.
+
+The standard allocation model covers malloc, calloc, realloc and free. In a closure with an allocation, the last input is `$alloc_fail`. Bit zero requests failure of the first allocation, bit one the second and so on. Set the mask to zero to test successful allocations within the model. The 32 decisions are shared across calls in execution order. Failure of realloc leaves its input live. Replay tracks defined bytes, bounds and lifetime. Successful allocations are bounded to 4,096 bytes each. Zero-sized requests, releasing arbitrary caller storage, mixing allocated record fields with byte access, and resizing records with materialized fields are outside the model.
+
+Only pass `--allocators` during import or lifting when the default xmlMalloc, xmlMallocAtomic, xmlRealloc, xmlFree and Little CMS memory hooks are appropriate. It is an explicit assumption that these hooks implement standard allocation, zeroing or duplication without other observable effects. This option does not model installed replacement callbacks or context-specific policies. C API callers pass this option in the source flags. Snapshots retain the assumption in their ABI and cache scope.
+
 ## Scope and limits
 
-See the [path and buffer coverage report](paths.md) for the latest results. Rebuild clients and zero-initialize `xv_config` after the addition of `buffer_elements`.
+See the [path and buffer coverage report](paths.md) for the previous results. Rebuild clients and zero-initialize `xv_config` after the addition of `buffer_elements`.
 
 ```sh
 v=build/verify/xair_check

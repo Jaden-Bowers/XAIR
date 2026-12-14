@@ -28,6 +28,80 @@ struct Machine {
     std::vector<Pointer> pointers{{0, 0, 0, 0, {}}};
     std::vector<Id> trace;
     Word serial = 0, allocated = 0;
+    std::deque<Slot> backing;
+    std::map<std::string, Word> constants;
+    std::unordered_set<Word> readonly, literals, dynamic;
+    std::map<Word, std::string> views;
+    std::map<Word, std::map<std::string, Word>> members;
+    std::unordered_set<Word> rawAccess;
+    unsigned attempts = 0;
+    Word failures = 0;
+    Word storage(Slot type, bool initialized) {
+        auto size = type.count;
+        require(size && size <= 4096 && allocated + 16 * size + sizeof(Cell) <= 16 * 1024 * 1024 &&
+                    backing.size() < 4096,
+                "storage budget");
+        allocated += 16 * size + sizeof(Cell);
+        backing.push_back(std::move(type));
+        auto &cells = frames.front().cells;
+        auto id = Id(cells.size());
+        cells.push_back({&backing.back(), ++serial, std::vector<Word>(size),
+                         std::vector<Word>(size, initialized ? mask(backing.back().bits) : 0)});
+        return ptr({0, serial, id, 0, {}});
+    }
+    Word data(const Inst &op, const Slot &dst) {
+        if (auto it = constants.find(op.name); it != constants.end())
+            return it->second;
+        auto words = constantWords(op);
+        auto token =
+            storage({"", unsigned(op.imm), false, Id(words.size()), false, false, dst.type}, true);
+        auto &c = deref(pointers.at(token));
+        c.elements = std::move(words);
+        readonly.insert(c.id);
+        if (op.name.rfind("@literal:", 0) == 0)
+            literals.insert(c.id);
+        constants[op.name] = token;
+        return token;
+    }
+    std::unordered_set<Id> watched;
+    std::unordered_set<Id> owned;
+    bool released = false;
+    std::map<Id, std::vector<Word>> before;
+    void watch(const Function &fn, const Inst &choice) {
+        if (r.goal.effect == Effect::none)
+            return;
+        for (auto j : choice.args) {
+            if (r.goal.effect == Effect::released)
+                owned.insert(j);
+            auto record = fn.records.find(j);
+            if (record == fn.records.end())
+                watched.insert(j);
+            else
+                for (auto &[key, id] : record->second)
+                    watched.insert(id);
+        }
+    }
+    bool effectHolds() {
+        bool hit = r.goal.effect == Effect::written && !before.empty();
+        if (r.goal.effect == Effect::released)
+            hit = released;
+        if (r.goal.effect == Effect::changed)
+            for (auto &[id, old] : before) {
+                auto &cell = frames.front().cells.at(id);
+                if (!cell.type->pointer) {
+                    hit |= cell.elements != old;
+                    continue;
+                }
+                auto a = old.at(0), b = read(cell);
+                auto &p = pointers.at(a), &q = pointers.at(b);
+                if (a && p.function.empty())
+                    deref(p);
+                if (b && q.function.empty())
+                    deref(q);
+                hit |= p.object != q.object || p.offset != q.offset || p.function != q.function;
+            }
+        return (hit == r.goal.test.value) == (r.goal.test.cmp == Cmp::eq);
+    }
     explicit Machine(Run &run) : r(run) {}
     Word ptr(Pointer p) {
         require(pointers.size() < 65536, "pointer budget");
@@ -55,6 +129,26 @@ struct Machine {
     Word access(Word token, const Slot &type, bool store, Word value = 0) {
         auto p = pointers.at(token);
         auto &c = deref(p);
+        require(!store || !readonly.count(c.id), "write to read-only array");
+        if (dynamic.count(c.id)) {
+            require(!members.count(c.id), "byte access to allocated record");
+            rawAccess.insert(c.id);
+            auto width = stride(type);
+            require(!type.pointer && type.count == 1 && type.bits % 8 == 0 && p.offset % width == 0 &&
+                        p.offset + width <= c.elements.size(),
+                    "unsupported allocation access");
+            Word out = 0;
+            for (size_t k = 0; k < width; ++k) {
+                auto j = p.offset + k;
+                if (store) {
+                    c.elements[j] = (value >> (k * 8)) & 255;
+                    c.defined[j] = 255;
+                }
+                require(c.defined[j] == 255, "uninitialized allocated byte");
+                out |= c.elements[j] << (k * 8);
+            }
+            return out;
+        }
         require(!frames.at(p.frame).fn->records.count(p.slot), "whole record memory view");
         auto bytes = stride(*c.type);
         auto index = p.offset / bytes;
@@ -66,6 +160,8 @@ struct Machine {
         auto shift = unsigned(sub * 8);
         Word m = mask(type.bits) << shift;
         if (store) {
+            if (p.frame == 0 && watched.count(p.slot))
+                before.try_emplace(p.slot, c.elements);
             c.elements[index] = (c.elements[index] & ~m) | ((value << shift) & m);
             c.defined[index] |= m;
         }
@@ -152,6 +248,9 @@ struct Machine {
                 deref(p);
             if (y && q.function.empty())
                 deref(q);
+            require(!x || !y || p.object == q.object || !literals.count(p.object) ||
+                        !literals.count(q.object),
+                    "unspecified literal pooling");
             if (x && y && p.object != q.object)
                 require(!p.offset && !q.offset &&
                             ((!p.function.empty() && !q.function.empty()) ||
@@ -204,7 +303,65 @@ struct Machine {
             throw std::runtime_error("unsupported operation");
         }
     }
+    Word allocation(const std::string &name, const std::vector<Word> &args) {
+        auto old = (name == "@free" || name == "@realloc") ? args.at(0) : 0;
+        if (old) {
+            auto &p = pointers.at(old);
+            if (name == "@free" && p.frame == 0 && !p.offset && owned.count(p.slot)) {
+                deref(p).live = false;
+                auto &root = frames.front();
+                if (auto it = root.fn->records.find(p.slot); it != root.fn->records.end())
+                    for (auto &[key, id] : it->second)
+                        root.cells.at(id).live = false;
+                released = true;
+                return 0;
+            }
+            require(!p.offset && dynamic.count(deref(p).id), "not an allocation base");
+        }
+        if (name == "@free") {
+            if (old) {
+                auto id = pointers.at(old).object;
+                if (members.count(id))
+                    for (auto &[key, token] : members.at(id))
+                        deref(pointers.at(token)).live = false;
+                deref(pointers.at(old)).live = false;
+            }
+            return 0;
+        }
+        require(attempts < 32, "allocation decision budget");
+        bool fail = (failures >> attempts++) & 1;
+        require(!args.empty(), "missing allocation length");
+        Word size = args.back();
+        if (name == "@calloc") {
+            if (size && args.at(0) > UINT64_MAX / size)
+                return 0;
+            size *= args.at(0);
+        }
+        require(size != 0, "zero-size allocation");
+        if (fail)
+            return 0;
+        require(size <= 4096, "allocation size budget");
+        auto token = storage({"", 8, false, Id(size), false, false, "unsigned char"},
+                             name == "@calloc" || name == "@zero");
+        auto &cell = deref(pointers.at(token));
+        dynamic.insert(cell.id);
+        if (old) {
+            auto &prior = deref(pointers.at(old));
+            require(!members.count(prior.id), "realloc of live record fields");
+            rawAccess.insert(cell.id);
+            auto n = std::min(prior.elements.size(), cell.elements.size());
+            std::copy_n(prior.elements.begin(), n, cell.elements.begin());
+            std::copy_n(prior.defined.begin(), n, cell.defined.begin());
+            prior.live = false;
+        }
+        if (name == "@dup" && args.at(0))
+            builtin("@memcpy", {token, args.at(0), size});
+        return token;
+    }
     Word builtin(const std::string &name, const std::vector<Word> &args) {
+        if (name == "@free" || name == "@malloc" || name == "@realloc" || name == "@calloc" ||
+            name == "@dup" || name == "@zero")
+            return allocation(name, args);
         auto dst = args.at(0);
         auto p = pointers.at(dst);
         auto capacity = [&](const Pointer &ptr) {
@@ -218,6 +375,35 @@ struct Machine {
         };
         auto room = capacity(p);
         Slot byte{"", 8};
+        if (name == "@memchr") {
+            require(args.at(2) <= room, "memchr bounds");
+            for (Word j = 0; j < args[2]; ++j, ++p.offset) {
+                auto token = ptr(p);
+                if (access(token, byte, false) == (args.at(1) & 255))
+                    return token;
+            }
+            return 0;
+        }
+        if (name == "@strcpy") {
+            auto len = builtin("@strlen", {args.at(1)});
+            return builtin("@memcpy", {dst, args[1], len + 1});
+        }
+        if (name == "@memcmp" || name == "@strcmp" || name == "@strncmp") {
+            auto q = pointers.at(args.at(1));
+            auto limit = name == "@strcmp" ? Word(65536) : args.at(2);
+            auto available = std::min(room, capacity(q));
+            if (name == "@memcmp")
+                require(limit <= available, "memcmp bounds");
+            for (Word k = 0; k < limit; ++k, ++p.offset, ++q.offset) {
+                require(k < available, "unterminated comparison");
+                auto a = access(ptr(p), byte, false), b = access(ptr(q), byte, false);
+                if (a != b)
+                    return a < b ? ~Word(0) : 1;
+                if (!a && name != "@memcmp")
+                    return 0;
+            }
+            return 0;
+        }
         if (name == "@strlen") {
             for (Word j = 0; j < room; ++j, ++p.offset)
                 if (!access(ptr(p), byte, false))
@@ -248,6 +434,8 @@ struct Machine {
     Word call(const Function &fn, const std::vector<Word> &args) {
         require(args.size() == fn.params && frames.size() < 128, "call signature or depth limit");
         bool root = frames.empty();
+        if (root && fn.params && fn.slots.at(fn.params - 1).name == "$alloc_fail")
+            failures = args.back();
         auto &cache = r.s.cache;
         std::string key;
         if (!root && cache.pure.count(fn.name)) {
@@ -293,8 +481,10 @@ struct Machine {
                 trace.push_back(pc);
             }
             auto hit = [&](bool after) {
-                if (root && r.goal.pc == pc && r.goal.after == after &&
-                    holds(r.goal.test, frames.back().cells.at(r.goal.test.slot))) {
+                if (root && (r.goal.effect != Effect::none
+                                 ? (op.op == Op::ret && after && effectHolds())
+                                 : (r.goal.pc == pc && r.goal.after == after &&
+                                    holds(r.goal.test, frames.back().cells.at(r.goal.test.slot))))) {
                     if (r.request.trace_count &&
                         (trace.size() != r.request.trace_count ||
                          !std::equal(trace.begin(), trace.end(), r.request.trace)))
@@ -330,15 +520,23 @@ struct Machine {
                 if (token) {
                     auto &p = pointers.at(token);
                     auto &cell = deref(p);
-                    require(compatibleView(*cell.type, op.name) &&
-                                (op.name == "char" || op.name == "unsigned char" ||
-                                 p.offset % stride(*cell.type) == 0),
+                    if (dynamic.count(cell.id) && !p.offset && op.name != "unsigned char" &&
+                        op.name != "char") {
+                        auto [it, fresh] = views.emplace(cell.id, op.name);
+                        require(fresh || it->second == op.name, "conflicting allocated types");
+                    }
+                    require((dynamic.count(cell.id) && !p.offset) ||
+                                (compatibleView(*cell.type, op.name) &&
+                                 (op.name == "char" || op.name == "unsigned char" ||
+                                  p.offset % stride(*cell.type) == 0)),
                             "incompatible pointer recovery");
                 }
                 put(token);
                 break;
             }
             case Op::choose: {
+                if (root)
+                    watch(fn, op);
                 auto selected = get(op.a);
                 if (!selected) {
                     put(0);
@@ -352,9 +550,27 @@ struct Machine {
             }
             case Op::field: {
                 auto p = pointers.at(get(op.a));
-                deref(p);
+                auto &block = deref(p);
                 require(!p.offset, "field outside object");
+                if (dynamic.count(p.object)) {
+                    require(!rawAccess.count(p.object) && op.imm && op.imm <= block.elements.size() &&
+                                views.count(p.object),
+                            "unsupported allocated record layout");
+                    auto lookup = fn.heap_types.find(views.at(p.object));
+                    require(lookup != fn.heap_types.end() && lookup->second.count(op.name),
+                            "missing allocation field type");
+                    auto &token = members[p.object][op.name];
+                    if (!token) {
+                        // Untouched malloc blocks start undefined, calloc
+                        // blocks start zeroed. Field and byte models never mix.
+                        bool zero = block.defined.at(0) != 0;
+                        token = storage(lookup->second.at(op.name), zero);
+                    }
+                    put(token);
+                    break;
+                }
                 auto &owner = frames.at(p.frame);
+                require(owner.fn->records.count(p.slot), "unmodeled record owner");
                 auto &members = owner.fn->records.at(p.slot);
                 auto member = members.find(op.name);
                 require(member != members.end(), "incompatible record layout");
@@ -393,6 +609,10 @@ struct Machine {
             case Op::indirect: {
                 auto name = op.op == Op::call ? op.name : pointers.at(get(op.a)).function;
                 if (op.op == Op::call && !name.empty() && name.front() == '@') {
+                    if (name.rfind("@literal:", 0) == 0 || name.rfind("@array:", 0) == 0) {
+                        put(data(op, fn.slots.at(op.dst)));
+                        break;
+                    }
                     std::vector<Word> actual;
                     for (auto id : op.args)
                         actual.push_back(get(id));

@@ -21,6 +21,7 @@ struct Expand {
     Clock::time_point deadline;
     Function out;
     std::set<const Function *> active;
+    std::map<std::string, Id> dataSlots{};
 
     unsigned remaining() const {
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
@@ -96,7 +97,20 @@ struct Expand {
                     match(out.slots.at(i.a), out.slots.at(i.dst));
                 }
             }
-            if (i.op == Op::call) {
+            if (i.op == Op::call && constantData(src.name)) {
+                auto [it, added] = dataSlots.emplace(src.name, Id(out.slots.size()));
+                if (added) {
+                    auto words = constantWords(src);
+                    check(out.slots.size() < 4096 && words.size() <= 1024);
+                    out.slots.push_back({"", unsigned(src.imm), false, Id(words.size()), false, false,
+                                         out.slots.at(i.dst).type});
+                }
+                i.op = Op::address;
+                i.a = it->second;
+                i.name = src.name;
+            } else if (i.op == Op::call && !src.name.empty() && src.name.front() == '@') {
+                i.op = Op::unsupported;
+            } else if (i.op == Op::call) {
                 auto &original = program.functions.at(src.name);
                 Function reduced;
                 if (auto relation = recurrence(original)) {

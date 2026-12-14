@@ -31,6 +31,7 @@ std::string signature(const FunctionDecl *fd) {
 // Never pair a private or overloaded name with an arbitrary body.
 struct Units {
     bool partial = false;
+    bool allocators = false;
     std::vector<std::unique_ptr<ASTUnit>> trees;
     std::map<std::string, std::vector<const FunctionDecl *>> definitions;
     std::map<std::string, const FunctionDecl *> pending;
@@ -251,6 +252,8 @@ class Lower {
                 }
                 Id addr = result({"", 64, false, 1, true}, Op::field, eval(base));
                 f.code.back().name = key;
+                f.code.back().imm =
+                    ctx.getTypeSizeInChars(base->getType()->getPointeeType()).getQuantity();
                 return {none, addr};
             }
         }
@@ -364,7 +367,60 @@ class Lower {
         assign(p, updated);
         return e->isPostfix() ? old : updated;
     }
-    Id invoke(const CallExpr *e) {
+    Id dataAddress(const Expr *expr, QualType pointer) {
+        auto *a = ctx.getAsConstantArrayType(expr->getType());
+        if (!a)
+            reject("nonconstant array extent");
+        auto n = a->getSize().getLimitedValue(4097);
+        auto elem = scalar(a->getElementType());
+        if (!n || n > 4096 || elem.pointer || elem.bits < 8 || elem.fp)
+            reject("unsupported constant array");
+        auto slot = scalar(pointer);
+        std::string key;
+        std::vector<Word> values(n);
+        auto identity = [&](SourceLocation loc) {
+            auto &sm = ctx.getSourceManager();
+            return sm.getFilename(sm.getExpansionLoc(loc)).str() + "#" +
+                   std::to_string(loc.getRawEncoding());
+        };
+        if (auto *lit = dyn_cast<clang::StringLiteral>(expr)) {
+            if (lit->getCharByteWidth() != 1 || lit->getLength() >= n)
+                reject("unsupported string");
+            key = "@literal:" + identity(lit->getBeginLoc());
+            for (unsigned j = 0; j < lit->getLength(); ++j)
+                values[j] = lit->getCodeUnit(j);
+        } else {
+            auto *ref = dyn_cast<DeclRefExpr>(expr);
+            auto *v = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+            if (!v || !v->hasGlobalStorage() || !a->getElementType().isConstQualified() || v->isWeak() ||
+                v->getTLSKind() != VarDecl::TLS_None)
+                reject("mutable or external array");
+            const VarDecl *owner = nullptr;
+            auto *init = v->getAnyInitializer(owner);
+            if (!init || !owner || !owner->hasConstantInitialization())
+                reject("missing constant array definition");
+            auto *val = owner->evaluateValue();
+            if (!val || !val->isArray() || val->getArraySize() != n)
+                reject("nonconstant array");
+            key = "@array:" + identity(owner->getLocation());
+            for (unsigned j = 0; j < n; ++j) {
+                auto &item = j < val->getArrayInitializedElts() ? val->getArrayInitializedElt(j)
+                                                                : val->getArrayFiller();
+                if (!item.isInt())
+                    reject("noninteger array element");
+                values[j] = item.getInt().extOrTrunc(elem.bits).getZExtValue();
+            }
+        }
+        static constexpr char digits[] = "0123456789abcdef";
+        key += ':';
+        for (auto v : values)
+            for (unsigned k = 0; k < elem.bits; k += 4)
+                key += digits[(v >> k) & 15];
+        auto id = result(slot, Op::call, none, none, elem.bits);
+        f.code.back().name = std::move(key);
+        return id;
+    }
+    Id invoke(const CallExpr *e, bool signOnly = false) {
         auto *direct = e->getDirectCallee();
         if (isa<CXXMemberCallExpr>(e) || isa<CXXOperatorCallExpr>(e) ||
             e->getCallee()->HasSideEffects(ctx) || e->isLValue() || e->isXValue())
@@ -375,7 +431,21 @@ class Lower {
                 reject("unsupported callee conversion");
         }
         std::vector<Id> args;
-        Id target = direct ? none : eval(e->getCallee());
+        std::string model;
+        if (units.allocators && !direct) {
+            auto *r = dyn_cast<DeclRefExpr>(e->getCallee()->IgnoreParenImpCasts());
+            auto *v = r ? dyn_cast<VarDecl>(r->getDecl()) : nullptr;
+            if (v && v->hasExternalStorage() && v->getDeclContext()->isTranslationUnit()) {
+                auto name = v->getNameAsString();
+                if (name == "xmlMalloc" || name == "xmlMallocAtomic")
+                    model = "@malloc";
+                if (name == "xmlRealloc")
+                    model = "@realloc";
+                if (name == "xmlFree")
+                    model = "@free";
+            }
+        }
+        Id target = direct || !model.empty() ? none : eval(e->getCallee());
         for (auto *arg : e->arguments()) {
             // In C the callee expression and even a single argument
             // may be evaluated in either order. The argument can replace
@@ -412,8 +482,47 @@ class Lower {
                 }
             }
         }
-        Id i = emit(direct ? Op::call : Op::indirect, dst, target);
+        if (direct && !direct->getDefinition() && direct->getDeclContext()->isTranslationUnit()) {
+            auto name = direct->getNameAsString();
+            if (direct->getBuiltinID() &&
+                (name == "malloc" || name == "free" || name == "realloc" || name == "calloc" ||
+                 (signOnly && (name == "memcmp" || name == "strcmp" || name == "strncmp")) ||
+                 name == "strcpy" || name == "memchr"))
+                model = "@" + name;
+            if (units.allocators && !units.definitions.count(name) &&
+                (name == "_cmsMalloc" || name == "_cmsMallocZero" || name == "_cmsFree" ||
+                 name == "_cmsRealloc" || name == "_cmsDupMem" || name == "_cmsCalloc")) {
+                if (args.empty() || !f.slots.at(args[0]).pointer)
+                    reject("invalid allocator context");
+                args.erase(args.begin());
+                model = name == "_cmsFree"         ? "@free"
+                        : name == "_cmsRealloc"    ? "@realloc"
+                        : name == "_cmsMallocZero" ? "@zero"
+                        : name == "_cmsDupMem"     ? "@dup"
+                        : name == "_cmsCalloc"     ? "@calloc"
+                                                   : "@malloc";
+            }
+        }
+        Id i = emit(direct || !model.empty() ? Op::call : Op::indirect, dst, target);
         f.code[i].args = std::move(args);
+        if (!model.empty()) {
+            auto &actual = f.code[i].args;
+            bool freeing = model == "@free", resizing = model == "@realloc", dup = model == "@dup";
+            if (freeing || resizing || dup || model == "@malloc" || model == "@zero" ||
+                model == "@calloc") {
+                if (actual.size() != size_t(resizing || dup || model == "@calloc" ? 2 : 1) ||
+                    (freeing ? !e->getType()->isVoidType() : !e->getType()->isPointerType()))
+                    reject("allocator signature");
+                for (size_t k = 0; k < actual.size(); ++k) {
+                    auto &arg = f.slots.at(actual[k]);
+                    if (arg.fp || arg.pointer != (k == 0 && (freeing || resizing || dup)) ||
+                        (!arg.pointer && (arg.sign || (arg.bits != 32 && arg.bits != 64))))
+                        reject("allocator argument type");
+                }
+            }
+            f.code[i].name = model;
+            return dst;
+        }
         if (direct) {
             auto name = direct->getNameAsString();
             if (direct->getBuiltinID() && !direct->getDefinition() &&
@@ -428,12 +537,16 @@ class Lower {
         }
         return dst;
     }
-    Id castValue(const CastExpr *c, bool effects) {
+    Id castValue(const CastExpr *c, bool effects, bool readView = false) {
         const Expr *e = c->getSubExpr();
         if (c->getType()->isVariablyModifiedType())
             reject("evaluated cast bound");
         if (c->getType()->isPointerType() && e->getType()->isPointerType() &&
-            !c->getType()->getPointeeType().isAtLeastAsQualifiedAs(e->getType()->getPointeeType(), ctx))
+            !c->getType()->getPointeeType().isAtLeastAsQualifiedAs(e->getType()->getPointeeType(),
+                                                                   ctx) &&
+            !(readView && e->getType()->getPointeeType()->isVoidType() &&
+              e->getType()->getPointeeType().isConstQualified() &&
+              !e->getType()->getPointeeType().isVolatileQualified()))
             reject("discarded pointer qualifier");
         switch (c->getCastKind()) {
         case CK_BitCast: {
@@ -484,6 +597,17 @@ class Lower {
                 reject("pointer reinterpretation");
             return convert(eval(e, effects), scalar(c->getType()));
         case CK_LValueToRValue:
+            // This cast is consumed immediately by the read. It cannot be
+            // stored or used to make the source writable.
+            if (units.partial)
+                if (auto *u = dyn_cast<UnaryOperator>(e->IgnoreParens());
+                    u && u->getOpcode() == UO_Deref)
+                    if (auto *view = dyn_cast<CastExpr>(u->getSubExpr()->IgnoreParens());
+                        view && view->getCastKind() == CK_BitCast &&
+                        view->getSubExpr()->getType()->isPointerType() &&
+                        view->getSubExpr()->getType()->getPointeeType()->isVoidType() &&
+                        view->getSubExpr()->getType()->getPointeeType().isConstQualified())
+                        return result(scalar(e->getType()), Op::load, castValue(view, false, true));
             return read(locate(e), e->getType());
         case CK_IntegralCast:
         case CK_FloatingCast:
@@ -497,9 +621,10 @@ class Lower {
                 Place p = locate(e);
                 return p.ptr == none ? reference(p.object) : p.ptr;
             }
-            if (auto *ref = dyn_cast<DeclRefExpr>(e->IgnoreParens()))
+            if (auto *ref = dyn_cast<DeclRefExpr>(e->IgnoreParens());
+                ref && locals.count(ref->getDecl()))
                 return reference(local(ref));
-            reject("nonlocal array decay");
+            return dataAddress(e->IgnoreParens(), c->getType());
         case CK_FunctionToPointerDecay:
             return eval(e);
         case CK_NullToPointer:
@@ -652,7 +777,15 @@ class Lower {
             if ((!isolated(lhs) && !rhs->isIntegerConstantExpr(ctx)) ||
                 (!isolated(rhs) && !lhs->isIntegerConstantExpr(ctx)))
                 reject("unspecified operand order");
-            Id a = eval(lhs), v = eval(rhs);
+            auto operand = [&](const Expr *arg, const Expr *other) {
+                if (b->isComparisonOp() && other->isIntegerConstantExpr(ctx) &&
+                    other->EvaluateKnownConstInt(ctx).isZero())
+                    if (auto *call = dyn_cast<CallExpr>(arg->IgnoreParens());
+                        call && call->getType()->isSignedIntegerType())
+                        return invoke(call, true);
+                return eval(arg);
+            };
+            Id a = operand(lhs, rhs), v = operand(rhs, lhs);
             if (lhs->getType()->isPointerType() || rhs->getType()->isPointerType()) {
                 if (b->getOpcode() == BO_Add && s.pointer) {
                     if (rhs->getType()->isPointerType())
@@ -1014,9 +1147,11 @@ class Lower {
         }
         if (auto *d = dyn_cast<DeclStmt>(s)) {
             for (auto *decl : d->decls()) {
-                if (auto *vd = dyn_cast<VarDecl>(decl))
-                    declare(vd, false);
-                else if (auto *td = dyn_cast<TypedefNameDecl>(decl)) {
+                if (auto *vd = dyn_cast<VarDecl>(decl)) {
+                    if (!(vd->isStaticLocal() && vd->getType()->isArrayType() &&
+                          vd->getType().isConstQualified() && vd->hasConstantInitialization()))
+                        declare(vd, false);
+                } else if (auto *td = dyn_cast<TypedefNameDecl>(decl)) {
                     if (td->getUnderlyingType()->isVariablyModifiedType())
                         reject("evaluated typedef bound");
                 } else
@@ -1217,6 +1352,9 @@ static Units parse_units(const std::vector<std::string> &paths, const std::vecto
     auto options = flags;
     options.erase(std::remove(options.begin(), options.end(), "--partial"), options.end());
     units.partial = options.size() != flags.size();
+    auto pos = std::remove(options.begin(), options.end(), "--allocators");
+    units.allocators = pos != options.end();
+    options.erase(pos, options.end());
     auto args = checkedFlags(options);
     for (const auto &path : paths) {
         if (path.empty() || path[0] == '-' || path[0] == '@' || path.find('\0') != std::string::npos)
@@ -1254,6 +1392,8 @@ static Program lower_entry(Units &units, const std::string &entry) {
     units.pending.clear();
     Program p;
     p.abi = units.abi + (units.partial ? ":partial" : "");
+    if (units.allocators)
+        p.abi += ":default-library-allocators";
     units.request(units.unique(entry));
     size_t inst = 0;
     while (!units.pending.empty()) {

@@ -76,6 +76,10 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
         return Id(code.size() - 1);
     };
     Id target = none;
+    std::unordered_set<Id> watched;
+    std::unordered_set<Id> immutable, literals;
+    std::map<Id, Id> originals;
+    bool wrote = false;
     std::vector<std::pair<Id, bool>> bypass;
     auto pointerTest = [&]() {
         auto p = address(goal.test.slot, true);
@@ -100,6 +104,14 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             points.at(j) = {};
         };
         if (i.op == Op::choose) {
+            if (goal.effect != Effect::none)
+                for (auto root : i.args) {
+                    if (f.records.count(root))
+                        for (auto &[key, id] : f.records.at(root))
+                            watched.insert(id);
+                    else
+                        watched.insert(root);
+                }
             auto &range = goal.inputs.at(i.a);
             guard(range.slot == i.a && range.hi <= i.args.size());
             auto &p = points.at(i.dst);
@@ -150,6 +162,7 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             bool result = a.null;
             if (i.op != Op::lnot) {
                 auto b = address(i.b, true);
+                guard(a.object == b.object || !literals.count(a.object) || !literals.count(b.object));
                 guard(a.null || b.null ||
                       (!a.index && !b.index && a.dynamic == none && b.dynamic == none &&
                        f.records.count(a.object) == f.records.count(b.object)));
@@ -174,6 +187,13 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             guard(live.at(member));
             points.at(i.dst) = {member, generations.at(member)};
         } else if (i.op == Op::address) {
+            if (constantData(i.name) && immutable.insert(i.a).second) {
+                if (i.name.rfind("@literal:", 0) == 0)
+                    literals.insert(i.a);
+                auto words = constantWords(i);
+                for (Id j = 0; j < words.size(); ++j)
+                    emit(Op::constant, cell(i.a, j), none, none, words[j]);
+            }
             guard(live.at(i.a) && live.at(i.dst) && slots.at(i.dst).pointer && !slots.at(i.a).pointer);
             points.at(i.dst) = {i.a, generations.at(i.a)};
         } else if (i.op == Op::offset) {
@@ -198,9 +218,24 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             auto p = address(i.a);
             guard(!f.records.count(p.object));
             bool load = i.op == Op::load;
+            guard(load || !immutable.count(p.object));
             auto &s = slots.at(p.object);
             Id val = load ? i.dst : i.b;
             auto &t = slots.at(val);
+            if (!load && watched.count(p.object)) {
+                wrote = true;
+                if (goal.effect == Effect::changed) {
+                    guard(!s.pointer && !s.fp);
+                    for (Id k = 0; k < s.count; ++k) {
+                        auto current = cell(p.object, k);
+                        if (originals.count(current))
+                            continue;
+                        auto old = temp(s);
+                        emit(Op::copy, old, current);
+                        originals.emplace(current, old);
+                    }
+                }
+            }
             guard(t.pointer == s.pointer && t.count == 1 && s.bits == t.bits && t.fp == s.fp &&
                   live.at(val));
             if (t.pointer) {
@@ -272,6 +307,22 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
         if (i.op == Op::ret)
             break;
         pc = next;
+    }
+    if (goal.effect != Effect::none) {
+        guard(!code.empty() && code.back().op == Op::ret);
+        auto ret = code.back();
+        code.pop_back();
+        auto flag = temp({"", 1});
+        emit(Op::constant, flag, none, none, goal.effect == Effect::written && wrote);
+        for (auto [cur, old] : originals) {
+            auto neq = temp({"", 1});
+            emit(Op::ne, neq, cur, old);
+            emit(Op::bor, flag, flag, neq);
+        }
+        goal.test.slot = flag;
+        goal.after = false;
+        target = emit(Op::ret, none, ret.a);
+        goal.effect = Effect::none;
     }
     if (target == none) {
         // A statically determined branch skipped the goal. Ask Horn to

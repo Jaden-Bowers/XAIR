@@ -3,6 +3,7 @@
 #include "xair_verify.h"
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -28,9 +29,13 @@ int main(int argc, char **argv) try {
         throw runtime_error(
             "usage: xair_graph pack source.json snapshot.xvg | lift file out.xvi [flags...] | bench "
             "snapshot | bench-heap snapshot | bench-buffer snapshot | "
+            "bench-changed|bench-written|bench-released "
+            "snapshot baseline.tsv | "
             "source file [flags...] | source-objects file [flags...] | source-heap file [--partial] "
             "[flags...] | source-buffer file [--partial] [flags...]");
     const char *path = argv[2];
+    const bool effects = string(argv[1]) == "bench-changed" || string(argv[1]) == "bench-written" ||
+                         string(argv[1]) == "bench-released";
     auto measure = [&](const string &id, const xv::LoadEntry &load) {
         auto start = chrono::steady_clock::now();
         xv_config cfg{};
@@ -39,7 +44,9 @@ int main(int argc, char **argv) try {
         if (string(argv[1]) == "source-heap" || string(argv[1]) == "bench-heap" ||
             string(argv[1]) == "source-buffer" || string(argv[1]) == "bench-buffer")
             cfg.heap_objects = 2;
-        if (string(argv[1]) == "source-buffer" || string(argv[1]) == "bench-buffer")
+        if (effects)
+            cfg.heap_objects = 2;
+        if (effects || string(argv[1]) == "source-buffer" || string(argv[1]) == "bench-buffer")
             cfg.buffer_elements = 4;
         unique_ptr<xair_verify_session> session;
         string status = "import", why, pc = "-";
@@ -55,11 +62,17 @@ int main(int argc, char **argv) try {
             auto &fn = session->session.fn;
             for (size_t pos = 0; pos < fn.code.size(); ++pos) {
                 auto &i = fn.code[pos];
-                if (i.op != xv::Op::ret || i.a == xv::none)
+                if (!effects && (i.op != xv::Op::ret || i.a == xv::none))
                     continue;
                 pc = "#" + to_string(pos);
                 xv_request q{};
                 q.target = {pc.c_str(), "$result", XV_EQ, 0};
+                if (effects) {
+                    pc = string(argv[1]) == "bench-changed"    ? "$changed"
+                         : string(argv[1]) == "bench-released" ? "$released"
+                                                               : "$written";
+                    q.target = {"$exit", pc.c_str(), XV_EQ, 1};
+                }
                 q.timeout_ms = 1000;
                 q.max_cases = 256;
                 r = xair_verify_check(session.get(), &q);
@@ -67,6 +80,19 @@ int main(int argc, char **argv) try {
                          : r.verdict == XV_UNREACHABLE ? "unreachable"
                                                        : "unknown";
                 why = r.reason;
+                if (effects && r.verdict == XV_REACHABLE) {
+                    vector<uint64_t> values(r.witness, r.witness + r.witness_count);
+                    vector<uint32_t> trace(r.trace, r.trace + r.trace_count);
+                    q.witness = values.data();
+                    q.witness_count = values.size();
+                    q.trace = trace.data();
+                    q.trace_count = trace.size();
+                    q.replay_only = 1;
+                    auto checked = xair_verify_check(session.get(), &q);
+                    if (checked.verdict != XV_REACHABLE || checked.proposal != XV_ACCEPTED)
+                        throw runtime_error("effect replay mismatch for " + id);
+                    why += "; replayed";
+                }
                 break;
             }
         }
@@ -79,8 +105,21 @@ int main(int argc, char **argv) try {
              << '\t' << elapsed << '\t' << r.solver_us << '\t' << r.replay_us << '\t' << r.ir_bytes
              << '\t' << why << '\n';
     };
-    if (string(argv[1]) == "source" || string(argv[1]) == "source-objects" ||
-        string(argv[1]) == "source-heap" || string(argv[1]) == "source-buffer")
+    if (effects && argc == 4) {
+        ifstream previous(argv[3]);
+        if (!previous)
+            throw runtime_error("missing baseline");
+        string line;
+        while (getline(previous, line)) {
+            istringstream row(line);
+            string unit, id, pc, status;
+            if (!(row >> unit >> id >> pc >> status))
+                throw runtime_error("bad baseline");
+            if (unit == filesystem::path(path).stem().string() && status == "skip")
+                measure(id, [&](const string &entry) { return xv::from_json(path, entry); });
+        }
+    } else if (string(argv[1]) == "source" || string(argv[1]) == "source-objects" ||
+               string(argv[1]) == "source-heap" || string(argv[1]) == "source-buffer")
         xv::each_source(path, vector<string>(argv + 3, argv + argc), measure);
     else if ((string(argv[1]) == "bench" || string(argv[1]) == "bench-heap" ||
               string(argv[1]) == "bench-buffer") &&

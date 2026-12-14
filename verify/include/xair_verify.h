@@ -9,8 +9,9 @@ typedef enum { XV_UNKNOWN, XV_REACHABLE, XV_UNREACHABLE } xv_verdict;
 typedef enum { XV_ABSENT, XV_ACCEPTED, XV_REJECTED, XV_INCOMPLETE } xv_proposal;
 typedef enum { XV_EQ, XV_NE, XV_LT, XV_LE, XV_GT, XV_GE } xv_comparison;
 typedef struct {
-    const char *location; /* operation label, #index or $return (unique return) */
-    const char *slot;     /* unique name or #index */
+    const char *location; /* label, #index, $return (unique return), or $exit (any normal return) */
+    const char *slot;     /* name or #index. At $exit use $written, $changed, or $released (assumes
+                             individually freeable input roots) with EQ/NE 0 or 1. */
     xv_comparison comparison;
     uint64_t value; /* raw bits. Pointer EQ/NE uses 0 for null, or a listed heap object ID. */
 } xv_predicate;

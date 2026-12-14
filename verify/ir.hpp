@@ -130,11 +130,13 @@ struct Predicate {
     Cmp cmp;
     Word value;
 }; // signedness of slot
+enum class Effect { none, written, changed, released };
 struct Goal {
     Id pc;
     bool after;
     Predicate test;
     std::vector<Range> inputs;
+    Effect effect = Effect::none;
 };
 struct Invariant {
     Id pc;

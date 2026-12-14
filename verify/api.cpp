@@ -190,11 +190,39 @@ Program bindObjects(Program p, const xv_config &cfg) {
         for (auto &[alias, owner] : aliases)
             p.abi += ":alias(" + std::to_string(alias) + "," + std::to_string(owner) + ")";
     }
+    bool allocation = false;
+    for (auto &[name, fn] : p.functions)
+        for (auto &i : fn.code)
+            if (i.op == Op::call && (i.name == "@malloc" || i.name == "@zero" || i.name == "@dup" ||
+                                     i.name == "@calloc" || i.name == "@realloc"))
+                allocation = true;
+    if (allocation) {
+        // Allocation choices are witness inputs, including calls in helpers.
+        auto at = f.params++;
+        require(at <= f.slots.size(), "invalid allocator parameters");
+        f.slots.insert(f.slots.begin() + at, Slot{"$alloc_fail", 32});
+        auto remap = [&](Id id) { return id == none || id < at ? id : id + 1; };
+        for (auto &i : f.code) {
+            for (auto *id : {&i.a, &i.b, &i.dst})
+                *id = remap(*id);
+            for (auto &id : i.args)
+                id = remap(id);
+        }
+        auto records = std::move(f.records);
+        f.records.clear();
+        for (auto &[owner, fields] : records) {
+            auto &dest = f.records[remap(owner)];
+            for (auto &[key, id] : fields)
+                dest[key] = remap(id);
+        }
+        p.abi += ":allocation-mask32";
+    }
     for (auto &[name, fn] : p.functions)
         fn.object_inputs.clear();
     for (auto &[name, fn] : p.functions) {
         fn.pointees.clear();
-        fn.heap_types.clear();
+        if (!allocation)
+            fn.heap_types.clear();
     }
     return p;
 }
@@ -216,6 +244,11 @@ Session::Session(Program p, const xv_config &cfg)
         for (auto &[owner, members] : f.records)
             for (auto &[key, id] : members)
                 bytes += sizeof(key) + sizeof(id) + key.size();
+        for (auto &[type, fields] : f.heap_types) {
+            bytes += type.size();
+            for (auto &[key, v] : fields)
+                bytes += key.size() + sizeof(v) + v.name.size() + v.type.size();
+        }
         for (auto &op : f.code)
             bytes += op.name.size() + op.label.size() + op.args.capacity() * sizeof(Id);
         require(bytes <= max, "decoded IR budget");
@@ -231,8 +264,26 @@ void Run::check() {
     require(!q.range_count || (q.ranges && q.range_count <= f.params), "invalid ranges");
     require(!q.trace_count || (q.trace && q.trace_count <= 65536), "invalid trace");
     require(!q.invariant_count || (q.invariants && q.invariant_count <= 256), "invalid invariants");
-    auto pc = location(f, q.target.location);
-    goal = {pc, q.after != 0, predicate(f, pc, q.target), {}};
+    bool effect = str(q.target.location) == "$exit";
+    auto pc = effect ? f.entry : location(f, q.target.location);
+    if (effect) {
+        auto name = str(q.target.slot);
+        require(name == "$written" || name == "$changed" || name == "$released",
+                "use $written, $changed or $released at $exit");
+        require(!q.after && !q.invariant_count && q.target.value <= 1 &&
+                    (q.target.comparison == XV_EQ || q.target.comparison == XV_NE),
+                "invalid memory effect query");
+        require(std::any_of(f.code.begin(), f.code.end(), [](auto &i) { return i.op == Op::choose; }),
+                "no modeled caller storage");
+        goal = {pc,
+                false,
+                {0, Cmp(q.target.comparison), q.target.value},
+                {},
+                name == "$changed"    ? Effect::changed
+                : name == "$released" ? Effect::released
+                                      : Effect::written};
+    } else
+        goal = {pc, q.after != 0, predicate(f, pc, q.target), {}};
     std::vector<Word> args;
     for (Id i = 0; i < f.params; ++i) {
         auto &v = f.slots[i];
@@ -259,8 +310,8 @@ void Run::check() {
         return true;
     };
     std::ostringstream problem;
-    problem << f.name << ' ' << pc << ' ' << goal.after << ' ' << goal.test.slot << ' '
-            << int(goal.test.cmp) << ' ' << goal.test.value;
+    problem << f.name << ' ' << int(goal.effect) << ' ' << pc << ' ' << goal.after << ' '
+            << goal.test.slot << ' ' << int(goal.test.cmp) << ' ' << goal.test.value;
     for (auto &a : goal.inputs) {
         args.push_back(a.lo);
         problem << ' ' << a.lo << ' ' << a.hi;
@@ -406,13 +457,38 @@ void Run::check() {
         for (auto &i : f.code)
             if (i.op == Op::choose)
                 selectors.push_back(i.a);
-        for (size_t k = 0; k < std::min<size_t>(12, selectors.size() + 4); ++k) {
+        for (size_t k = 0; k < std::min<size_t>(16, selectors.size() + 8); ++k) {
             auto probe = args;
             for (size_t j = 0; j < selectors.size(); ++j) {
                 auto id = selectors[j];
                 auto range = goal.inputs.at(id);
-                Word v = k == 0 ? 0 : k == 2 ? 1 + j % 2 : k >= 4 && k - 4 == j ? 0 : 1;
+                Word v = k == 0 ? 0 : k == 2 ? 1 + j % 2 : k >= 8 && k - 8 == j ? 0 : 1;
                 probe[id] = std::clamp(v, range.lo, range.hi);
+            }
+            if (k >= 4 && k <= 7) {
+                for (auto &range : goal.inputs)
+                    probe[range.slot] = std::clamp(Word(k == 4   ? 0
+                                                        : k == 5 ? 1
+                                                        : k == 6 ? 2
+                                                                 : 4),
+                                                   range.lo, range.hi);
+                for (auto id : selectors)
+                    probe[id] = std::clamp(Word(k % 2 ? 1 : 2), goal.inputs[id].lo, goal.inputs[id].hi);
+                if (f.params && f.slots[f.params - 1].name == "$alloc_fail") {
+                    auto &mask = goal.inputs.back();
+                    probe.back() = std::clamp(Word(k == 4 ? 1 : 0), mask.lo, mask.hi);
+                }
+            }
+            if (effect && k == 2) {
+                // Distinct nonzero byte patterns make plain copies visible.
+                for (auto &range : goal.inputs)
+                    probe[range.slot] = std::clamp(Word(1 + range.slot % 127), range.lo, range.hi);
+                for (size_t j = 0; j < selectors.size(); ++j) {
+                    auto id = selectors[j];
+                    probe[id] = std::clamp(Word(1 + j % 2), goal.inputs[id].lo, goal.inputs[id].hi);
+                }
+                if (f.params && f.slots[f.params - 1].name == "$alloc_fail")
+                    probe.back() = goal.inputs.back().lo;
             }
             if (k == 3)
                 for (auto &range : goal.inputs)
@@ -424,6 +500,48 @@ void Run::check() {
                     return;
                 }
             } catch (const std::exception &) { /* Other shapes may execute normally. */
+            }
+        }
+    }
+    if (!small && !q.replay_only && limit >= 8 && f.params &&
+        f.slots[f.params - 1].name == "$alloc_fail") {
+        for (unsigned j = 0; j < 6; ++j) {
+            auto probe = args;
+            auto &range = goal.inputs.back();
+            probe.back() = std::clamp(j ? Word(1) << (j - 1) : Word(0), range.lo, range.hi);
+            --limit;
+            try {
+                if (replay(*this, probe)) {
+                    accept("replayed allocation choice");
+                    return;
+                }
+            } catch (const std::exception &) {
+            }
+        }
+    }
+    // Try integral switch labels before splitting a large dispatch tree.
+    // A probe can produce a replayed witness but never an exclusion.
+    if (!small && !q.replay_only && limit >= 32 && f.params) {
+        size_t probes = 0;
+        for (size_t j = effect ? f.code.size() : pc; j > 1 && probes < 16;) {
+            --j;
+            auto &cmp = f.code[j], &literal = f.code[j - 1];
+            if (cmp.op != Op::eq || literal.op != Op::constant || cmp.b != literal.dst ||
+                cmp.a >= f.params)
+                continue;
+            auto &range = goal.inputs.at(cmp.a);
+            if (literal.imm < range.lo || literal.imm > range.hi)
+                continue;
+            auto probe = args;
+            probe[cmp.a] = literal.imm;
+            --limit;
+            ++probes;
+            try {
+                if (replay(*this, probe)) {
+                    accept("replayed comparison constant");
+                    return;
+                }
+            } catch (const std::exception &) {
             }
         }
     }
@@ -459,7 +577,8 @@ void Run::check() {
         {
             SolverSlot lease;
             Timer timer{result.solver_us};
-            ans = scalar(f, goal, timeout());
+            if (!effect)
+                ans = scalar(f, goal, timeout());
             if (ans.kind == Answer::unknown && (cyclic || !small))
                 ans = horn_program(s.program, f, goal, timeout());
         }

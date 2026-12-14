@@ -24,7 +24,8 @@ int run(int argc, char **argv) {
     if (argc < 4)
         throw std::runtime_error(
             "usage: xair_check FILE ENTRY --list | LOCATION SLOT eq|ne|le|lt|ge|gt VALUE "
-            "[--after] [--graph] [--partial] [--objects] [--heap N] [--buffer N] [--alias PARAM OWNER] "
+            "[--after] [--graph] [--partial] [--allocators] [--objects] [--heap N] [--buffer N] "
+            "[--alias PARAM OWNER] "
             "[--input NAME LO HI] "
             "[--witness "
             "VALUE] [--pc INDEX] "
@@ -84,6 +85,8 @@ int run(int argc, char **argv) {
             aliases.push_back({arg(), arg()});
         } else if (opt == "--partial")
             flags.push_back("--partial");
+        else if (opt == "--allocators")
+            flags.push_back("--allocators");
         else if (opt == "--buffer") {
             cfg.buffer_elements = small();
             if (!cfg.buffer_elements)

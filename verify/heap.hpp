@@ -49,6 +49,17 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent) 
                 if (!target.empty() && models.count(target)) {
                     s.type = target;
                     p.abi += ":view(" + s.name + "=" + target + ")";
+                } else if (extent > 1 && std::any_of(f.code.begin(), f.code.end(), [&](auto &op) {
+                               return (op.op == Op::offset && op.a == j && op.imm == 1) ||
+                                      (op.op == Op::call &&
+                                       (op.name == "@memcpy" || op.name == "@memmove" ||
+                                        op.name == "@memset" || op.name == "@memcmp" ||
+                                        op.name == "@memchr") &&
+                                       std::find(op.args.begin(), op.args.end(), j) != op.args.end());
+                           })) {
+                    s.type = "unsigned char";
+                    models[s.type][""] = {"", 8, false, 1, false, false, s.type};
+                    p.abi += ":view(" + s.name + "=unsigned char)";
                 }
             }
             if (f.pointees.count(j))
