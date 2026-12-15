@@ -25,7 +25,8 @@ int main(int argc, char **argv) {
     std::unique_ptr<xair_verify_session, decltype(&xair_verify_close)> h(nullptr, xair_verify_close);
     xv_request q{};
     auto open = [&](const char *name, bool persist = false, bool graph = false, fs::path source = {},
-                    bool objects = false, unsigned heap = 0, unsigned buffer = 0, bool partial = false) {
+                    bool objects = false, unsigned heap = 0, unsigned buffer = 0, bool partial = false,
+                    const char *owned = nullptr, bool bindings = false) {
         if (source.empty())
             source = dir / (graph ? "graph.json" : "sample.c");
         auto file = source.string();
@@ -37,10 +38,11 @@ int main(int argc, char **argv) {
         cfg.distinct_objects = objects;
         cfg.heap_objects = heap;
         cfg.buffer_elements = buffer;
-        const char *flag = "--partial";
-        if (partial) {
-            cfg.flags = &flag;
-            cfg.flag_count = 1;
+        cfg.owned_parameter = owned;
+        const char *flags[] = {"--partial", "--initial-globals", "--callback=visit_value=set_value"};
+        if (partial || bindings) {
+            cfg.flags = flags;
+            cfg.flag_count = bindings ? 3 : 1;
         }
         cfg.graph_json = graph;
         cfg.cache_dir = persist ? cache.c_str() : nullptr;
@@ -575,12 +577,68 @@ int main(int argc, char **argv) {
     check(XV_UNKNOWN);
     auto effects = dir / "effects.c";
     auto savedEffects = tmp / "effects.xvi";
+    open("callback_write", false, false, effects, false, 1, 0, true);
+    q.target = {"$exit", "$written", XV_EQ, 1};
+    check(XV_UNKNOWN);
     {
         xv::Store db(savedEffects.string(), true);
-        db.lift(effects.string(), {"--partial", "--allocators"});
+        db.lift(effects.string(),
+                {"--partial", "--allocators", "--initial-globals", "--callback=visit_value=set_value"});
     }
     for (bool graph : {false, true}) {
         auto source = graph ? savedEffects : effects;
+        auto modeled = [&](const char *entry, unsigned heap = 0, const char *owner = nullptr) {
+            open(entry, false, graph, source, false, heap, 0, false, owner, !graph);
+        };
+        modeled("reset_global");
+        check(XV_UNREACHABLE);
+        modeled("global_steps");
+        check(XV_REACHABLE);
+        q.target = {"$exit", "$changed", XV_EQ, 1};
+        check(XV_REACHABLE);
+        modeled("global_restore");
+        q.target = {"$exit", "$changed", XV_EQ, 1};
+        check(XV_UNREACHABLE);
+        q.target.slot = "$written";
+        check(XV_REACHABLE);
+        for (auto name : {"packet_store", "callback_write"}) {
+            modeled(name, 1);
+            q.target = {"$exit", "$changed", XV_EQ, 1};
+            q.max_cases = 32;
+            check(XV_REACHABLE);
+        }
+        modeled("packet");
+        n = 0;
+        q.witness = &n;
+        q.witness_count = 1;
+        check(XV_REACHABLE, XV_ACCEPTED);
+        modeled("partial_packet");
+        q.witness = &n;
+        q.witness_count = 1;
+        q.target.value = 0;
+        check(XV_UNKNOWN, XV_INCOMPLETE);
+        uint64_t selected[] = {1, 42, 0};
+        for (auto name : {"round_trip", "resize_read"}) {
+            modeled(name, 1, "p");
+            q.witness = selected;
+            q.witness_count = std::string(name) == "round_trip" ? 2 : 3;
+            check(XV_REACHABLE, XV_ACCEPTED);
+        }
+        modeled("resize_owned", 1, "p");
+        q.target = {"$exit", "$released", XV_EQ, 1};
+        q.witness = selected;
+        q.witness_count = 3;
+        check(XV_REACHABLE, XV_ACCEPTED);
+        selected[2] = 1;
+        check(XV_UNKNOWN, XV_REJECTED);
+        modeled("release_alias", 2, "p");
+        q.target = {"$exit", "$released", XV_EQ, 1};
+        selected[1] = 1;
+        q.witness = selected;
+        q.witness_count = 2;
+        check(XV_REACHABLE, XV_ACCEPTED);
+        selected[1] = 2;
+        check(XV_UNKNOWN, XV_INCOMPLETE);
         open("allocated_record", false, graph, source);
         q.target.location = "#23";
         uint64_t args[] = {42, 0};

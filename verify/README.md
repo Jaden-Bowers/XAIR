@@ -38,7 +38,7 @@ For embedding, link the in-tree CMake target XAIR::verify. Zero-initialize xv_co
 
 ## Caller memory at normal return
 
-See the [effects benchmark](effects.md) for the original return queries and both new queries on the previously skipped functions.
+See the [effects baseline](effects.md) and [follow-up benchmark](model-coverage.md) for the return queries and three effect queries.
 
 ```sh
 v=build/verify/xair_check
@@ -47,15 +47,29 @@ v=build/verify/xair_check
 "$v" verify/tests/effects.c fail '$return' '$result' eq 1 --input '$alloc_fail' 1 1
 ```
 
-Use `$exit` as the C API location and `$written`, `$changed` or `$released` as its slot. Compare with 0 or 1 using EQ or NE. The query ranges over all normal returns of the entry. Leave `after` clear. An effect query requires `heap_objects` and at least one modeled pointer input. Use `buffer_elements` for arrays. A missing object domain gives unknown.
+Use `$exit` as the C API location and `$written`, `$changed` or `$released` as its slot. Compare with 0 or 1 using EQ or NE. The query ranges over all normal returns of the entry. Leave `after` clear. Supply `heap_objects` for pointer inputs and `buffer_elements` for buffers. A modeled mutable global also suffices for write and change queries. A missing object domain gives unknown.
 
 `$written` asks whether a store to modeled caller storage occurred during the execution, including stores in callees. `$changed` compares final contents with their original bit patterns or pointer identities. Writing the same value or restoring the original counts only for `$written`. Input construction, by-value arguments, scratch variables and new private allocations are excluded. The model does not track arbitrary global mutations or I/O. Pointer and floating field changes can require concrete replay. Unresolved paths do not establish exclusion.
 
-`$released` explicitly assumes input pool roots are individually freeable allocations. It asks whether a modeled free released at least one such root before a normal return. Freeing null or a newly allocated private block does not count. A release invalidates the object and its modeled fields. A repeated free or an interior free stops replay. This contract applies only to the release query. Other queries leave caller ownership unspecified.
+By default `$released` assumes input pool roots are individually freeable allocations. Other queries leave caller ownership unspecified. A successful free or realloc of a caller allocation counts as release. Null and private allocations do not count. Release invalidates the object and its modeled fields. Repeated and interior frees stop replay.
+
+`--owned p` selects just the allocation passed through entry parameter `p` under every query, including `$released`. A null selection grants no ownership. Aliases of that root share its lifetime. The verifier can resize scalar input buffers, preserving the defined prefix on success and the original object on failure. Other caller roots cannot be freed under this contract. Rebuild C clients with the updated header and zero-initialize `xv_config` before setting the optional `owned_parameter` field.
 
 ## Arrays, library calls and allocation
 
-The importer preserves ordinary string literals and up to 4,096 elements of a constant-initialized, nonvolatile, read-only integer array with a visible definition. Missing definitions, mutable global arrays, pointer tables and writes into immutable data remain unsupported. Ambiguous comparisons of separately emitted string literals can stop replay.
+The importer preserves ordinary string literals and up to 4,096 elements of a constant-initialized, nonvolatile, read-only integer array with a visible definition. Missing definitions, pointer tables and writes into immutable data remain unsupported. Ambiguous comparisons of separately emitted string literals can stop replay.
+
+Use `--initial-globals` only when mutable integer arrays start at their constant initializer or static zero state. Each execution shares one array per declaration across calls. A later execution starts fresh. Writes can contribute to `$written` and `$changed`. Prior invocations, thread-local storage and arbitrary external state are outside this contract.
+
+Use `--callback=visit_value=set_value` to bind a stable external function-pointer variable to a unique, signature-compatible definition in the same translation unit. The verifier executes the target body and observes its memory effects. Missing or incompatible targets leave the affected paths unresolved. Both options are source flags stored during lifting. Select ownership when opening the source or snapshot.
+
+```sh
+"$v" verify/tests/effects.c global_steps '$return' '$result' eq 42 --initial-globals
+"$v" verify/tests/effects.c callback_write '$exit' '$changed' eq 1 --heap 1 --callback=visit_value=set_value
+"$v" verify/tests/effects.c release_alias '$exit' '$released' eq 1 --heap 2 --owned p --partial
+```
+
+Heap and allocated records support fixed numeric array fields up to 64 elements. These fields consume one input per element per caller object. The 512-input budget still applies. A fully defined zero-filled allocation can acquire a record layout. Partial byte fills and byte access after fields materialize remain unsupported. In partial mode a character pointer can recover a compatible typed view. An immediate read through a cast may discard const qualification without granting write access.
 
 The verifier recognizes Clang builtins for bounded byte operations, strlen, strcpy, memchr and comparisons against zero using memcmp, strcmp and strncmp. The comparison models supply only the specified sign. Dynamic library operations generally require concrete replay.
 

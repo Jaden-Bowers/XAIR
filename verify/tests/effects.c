@@ -1,5 +1,70 @@
 #include <stdlib.h>
 #include <string.h>
+
+static unsigned shared[3] = {5, 40};
+static unsigned blank[2];
+unsigned reset_global(unsigned n) {
+    blank[n & 1] = n;
+    blank[n & 1] = 0;
+    return blank[n & 1];
+}
+static void increment_shared(void) {
+    shared[1] = shared[1] + 1;
+}
+unsigned global_steps(void) {
+    increment_shared();
+    increment_shared();
+    blank[0] = shared[1];
+    return blank[0];
+}
+void global_restore(void) {
+    shared[1] = 50;
+    shared[1] = 40;
+}
+extern void (*visit_value)(unsigned *);
+void set_value(unsigned *p) {
+    *p = 42;
+}
+void callback_write(unsigned *p) {
+    visit_value(p);
+}
+struct Packet {
+    unsigned data[3];
+    unsigned tag;
+};
+unsigned packet(void) {
+    struct Packet *p = malloc(sizeof(*p));
+    memset(p, 0, sizeof(*p));
+    p->data[2] = 42;
+    unsigned result = p->data[2] + p->tag;
+    free(p);
+    return result;
+}
+void packet_store(struct Packet *p) {
+    p->data[2] = 42;
+}
+unsigned partial_packet(void) {
+    struct Packet *p = malloc(sizeof(*p));
+    memset(p, 0, 1);
+    return p->tag;
+}
+unsigned round_trip(unsigned *p) {
+    unsigned char *bytes = (unsigned char *)p;
+    return *(unsigned *)bytes;
+}
+void release_alias(void *p, void *q) {
+    (void)p;
+    free(q);
+}
+void resize_owned(unsigned *p) {
+    unsigned *q = realloc(p, sizeof(*q) * 2);
+    if (q)
+        free(q);
+}
+unsigned resize_read(unsigned *p) {
+    unsigned *q = realloc(p, sizeof(*q) * 2);
+    return q ? *q : *p;
+}
 void dispose(void *p) {
     free(p);
 }

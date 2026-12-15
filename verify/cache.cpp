@@ -29,7 +29,7 @@ Cache::Cache(const Program &p, const char *directory) : dir(directory ? director
         hash.update(llvm::StringRef(std::to_string(s.size()) + ":"));
         hash.update(llvm::StringRef(s));
     };
-    put("xair-verify-5:sequential:twos-complement:signed-overflow-unknown:ieee-rne");
+    put("xair-verify-6:sequential:twos-complement:signed-overflow-unknown:ieee-rne");
     put(p.abi);
     std::map<std::string, std::vector<std::string>> callers;
     std::deque<std::string> impure;
@@ -49,6 +49,20 @@ Cache::Cache(const Program &p, const char *directory) : dir(directory ? director
             put(v.type);
             if (v.pointer)
                 safe = false;
+        }
+        for (auto &[type, fields] : f.heap_types) {
+            put("layout");
+            put(type);
+            for (auto &[field, v] : fields) {
+                put("field");
+                put(field);
+                put(v.type);
+                put(std::to_string(v.bits));
+                put(std::to_string(v.count));
+                put(v.pointer ? "ptr" : "val");
+                put(v.fp ? "ieee" : "bits");
+                put(v.sign ? "signed" : "unsigned");
+            }
         }
         for (auto &[base, fields] : f.records) {
             put("record");

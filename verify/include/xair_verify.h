@@ -11,7 +11,7 @@ typedef enum { XV_EQ, XV_NE, XV_LT, XV_LE, XV_GT, XV_GE } xv_comparison;
 typedef struct {
     const char *location; /* label, #index, $return (unique return), or $exit (any normal return) */
     const char *slot;     /* name or #index. At $exit use $written, $changed, or $released (assumes
-                             individually freeable input roots) with EQ/NE 0 or 1. */
+                             individually freeable input roots unless owned_parameter is set) with EQ/NE 0 or 1. */
     xv_comparison comparison;
     uint64_t value; /* raw bits. Pointer EQ/NE uses 0 for null, or a listed heap object ID. */
 } xv_predicate;
@@ -38,6 +38,8 @@ typedef struct {
     size_t alias_count;
     unsigned heap_objects;    /* 1..16 objects per input type, 0 disables symbolic input heap */
     unsigned buffer_elements; /* scalar elements per heap object, zero selects one */
+    const char
+        *owned_parameter; /* optional heap parameter transferring ownership of its selected root */
 } xv_config;
 typedef struct {
     xv_predicate target;

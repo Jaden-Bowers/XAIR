@@ -30,7 +30,8 @@ inline Word mask(unsigned bits) {
     return UINT64_MAX >> (64 - bits);
 }
 inline bool constantData(const std::string &name) {
-    return name.rfind("@array:", 0) == 0 || name.rfind("@literal:", 0) == 0;
+    return name.rfind("@array:", 0) == 0 || name.rfind("@literal:", 0) == 0 ||
+           name.rfind("@global:", 0) == 0;
 }
 inline std::vector<Word> constantWords(const Inst &op) {
     auto pos = op.name.rfind(':');

@@ -32,6 +32,8 @@ std::string signature(const FunctionDecl *fd) {
 struct Units {
     bool partial = false;
     bool allocators = false;
+    bool globals = false;
+    std::map<std::string, std::string> callbacks;
     std::vector<std::unique_ptr<ASTUnit>> trees;
     std::map<std::string, std::vector<const FunctionDecl *>> definitions;
     std::map<std::string, const FunctionDecl *> pending;
@@ -233,8 +235,22 @@ class Lower {
                     base = u->getSubExpr();
                 }
                 auto t = e->getType();
-                if (!t->isRecordType() && !t->isArrayType()) {
-                    auto member = scalar(t);
+                auto *array = ctx.getAsConstantArrayType(t);
+                // A missing field remains a checked access failure. Do not
+                // discard an entire helper when its early paths skip it.
+                auto supportedArray = [&] {
+                    if (!array || array->getSize().isZero() || array->getSize().getLimitedValue(65) > 64)
+                        return false;
+                    auto elem = array->getElementType();
+                    return (elem->isIntegerType() || elem->isRealFloatingType() ||
+                            elem->isEnumeralType()) &&
+                           !elem->isBooleanType() && !elem->isBitIntType() &&
+                           ctx.getTypeSize(elem) <= 64;
+                };
+                if (!t->isRecordType() && (!t->isArrayType() || supportedArray())) {
+                    auto member = scalar(array ? array->getElementType() : t);
+                    if (array)
+                        member.count = Id(array->getSize().getZExtValue());
                     member.name = path;
                     auto owner = storageType(base->getType()->getPointeeType());
                     f.heap_types[owner][key] = member;
@@ -392,18 +408,28 @@ class Lower {
         } else {
             auto *ref = dyn_cast<DeclRefExpr>(expr);
             auto *v = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
-            if (!v || !v->hasGlobalStorage() || !a->getElementType().isConstQualified() || v->isWeak() ||
+            bool writable = !a->getElementType().isConstQualified();
+            if (!v || !v->hasGlobalStorage() || (writable && !units.globals) || v->isWeak() ||
+                a->getElementType().isVolatileQualified() || v->hasAttr<AliasAttr>() ||
                 v->getTLSKind() != VarDecl::TLS_None)
                 reject("mutable or external array");
             const VarDecl *owner = nullptr;
             auto *init = v->getAnyInitializer(owner);
-            if (!init || !owner || !owner->hasConstantInitialization())
+            if (!init && writable) {
+                owner = v->getActingDefinition();
+                if (!owner)
+                    owner = v->getDefinition();
+            }
+            if (!owner || owner->isWeak() || (init && !owner->hasConstantInitialization()))
                 reject("missing constant array definition");
-            auto *val = owner->evaluateValue();
-            if (!val || !val->isArray() || val->getArraySize() != n)
+            auto *val = init ? owner->evaluateValue() : nullptr;
+            if (init && (!val || !val->isArray() || val->getArraySize() != n))
                 reject("nonconstant array");
-            key = "@array:" + identity(owner->getLocation());
-            for (unsigned j = 0; j < n; ++j) {
+            auto &sm = ctx.getSourceManager();
+            key = std::string(writable ? "@global:" : "@array:") +
+                  sm.getBufferName(sm.getLocForStartOfFile(sm.getMainFileID())).str() + "#" +
+                  identity(owner->getLocation());
+            for (unsigned j = 0; init && j < n; ++j) {
                 auto &item = j < val->getArrayInitializedElts() ? val->getArrayInitializedElt(j)
                                                                 : val->getArrayFiller();
                 if (!item.isInt())
@@ -544,8 +570,7 @@ class Lower {
         if (c->getType()->isPointerType() && e->getType()->isPointerType() &&
             !c->getType()->getPointeeType().isAtLeastAsQualifiedAs(e->getType()->getPointeeType(),
                                                                    ctx) &&
-            !(readView && e->getType()->getPointeeType()->isVoidType() &&
-              e->getType()->getPointeeType().isConstQualified() &&
+            !(readView && e->getType()->getPointeeType().isConstQualified() &&
               !e->getType()->getPointeeType().isVolatileQualified()))
             reject("discarded pointer qualifier");
         switch (c->getCastKind()) {
@@ -563,8 +588,10 @@ class Lower {
                 scalar(e->getType());
                 return eval(e, effects);
             }
-            if (source->isVoidType() && target->isObjectType() && !target->isPointerType() &&
-                !target->isArrayType()) {
+            if ((source->isVoidType() ||
+                 (units.partial && source->isCharType() && !target->isCharType())) &&
+                target->isObjectType() && !target->isPointerType() && !target->isArrayType()) {
+                scalar(e->getType());
                 auto id = result(scalar(c->getType()), Op::view, eval(e, effects));
                 f.code.back().name = storageType(target);
                 if (units.partial && (target->isIntegerType() || target->isEnumeralType() ||
@@ -581,6 +608,11 @@ class Lower {
                  (target->isSignedIntegerType() && source->isUnsignedIntegerType() &&
                   ctx.hasSameUnqualifiedType(ctx.getCorrespondingUnsignedType(target), source))))
                 return eval(e, effects);
+            if (units.partial && target->isCharType() && source->isRecordType()) {
+                scalar(e->getType());
+                scalar(c->getType());
+                return eval(e, effects);
+            }
             if (!target->isCharType() || !source->isIntegerType() || source->isBooleanType())
                 reject("unsupported pointer view");
             scalar(source);
@@ -597,6 +629,23 @@ class Lower {
                 reject("pointer reinterpretation");
             return convert(eval(e, effects), scalar(c->getType()));
         case CK_LValueToRValue:
+            if (e->getType()->isFunctionPointerType()) {
+                auto *ref = dyn_cast<DeclRefExpr>(e->IgnoreParens());
+                auto *v = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+                if (v && v->hasExternalStorage() && v->getDeclContext()->isTranslationUnit() &&
+                    !v->getType().isVolatileQualified() && !v->getDefinition() && !v->isWeak()) {
+                    auto it = units.callbacks.find(v->getNameAsString());
+                    if (it != units.callbacks.end()) {
+                        auto *target = units.unique(it->second);
+                        if (&target->getASTContext() != &ctx ||
+                            !ctx.hasSameType(e->getType()->getPointeeType(), target->getType()))
+                            reject("incompatible callback binding");
+                        Id dst = add(scalar(c->getType()));
+                        f.code[emit(Op::function, dst)].name = units.request(target);
+                        return dst;
+                    }
+                }
+            }
             // This cast is consumed immediately by the read. It cannot be
             // stored or used to make the source writable.
             if (units.partial)
@@ -605,7 +654,6 @@ class Lower {
                     if (auto *view = dyn_cast<CastExpr>(u->getSubExpr()->IgnoreParens());
                         view && view->getCastKind() == CK_BitCast &&
                         view->getSubExpr()->getType()->isPointerType() &&
-                        view->getSubExpr()->getType()->getPointeeType()->isVoidType() &&
                         view->getSubExpr()->getType()->getPointeeType().isConstQualified())
                         return result(scalar(e->getType()), Op::load, castValue(view, false, true));
             return read(locate(e), e->getType());
@@ -638,11 +686,12 @@ class Lower {
         }
     }
     // A direct call receiving only integer inputs has no route back to a
-    // caller local in this subset. Global access and external functions
-    // are rejected when lowering all reachable callees.
+    // caller local in this subset. Mutable globals invalidate this shortcut.
     bool isolated(const Expr *e) const {
         if (!e->HasSideEffects(ctx))
             return true;
+        if (units.globals)
+            return false;
         auto *call = dyn_cast<CallExpr>(e->IgnoreParenImpCasts());
         if (!call || !call->getDirectCallee())
             return false;
@@ -774,8 +823,11 @@ class Lower {
                 return dst;
             }
             // Calls can mutate a referenced sibling subexpression.
-            if ((!isolated(lhs) && !rhs->isIntegerConstantExpr(ctx)) ||
-                (!isolated(rhs) && !lhs->isIntegerConstantExpr(ctx)))
+            auto constant = [&](const Expr *arg) {
+                return arg->isIntegerConstantExpr(ctx) ||
+                       isa<FloatingLiteral>(arg->IgnoreParenImpCasts());
+            };
+            if ((!isolated(lhs) && !constant(rhs)) || (!isolated(rhs) && !constant(lhs)))
                 reject("unspecified operand order");
             auto operand = [&](const Expr *arg, const Expr *other) {
                 if (b->isComparisonOp() && other->isIntegerConstantExpr(ctx) &&
@@ -1149,7 +1201,8 @@ class Lower {
             for (auto *decl : d->decls()) {
                 if (auto *vd = dyn_cast<VarDecl>(decl)) {
                     if (!(vd->isStaticLocal() && vd->getType()->isArrayType() &&
-                          vd->getType().isConstQualified() && vd->hasConstantInitialization()))
+                          (vd->getType().isConstQualified() || units.globals) &&
+                          (!vd->hasInit() || vd->hasConstantInitialization())))
                         declare(vd, false);
                 } else if (auto *td = dyn_cast<TypedefNameDecl>(decl)) {
                     if (td->getUnderlyingType()->isVariablyModifiedType())
@@ -1355,6 +1408,23 @@ static Units parse_units(const std::vector<std::string> &paths, const std::vecto
     auto pos = std::remove(options.begin(), options.end(), "--allocators");
     units.allocators = pos != options.end();
     options.erase(pos, options.end());
+    units.globals = std::find(options.begin(), options.end(), "--initial-globals") != options.end();
+    options.erase(std::remove_if(options.begin(), options.end(),
+                                 [&](const std::string &s) {
+                                     if (s.rfind("--callback=", 0) != 0)
+                                         return s == "--initial-globals";
+                                     auto sep = s.find('=', 11);
+                                     auto symbol = s.substr(11, sep - 11);
+                                     if (sep == std::string::npos || symbol.empty() ||
+                                         sep + 1 == s.size() ||
+                                         (units.allocators &&
+                                          (symbol == "xmlMalloc" || symbol == "xmlMallocAtomic" ||
+                                           symbol == "xmlFree" || symbol == "xmlRealloc")) ||
+                                         !units.callbacks.emplace(symbol, s.substr(sep + 1)).second)
+                                         reject("invalid callback binding");
+                                     return true;
+                                 }),
+                  options.end());
     auto args = checkedFlags(options);
     for (const auto &path : paths) {
         if (path.empty() || path[0] == '-' || path[0] == '@' || path.find('\0') != std::string::npos)
@@ -1394,6 +1464,10 @@ static Program lower_entry(Units &units, const std::string &entry) {
     p.abi = units.abi + (units.partial ? ":partial" : "");
     if (units.allocators)
         p.abi += ":default-library-allocators";
+    if (units.globals)
+        p.abi += ":initial-globals";
+    for (auto &[symbol, target] : units.callbacks)
+        p.abi += ":callback(" + symbol + "=" + target + ")";
     units.request(units.unique(entry));
     size_t inst = 0;
     while (!units.pending.empty()) {

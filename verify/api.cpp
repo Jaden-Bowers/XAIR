@@ -91,9 +91,12 @@ const char *operation(Op op) {
 Program bindObjects(Program p, const xv_config &cfg) {
     auto &f = p.functions.at(cfg.entry);
     require(!cfg.buffer_elements || cfg.heap_objects, "buffers require heap mode");
+    require(!cfg.owned_parameter || cfg.heap_objects, "ownership requires heap mode");
     if (cfg.heap_objects) {
         require(!cfg.distinct_objects && !cfg.alias_count, "use one pointer input model");
-        bind_heap(p, f, cfg.heap_objects, cfg.buffer_elements ? cfg.buffer_elements : 1);
+        Id owner = cfg.owned_parameter ? slot(f, cfg.owned_parameter) : none;
+        require(owner == none || (owner < f.params && f.slots.at(owner).pointer), "invalid owner");
+        bind_heap(p, f, cfg.heap_objects, cfg.buffer_elements ? cfg.buffer_elements : 1, owner);
     }
     require(!cfg.alias_count || (cfg.distinct_objects && cfg.aliases && cfg.alias_count <= f.params),
             "invalid alias configuration");
@@ -273,7 +276,16 @@ void Run::check() {
         require(!q.after && !q.invariant_count && q.target.value <= 1 &&
                     (q.target.comparison == XV_EQ || q.target.comparison == XV_NE),
                 "invalid memory effect query");
-        require(std::any_of(f.code.begin(), f.code.end(), [](auto &i) { return i.op == Op::choose; }),
+        require(std::any_of(f.code.begin(), f.code.end(), [](auto &i) { return i.op == Op::choose; }) ||
+                    (name != "$released" &&
+                     std::any_of(s.program.functions.begin(), s.program.functions.end(),
+                                 [](auto &entry) {
+                                     return std::any_of(entry.second.code.begin(),
+                                                        entry.second.code.end(), [](auto &i) {
+                                                            return i.op == Op::call &&
+                                                                   i.name.rfind("@global:", 0) == 0;
+                                                        });
+                                 })),
                 "no modeled caller storage");
         goal = {pc,
                 false,

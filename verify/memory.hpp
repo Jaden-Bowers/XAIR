@@ -77,7 +77,7 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
     };
     Id target = none;
     std::unordered_set<Id> watched;
-    std::unordered_set<Id> immutable, literals;
+    std::unordered_set<Id> initializedData, immutable, literals;
     std::map<Id, Id> originals;
     bool wrote = false;
     std::vector<std::pair<Id, bool>> bypass;
@@ -187,7 +187,11 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             guard(live.at(member));
             points.at(i.dst) = {member, generations.at(member)};
         } else if (i.op == Op::address) {
-            if (constantData(i.name) && immutable.insert(i.a).second) {
+            if (constantData(i.name) && initializedData.insert(i.a).second) {
+                if (i.name.rfind("@global:", 0) != 0)
+                    immutable.insert(i.a);
+                else if (goal.effect != Effect::none)
+                    watched.insert(i.a);
                 if (i.name.rfind("@literal:", 0) == 0)
                     literals.insert(i.a);
                 auto words = constantWords(i);

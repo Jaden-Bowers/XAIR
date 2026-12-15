@@ -57,7 +57,10 @@ struct Machine {
             storage({"", unsigned(op.imm), false, Id(words.size()), false, false, dst.type}, true);
         auto &c = deref(pointers.at(token));
         c.elements = std::move(words);
-        readonly.insert(c.id);
+        if (op.name.rfind("@global:", 0) != 0)
+            readonly.insert(c.id);
+        else if (r.goal.effect != Effect::none)
+            watched.insert(pointers.at(token).slot);
         if (op.name.rfind("@literal:", 0) == 0)
             literals.insert(c.id);
         constants[op.name] = token;
@@ -71,7 +74,7 @@ struct Machine {
         if (r.goal.effect == Effect::none)
             return;
         for (auto j : choice.args) {
-            if (r.goal.effect == Effect::released)
+            if (r.goal.effect == Effect::released && !choice.imm)
                 owned.insert(j);
             auto record = fn.records.find(j);
             if (record == fn.records.end())
@@ -88,6 +91,7 @@ struct Machine {
         if (r.goal.effect == Effect::changed)
             for (auto &[id, old] : before) {
                 auto &cell = frames.front().cells.at(id);
+                require(cell.live, "final contents of released storage");
                 if (!cell.type->pointer) {
                     hit |= cell.elements != old;
                     continue;
@@ -305,9 +309,11 @@ struct Machine {
     }
     Word allocation(const std::string &name, const std::vector<Word> &args) {
         auto old = (name == "@free" || name == "@realloc") ? args.at(0) : 0;
+        bool transferred = false;
         if (old) {
             auto &p = pointers.at(old);
-            if (name == "@free" && p.frame == 0 && !p.offset && owned.count(p.slot)) {
+            transferred = p.frame == 0 && !p.offset && p.function.empty() && owned.count(p.slot);
+            if (name == "@free" && transferred) {
                 deref(p).live = false;
                 auto &root = frames.front();
                 if (auto it = root.fn->records.find(p.slot); it != root.fn->records.end())
@@ -316,7 +322,11 @@ struct Machine {
                 released = true;
                 return 0;
             }
-            require(!p.offset && dynamic.count(deref(p).id), "not an allocation base");
+            auto &block = deref(p);
+            require(!p.offset && (dynamic.count(block.id) ||
+                                  (transferred && !frames.front().fn->records.count(p.slot) &&
+                                   !block.type->pointer && block.type->bits % 8 == 0)),
+                    "not an allocation base");
         }
         if (name == "@free") {
             if (old) {
@@ -349,10 +359,15 @@ struct Machine {
             auto &prior = deref(pointers.at(old));
             require(!members.count(prior.id), "realloc of live record fields");
             rawAccess.insert(cell.id);
-            auto n = std::min(prior.elements.size(), cell.elements.size());
-            std::copy_n(prior.elements.begin(), n, cell.elements.begin());
-            std::copy_n(prior.defined.begin(), n, cell.defined.begin());
+            auto width = stride(*prior.type);
+            auto n = std::min(prior.elements.size() * width, cell.elements.size());
+            for (size_t j = 0; j < n; ++j) {
+                auto shift = (j % width) * 8;
+                cell.elements[j] = (prior.elements[j / width] >> shift) & 255;
+                cell.defined[j] = (prior.defined[j / width] >> shift) & 255;
+            }
             prior.live = false;
+            released |= transferred;
         }
         if (name == "@dup" && args.at(0))
             builtin("@memcpy", {token, args.at(0), size});
@@ -543,6 +558,8 @@ struct Machine {
                     break;
                 }
                 auto id = op.args.at(selected - 1);
+                if (root && op.imm == 1)
+                    owned.insert(id);
                 auto &cell = f.cells.at(id);
                 require(cell.live, "expired input object");
                 put(ptr({frames.size() - 1, cell.id, id, 0, {}}));
@@ -553,6 +570,14 @@ struct Machine {
                 auto &block = deref(p);
                 require(!p.offset, "field outside object");
                 if (dynamic.count(p.object)) {
+                    // Promote a byte-filled block only when every byte has a
+                    // known zero value. Partial initialization stays opaque.
+                    if (rawAccess.count(p.object) &&
+                        std::all_of(block.defined.begin(), block.defined.end(),
+                                    [](Word m) { return m == 255; }) &&
+                        std::all_of(block.elements.begin(), block.elements.end(),
+                                    [](Word x) { return !x; }))
+                        rawAccess.erase(p.object);
                     require(!rawAccess.count(p.object) && op.imm && op.imm <= block.elements.size() &&
                                 views.count(p.object),
                             "unsupported allocated record layout");
@@ -608,8 +633,10 @@ struct Machine {
             case Op::call:
             case Op::indirect: {
                 auto name = op.op == Op::call ? op.name : pointers.at(get(op.a)).function;
+                if (op.op == Op::indirect)
+                    require(!name.empty() && name != r.s.fn.name, "unresolved or recursive callback");
                 if (op.op == Op::call && !name.empty() && name.front() == '@') {
-                    if (name.rfind("@literal:", 0) == 0 || name.rfind("@array:", 0) == 0) {
+                    if (constantData(name)) {
                         put(data(op, fn.slots.at(op.dst)));
                         break;
                     }
