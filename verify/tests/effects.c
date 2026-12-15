@@ -1,6 +1,91 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern unsigned external_count;
+unsigned uneven_paths(unsigned *p) {
+    if (!p) {
+        unsigned i = 0;
+        while (i < 5000)
+            ++i;
+    }
+    return p ? 42 : 0;
+}
+static void recursive_helper(unsigned n) {
+    if (n)
+        recursive_helper(n - 1);
+}
+void conditional_recursive(unsigned *p, unsigned n) {
+    if (n == 923)
+        *p = 42;
+    else
+        recursive_helper(n);
+}
+struct CountView {
+    unsigned value;
+};
+unsigned stored_read(const void *p) {
+    struct CountView *view = (struct CountView *)p;
+    return view->value;
+}
+void stored_write(const void *p) {
+    struct CountView *view = (struct CountView *)p;
+    view->value = 42;
+}
+unsigned typed_words(unsigned char *p) {
+    *(unsigned short *)p = 12;
+    p += 2;
+    *(unsigned short *)p = 42;
+    return *(unsigned short *)p;
+}
+unsigned misaligned_word(unsigned char *p) {
+    *(unsigned short *)p = 12;
+    p++;
+    return *(unsigned short *)p;
+}
+void cursor_copy(unsigned *dst, unsigned *src) {
+    *dst++ = *src++;
+}
+static unsigned visits = 40;
+static unsigned bump(void) {
+    visits++;
+    return visits;
+}
+unsigned state_steps(void) {
+    bump();
+    return bump();
+}
+unsigned external_steps(void) {
+    external_count++;
+    return external_count;
+}
+static unsigned identity(unsigned value) {
+    return value;
+}
+void ordered_store(unsigned *p) {
+    *p = identity(42);
+}
+unsigned ordered_add(unsigned n) {
+    n += identity(2);
+    return n;
+}
+static unsigned redirect(unsigned **p) {
+    *p = 0;
+    return 42;
+}
+void ambiguous_store(unsigned *p) {
+    *p = redirect(&p);
+}
+int separate_elements(unsigned *p) {
+    if (!p)
+        return 0;
+    return p == p + 1;
+}
+int all_present(unsigned *a, unsigned *b, unsigned *c, unsigned *d) {
+    if (a && b && c && d)
+        return 1;
+    return 0;
+}
+
 static unsigned shared[3] = {5, 40};
 static unsigned blank[2];
 unsigned reset_global(unsigned n) {

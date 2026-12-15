@@ -38,7 +38,7 @@ For embedding, link the in-tree CMake target XAIR::verify. Zero-initialize xv_co
 
 ## Caller memory at normal return
 
-See the [effects baseline](effects.md) and [follow-up benchmark](model-coverage.md) for the return queries and three effect queries.
+See the [effects baseline](effects.md), [memory model benchmark](model-coverage.md) and [evaluation order and heap benchmark](order-coverage.md) for the return queries and three effect queries.
 
 ```sh
 v=build/verify/xair_check
@@ -59,12 +59,20 @@ By default `$released` assumes input pool roots are individually freeable alloca
 
 The importer preserves ordinary string literals and up to 4,096 elements of a constant-initialized, nonvolatile, read-only integer array with a visible definition. Missing definitions, pointer tables and writes into immutable data remain unsupported. Ambiguous comparisons of separately emitted string literals can stop replay.
 
-Use `--initial-globals` only when mutable integer arrays start at their constant initializer or static zero state. Each execution shares one array per declaration across calls. A later execution starts fresh. Writes can contribute to `$written` and `$changed`. Prior invocations, thread-local storage and arbitrary external state are outside this contract.
+Use `--initial-globals` only when integer globals and static locals start at their constant initializer or static zero state. Each execution shares one cell or array per declaration across calls. A later execution starts fresh. Writes can contribute to `$written` and `$changed`. Prior invocations, thread-local storage and arbitrary external state are outside this contract.
+
+For a single C translation unit, `--state=external_count=41` gives an externally declared integer without a definition an initial bit pattern. Supply unsigned decimal bits within the declared width. Writes update the same storage in subsequent calls. Use one flag per symbol. An unresolved external has no implicit zero binding. Like other source flags, these options are fixed when a snapshot is lifted.
+
+Use `--partial --typed-buffers` when a byte pointer actually denotes aligned scalar storage. One unambiguous direct cast determines the element type for the entry heap. The buffer length counts elements of the recovered type, and compatible parameters can share a pool. This assumption changes the input domain. It does not guarantee non-null pointers. To constrain an individual selector, use `--input p.ref 1 2` with `--heap 2`. The separate `xair_graph source-nonnull` experiment uses two objects per type, eight elements each, and excludes null for every direct pointer parameter. Links inside objects remain nullable.
+
+In partial mode a stored conversion from const void pointer to a typed pointer retains a read-only restriction through offsets and record fields. Writes or releases through that view stop replay. The verifier can group non-null choices until object identity matters. If a call graph exceeds expansion limits, a second pass can search the entry with calls blocked. Only a replayed positive witness can be accepted from that fallback.
 
 Use `--callback=visit_value=set_value` to bind a stable external function-pointer variable to a unique, signature-compatible definition in the same translation unit. The verifier executes the target body and observes its memory effects. Missing or incompatible targets leave the affected paths unresolved. Both options are source flags stored during lifting. Select ownership when opening the source or snapshot.
 
 ```sh
 "$v" verify/tests/effects.c global_steps '$return' '$result' eq 42 --initial-globals
+"$v" verify/tests/effects.c external_steps '$return' '$result' eq 42 --state=external_count=41
+"$v" verify/tests/effects.c typed_words '$return' '$result' eq 42 --partial --typed-buffers --heap 1 --buffer 2
 "$v" verify/tests/effects.c callback_write '$exit' '$changed' eq 1 --heap 1 --callback=visit_value=set_value
 "$v" verify/tests/effects.c release_alias '$exit' '$released' eq 1 --heap 2 --owned p --partial
 ```

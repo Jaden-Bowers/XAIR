@@ -90,7 +90,8 @@ struct Run {
     }
     void check();
 };
-bool replay(Run &, const std::vector<Word> &);
+struct ProbeLimit : std::exception {};
+bool replay(Run &, const std::vector<Word> &, Word slice = 0);
 Answer scalar(const Function &, const Goal &, unsigned timeout_ms);
 std::string digest(const std::string &);
 } // namespace xv

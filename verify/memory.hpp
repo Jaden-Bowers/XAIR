@@ -5,6 +5,7 @@
 namespace xv {
 struct NeedChoice {
     Id selector;
+    bool nullOnly = false;
 };
 struct NeedBranch {
     Id pc;
@@ -20,6 +21,7 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
         Id object = none, generation = 0, index = 0, dynamic = none;
         bool null = false;
         Id selector = none;
+        bool readOnly = false;
     };
     auto slots = f.slots;
     std::vector<Address> points(slots.size());
@@ -54,11 +56,16 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             v.push_back(temp(s));
         return v[index];
     };
-    auto address = [&](Id id, bool nullable = false) {
+    auto address = [&](Id id, bool nullable = false, bool nullOnly = false) {
         guard(slots.at(id).pointer && live.at(id));
         auto p = points.at(id);
-        if (p.selector != none)
-            throw NeedChoice{p.selector};
+        if (p.selector != none) {
+            // Heap roots have entry lifetime. A null test need not select
+            // an identity until the program actually accesses the object.
+            if (nullOnly && goal.inputs.at(p.selector).lo)
+                return p;
+            throw NeedChoice{p.selector, nullOnly};
+        }
         if (nullable && p.null)
             return p;
         guard(p.object != none && live.at(p.object) && generations.at(p.object) == p.generation);
@@ -82,9 +89,10 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
     bool wrote = false;
     std::vector<std::pair<Id, bool>> bypass;
     auto pointerTest = [&]() {
-        auto p = address(goal.test.slot, true);
+        auto p = address(goal.test.slot, true, goal.test.value == 0);
         auto flag = temp({"", 1});
-        bool equal = p.null ? goal.test.value == 0 : Word(p.object) + 1 == goal.test.value;
+        bool equal = p.null ? goal.test.value == 0
+                            : goal.test.value != 0 && Word(p.object) + 1 == goal.test.value;
         emit(Op::constant, flag, none, none, equal);
         goal.test = {flag, goal.test.cmp, 1};
     };
@@ -127,7 +135,7 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
         } else if (i.op == Op::branch) {
             guard(!slots.at(i.a).fp);
             if (slots.at(i.a).pointer) {
-                if (address(i.a, true).null)
+                if (address(i.a, true, true).null)
                     next = i.alt;
             } else {
                 guard(live.at(i.a));
@@ -158,15 +166,16 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             points[i.dst] = {};
             points[i.dst].null = true;
         } else if ((i.op == Op::eq || i.op == Op::ne || i.op == Op::lnot) && slots.at(i.a).pointer) {
-            auto a = address(i.a, true);
+            auto a = address(i.a, true, i.op == Op::lnot || points.at(i.b).null);
             bool result = a.null;
             if (i.op != Op::lnot) {
-                auto b = address(i.b, true);
+                auto b = address(i.b, true, a.null);
                 guard(a.object == b.object || !literals.count(a.object) || !literals.count(b.object));
                 guard(a.null || b.null ||
+                      (a.object == b.object && a.dynamic == none && b.dynamic == none) ||
                       (!a.index && !b.index && a.dynamic == none && b.dynamic == none &&
                        f.records.count(a.object) == f.records.count(b.object)));
-                bool equal = a.null ? b.null : !b.null && a.object == b.object;
+                bool equal = a.null ? b.null : !b.null && a.object == b.object && a.index == b.index;
                 result = equal == (i.op == Op::eq);
             }
             guard(!slots.at(i.dst).pointer && slots.at(i.dst).count == 1 && live.at(i.dst));
@@ -176,9 +185,10 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
         } else if (i.op == Op::view) {
             auto p = address(i.a, true);
             guard(p.null || compatibleView(slots.at(p.object), i.name));
+            p.readOnly |= i.imm != 0;
             points.at(i.dst) = p;
         } else if (i.op == Op::ret && i.a != none && slots.at(i.a).pointer) {
-            address(i.a, true);
+            address(i.a, true, true);
             emit(Op::ret);
         } else if (i.op == Op::field) {
             auto p = address(i.a);
@@ -186,6 +196,7 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             auto member = f.records.at(p.object).at(i.name);
             guard(live.at(member));
             points.at(i.dst) = {member, generations.at(member)};
+            points.at(i.dst).readOnly = p.readOnly;
         } else if (i.op == Op::address) {
             if (constantData(i.name) && initializedData.insert(i.a).second) {
                 if (i.name.rfind("@global:", 0) != 0)
@@ -203,10 +214,13 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
         } else if (i.op == Op::offset) {
             auto p = address(i.a);
             auto &s = slots.at(p.object);
+            auto width = (s.bits + 7) / 8;
             guard(live.at(i.dst) && slots.at(i.dst).pointer && p.dynamic == none &&
-                  i.imm == (s.bits + 7) / 8);
+                  (i.imm == width || (i.imm == 1 && constants.at(i.b))));
             if (constants.at(i.b)) {
-                auto index = number(*constants[i.b], slots.at(i.b)) + p.index;
+                auto delta = number(*constants[i.b], slots.at(i.b)) * i.imm;
+                guard(delta % width == 0);
+                auto index = delta / width + p.index;
                 guard(index >= 0 && index <= s.count);
                 p.index = Id(index);
             } else {
@@ -216,13 +230,13 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             }
             points.at(i.dst) = p;
         } else if (i.op == Op::copy && slots.at(i.dst).pointer) {
-            guard(live.at(i.dst));
-            points.at(i.dst) = address(i.a, true);
+            guard(live.at(i.dst) && live.at(i.a));
+            points.at(i.dst) = points.at(i.a).selector != none ? points.at(i.a) : address(i.a, true);
         } else if (i.op == Op::load || i.op == Op::store) {
             auto p = address(i.a);
             guard(!f.records.count(p.object));
             bool load = i.op == Op::load;
-            guard(load || !immutable.count(p.object));
+            guard(load || (!p.readOnly && !immutable.count(p.object)));
             auto &s = slots.at(p.object);
             Id val = load ? i.dst : i.b;
             auto &t = slots.at(val);
@@ -244,7 +258,9 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
                   live.at(val));
             if (t.pointer) {
                 guard(!p.index && p.dynamic == none && s.count == 1);
-                points.at(load ? val : p.object) = address(load ? p.object : val, true);
+                auto src = load ? p.object : val;
+                points.at(load ? val : p.object) =
+                    points.at(src).selector != none ? points.at(src) : address(src, true);
             } else {
                 invalidate(load ? val : p.object);
                 auto transfer = [&](Id index) {

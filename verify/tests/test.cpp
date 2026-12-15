@@ -39,10 +39,11 @@ int main(int argc, char **argv) {
         cfg.heap_objects = heap;
         cfg.buffer_elements = buffer;
         cfg.owned_parameter = owned;
-        const char *flags[] = {"--partial", "--initial-globals", "--callback=visit_value=set_value"};
+        const char *flags[] = {"--partial", "--initial-globals", "--callback=visit_value=set_value",
+                               "--state=external_count=41", "--typed-buffers"};
         if (partial || bindings) {
             cfg.flags = flags;
-            cfg.flag_count = bindings ? 3 : 1;
+            cfg.flag_count = bindings ? 5 : 1;
         }
         cfg.graph_json = graph;
         cfg.cache_dir = persist ? cache.c_str() : nullptr;
@@ -583,13 +584,72 @@ int main(int argc, char **argv) {
     {
         xv::Store db(savedEffects.string(), true);
         db.lift(effects.string(),
-                {"--partial", "--allocators", "--initial-globals", "--callback=visit_value=set_value"});
+                {"--partial", "--allocators", "--initial-globals", "--callback=visit_value=set_value",
+                 "--state=external_count=41", "--typed-buffers"});
     }
     for (bool graph : {false, true}) {
         auto source = graph ? savedEffects : effects;
         auto modeled = [&](const char *entry, unsigned heap = 0, const char *owner = nullptr) {
             open(entry, false, graph, source, false, heap, 0, false, owner, !graph);
         };
+        for (auto name : {"state_steps", "external_steps", "ordered_add"}) {
+            modeled(name);
+            check(XV_REACHABLE);
+        }
+        for (auto name : {"typed_words", "misaligned_word"}) {
+            open(name, false, graph, source, false, 1, 2, false, nullptr, !graph);
+            uint64_t words[] = {1, 0, 0};
+            q.witness = words;
+            q.witness_count = 3;
+            if (std::string(name) == "typed_words")
+                check(XV_REACHABLE, XV_ACCEPTED);
+            else
+                check(XV_UNKNOWN, XV_INCOMPLETE);
+        }
+        modeled("cursor_copy", 2);
+        q.target = {"$exit", "$changed", XV_EQ, 1};
+        uint64_t pair[] = {1, 2, 0, 42};
+        q.witness = pair;
+        q.witness_count = 4;
+        check(XV_REACHABLE, XV_ACCEPTED);
+        pair[1] = 1;
+        check(XV_UNKNOWN, XV_REJECTED);
+        uint64_t countView[] = {1, 42};
+        modeled("stored_read", 1);
+        q.witness = countView;
+        q.witness_count = 2;
+        check(XV_REACHABLE, XV_ACCEPTED);
+        modeled("stored_write", 1);
+        q.target = {"$exit", "$written", XV_EQ, 1};
+        q.witness = countView;
+        q.witness_count = 2;
+        check(XV_UNKNOWN, XV_INCOMPLETE);
+        modeled("ordered_store", 2);
+        q.target = {"$exit", "$changed", XV_EQ, 1};
+        q.max_cases = 32;
+        check(XV_REACHABLE);
+        modeled("conditional_recursive", 1);
+        q.target = {"$exit", "$written", XV_EQ, 1};
+        auto recursiveProof = check(XV_REACHABLE);
+        assert(recursiveProof.witness[1] == 923);
+        xv_range fixedN{"n", 9, 9};
+        q.ranges = &fixedN;
+        q.range_count = 1;
+        check(XV_UNKNOWN);
+        modeled("uneven_paths", 1);
+        q.max_steps = 4096;
+        q.max_cases = 16;
+        auto fast = check(XV_REACHABLE);
+        assert(fast.witness[0] == 1 && fast.steps <= q.max_steps && fast.cases <= q.max_cases);
+        modeled("ambiguous_store", 2);
+        q.target = {"$exit", "$changed", XV_EQ, 1};
+        check(XV_UNKNOWN);
+        modeled("separate_elements", 2);
+        q.target = {"#7", "$result", XV_EQ, 1};
+        check(XV_UNREACHABLE);
+        modeled("all_present", 16);
+        q.target = {"#17", "$result", XV_EQ, 0};
+        check(XV_UNREACHABLE);
         modeled("reset_global");
         check(XV_UNREACHABLE);
         modeled("global_steps");

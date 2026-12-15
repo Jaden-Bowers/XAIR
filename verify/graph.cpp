@@ -32,8 +32,9 @@ int main(int argc, char **argv) try {
             "bench-changed|bench-written|bench-released "
             "snapshot baseline.tsv | "
             "source file [flags...] | source-objects file [flags...] | source-heap file [--partial] "
-            "[flags...] | source-buffer file [--partial] [flags...]");
+            "[flags...] | source-buffer file [--partial] [flags...] | source-nonnull file [flags...]");
     const char *path = argv[2];
+    const bool nonnull = string(argv[1]) == "source-nonnull";
     const bool effects = string(argv[1]) == "bench-changed" || string(argv[1]) == "bench-written" ||
                          string(argv[1]) == "bench-released";
     auto measure = [&](const string &id, const xv::LoadEntry &load) {
@@ -46,6 +47,10 @@ int main(int argc, char **argv) try {
             cfg.heap_objects = 2;
         if (effects)
             cfg.heap_objects = 2;
+        if (nonnull) {
+            cfg.heap_objects = 2;
+            cfg.buffer_elements = 8;
+        }
         if (effects || string(argv[1]) == "source-buffer" || string(argv[1]) == "bench-buffer")
             cfg.buffer_elements = 4;
         unique_ptr<xair_verify_session> session;
@@ -66,6 +71,14 @@ int main(int argc, char **argv) try {
                     continue;
                 pc = "#" + to_string(pos);
                 xv_request q{};
+                vector<xv_range> ranges;
+                if (nonnull) {
+                    for (auto &op : fn.code)
+                        if (op.op == xv::Op::choose && fn.slots.at(op.a).name.find('[') == string::npos)
+                            ranges.push_back({fn.slots.at(op.a).name.c_str(), 1, op.args.size()});
+                    q.ranges = ranges.data();
+                    q.range_count = ranges.size();
+                }
                 q.target = {pc.c_str(), "$result", XV_EQ, 0};
                 if (effects) {
                     pc = string(argv[1]) == "bench-changed"    ? "$changed"
@@ -118,7 +131,7 @@ int main(int argc, char **argv) try {
             if (unit == filesystem::path(path).stem().string() && status == "skip")
                 measure(id, [&](const string &entry) { return xv::from_json(path, entry); });
         }
-    } else if (string(argv[1]) == "source" || string(argv[1]) == "source-objects" ||
+    } else if (nonnull || string(argv[1]) == "source" || string(argv[1]) == "source-objects" ||
                string(argv[1]) == "source-heap" || string(argv[1]) == "source-buffer")
         xv::each_source(path, vector<string>(argv + 3, argv + argc), measure);
     else if ((string(argv[1]) == "bench" || string(argv[1]) == "bench-heap" ||

@@ -1,6 +1,7 @@
 // Lower the supported sequential source subset directly from Clang's typed
 // AST. Do not infer an operation from its spelling or silently skip effects.
 #include "ir.hpp"
+#include <charconv>
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Attr.h>
 #include <clang/AST/DeclCXX.h>
@@ -33,6 +34,8 @@ struct Units {
     bool partial = false;
     bool allocators = false;
     bool globals = false;
+    bool typedBuffers = false;
+    std::map<std::string, Word> states;
     std::map<std::string, std::string> callbacks;
     std::vector<std::unique_ptr<ASTUnit>> trees;
     std::map<std::string, std::vector<const FunctionDecl *>> definitions;
@@ -206,8 +209,13 @@ class Lower {
         e = e->IgnoreParens();
         if (!e->getType()->isRecordType() && !e->getType()->isArrayType())
             scalar(e->getType());
-        if (auto *r = dyn_cast<DeclRefExpr>(e))
+        if (auto *r = dyn_cast<DeclRefExpr>(e)) {
+            auto *v = dyn_cast<VarDecl>(r->getDecl());
+            if (v && v->hasGlobalStorage() && v->getType()->isIntegerType() &&
+                (units.globals || units.states.count(v->getNameAsString())))
+                return {none, scalarAddress(v)};
             return {local(r), none};
+        }
         if (auto *m = dyn_cast<MemberExpr>(e)) {
             std::string key, path;
             while (true) {
@@ -331,16 +339,85 @@ class Lower {
             reject("unsupported binary expression");
         }
     }
+    // A C callee cannot change a caller's automatic scalar whose address
+    // never escapes. Inspect the entire body, including later loop iterations.
+    std::set<const ValueDecl *> addressed;
+    void collectAddresses(const Stmt *s) {
+        if (!s)
+            return;
+        Depth guard(depth);
+        if (auto *u = dyn_cast<UnaryOperator>(s); u && u->getOpcode() == UO_AddrOf)
+            if (auto *r = dyn_cast<DeclRefExpr>(u->getSubExpr()->IgnoreParenImpCasts()))
+                addressed.insert(r->getDecl());
+        for (auto *child : s->children())
+            collectAddresses(child);
+    }
+    bool stable(const Expr *e) const {
+        if (e->HasSideEffects(ctx))
+            return false;
+        e = e->IgnoreParenImpCasts();
+        if (isa<IntegerLiteral, FloatingLiteral, CharacterLiteral, clang::StringLiteral>(e))
+            return true;
+        if (auto *r = dyn_cast<DeclRefExpr>(e)) {
+            auto *v = dyn_cast<VarDecl>(r->getDecl());
+            return isa<EnumConstantDecl>(r->getDecl()) ||
+                   (v && v->hasLocalStorage() && v->getType()->isScalarType() &&
+                    !ctx.getLangOpts().CPlusPlus && !addressed.count(v));
+        }
+        return false;
+    }
+    bool stablePlace(const Expr *lhs) const {
+        lhs = lhs->IgnoreParens();
+        if (auto *u = dyn_cast<UnaryOperator>(lhs))
+            return u->getOpcode() == UO_Deref && stable(u->getSubExpr());
+        if (auto *m = dyn_cast<MemberExpr>(lhs))
+            return m->isArrow() && stable(m->getBase());
+        if (auto *s = dyn_cast<ArraySubscriptExpr>(lhs))
+            return stable(s->getBase()) && stable(s->getIdx());
+        return false;
+    }
     Id mutate(const BinaryOperator *e) {
         auto *lhs = e->getLHS();
+        auto *rhs = e->getRHS();
+        // Post-increment advances a private cursor. Keep the old pointer
+        // for the memory access, even if both cursors point at the same data.
+        auto cursor = [&](const Expr *expr) -> const UnaryOperator * {
+            auto *load = dyn_cast<UnaryOperator>(expr->IgnoreParenImpCasts());
+            if (!load || load->getOpcode() != UO_Deref)
+                return nullptr;
+            auto *inc = dyn_cast<UnaryOperator>(load->getSubExpr()->IgnoreParens());
+            if (!inc || inc->getOpcode() != UO_PostInc ||
+                !isa<DeclRefExpr>(inc->getSubExpr()->IgnoreParens()) || !stable(inc->getSubExpr()))
+                return nullptr;
+            return inc;
+        };
+        if (auto *out = cursor(lhs); out && e->getOpcode() == BO_Assign &&
+                                     !lhs->getType().isConstQualified() &&
+                                     lhs->getType()->isIntegerType()) {
+            auto *in = cursor(rhs);
+            auto *dest = cast<DeclRefExpr>(out->getSubExpr()->IgnoreParens())->getDecl();
+            if (in && cast<DeclRefExpr>(in->getSubExpr()->IgnoreParens())->getDecl() == dest)
+                reject("unsequenced cursor changes");
+            if ((in && rhs->IgnoreParenImpCasts()->getType()->isIntegerType()) ||
+                (stable(rhs) && rhs->IgnoreParenImpCasts()->getType()->isIntegerType())) {
+                auto ptr = adjust(out);
+                auto v = in ? result(scalar(rhs->IgnoreParenImpCasts()->getType()), Op::load, adjust(in))
+                            : eval(rhs);
+                v = convert(v, scalar(lhs->getType()));
+                assign({none, ptr}, v);
+                return v;
+            }
+        }
         if (lhs->HasSideEffects(ctx) || lhs->getType().isConstQualified())
             reject("effectful or const destination");
-        if (e->getRHS()->HasSideEffects(ctx) && !isa<DeclRefExpr>(lhs->IgnoreParens()))
+        bool called = isa<CallExpr>(rhs->IgnoreParenImpCasts());
+        if (rhs->HasSideEffects(ctx) && !isa<DeclRefExpr>(lhs->IgnoreParens()) &&
+            !(called && stablePlace(lhs)))
             reject("unspecified assignment order");
         Place p = locate(lhs);
         Id v = eval(e->getRHS());
         if (auto *ca = dyn_cast<CompoundAssignOperator>(e)) {
-            if (e->getRHS()->HasSideEffects(ctx))
+            if (rhs->HasSideEffects(ctx) && !(called && stable(lhs)))
                 reject("unsupported compound assignment");
             if (lhs->getType()->isPointerType()) {
                 if (e->getOpcode() != BO_AddAssign)
@@ -382,6 +459,54 @@ class Lower {
             convert(result(calc, e->isIncrementOp() ? Op::add : Op::sub, promoted, one), scalar(t));
         assign(p, updated);
         return e->isPostfix() ? old : updated;
+    }
+    Id scalarAddress(const VarDecl *v) {
+        auto type = v->getType();
+        auto elem = scalar(type);
+        if (elem.bits < 8 || v->isWeak() || v->getTLSKind() != VarDecl::TLS_None ||
+            v->hasAttr<AliasAttr>() || v->hasAttr<AsmLabelAttr>())
+            reject("unsupported global scalar");
+        Word value = 0;
+        const VarDecl *owner = nullptr;
+        auto *init = v->getAnyInitializer(owner);
+        if (!init) {
+            owner = v->getActingDefinition();
+            if (!owner)
+                owner = v->getDefinition();
+        }
+        auto name = v->getNameAsString();
+        auto binding = units.states.find(name);
+        auto &sm = ctx.getSourceManager();
+        std::string key = type.isConstQualified() ? "@array:" : "@global:";
+        if (v->hasExternalFormalLinkage() && v->getDeclContext()->isTranslationUnit() &&
+            !ctx.getLangOpts().CPlusPlus)
+            key += "symbol#" + name;
+        else
+            key += sm.getBufferName(sm.getLocForStartOfFile(sm.getMainFileID())).str() + "#scalar#" +
+                   std::to_string(v->getCanonicalDecl()->getLocation().getRawEncoding());
+        if (binding != units.states.end()) {
+            if (owner || !v->hasExternalStorage() || !v->getDeclContext()->isTranslationUnit() ||
+                ctx.getLangOpts().CPlusPlus ||
+                (elem.bits < 64 && binding->second >= (Word(1) << elem.bits)))
+                reject("invalid external state " + name);
+            value = binding->second;
+        } else {
+            if (!units.globals || !owner || owner->isWeak() ||
+                (init && !owner->hasConstantInitialization()))
+                reject("missing global scalar definition " + name);
+            if (init) {
+                auto *val = owner->evaluateValue();
+                if (!val || !val->isInt())
+                    reject("nonconstant scalar initializer");
+                value = val->getInt().extOrTrunc(elem.bits).getZExtValue();
+            }
+        }
+        key += ':';
+        for (unsigned k = 0; k < elem.bits; k += 4)
+            key += "0123456789abcdef"[(value >> k) & 15];
+        auto id = result(scalar(ctx.getPointerType(type)), Op::call, none, none, elem.bits);
+        f.code.back().name = std::move(key);
+        return id;
     }
     Id dataAddress(const Expr *expr, QualType pointer) {
         auto *a = ctx.getAsConstantArrayType(expr->getType());
@@ -476,7 +601,10 @@ class Lower {
             // In C the callee expression and even a single argument
             // may be evaluated in either order. The argument can replace
             // a callback in its slot before the indirect call consumes it.
-            if ((!direct || e->getNumArgs() > 1) && arg->HasSideEffects(ctx))
+            if ((!direct || e->getNumArgs() > 1) && arg->HasSideEffects(ctx) &&
+                !(direct && isa<CallExpr>(arg->IgnoreParenImpCasts()) &&
+                  std::all_of(e->arg_begin(), e->arg_end(),
+                              [&](const Expr *other) { return other == arg || stable(other); })))
                 reject("unspecified argument order");
             args.push_back(eval(arg));
         }
@@ -567,12 +695,20 @@ class Lower {
         const Expr *e = c->getSubExpr();
         if (c->getType()->isVariablyModifiedType())
             reject("evaluated cast bound");
+        bool restrictedView = false;
         if (c->getType()->isPointerType() && e->getType()->isPointerType() &&
             !c->getType()->getPointeeType().isAtLeastAsQualifiedAs(e->getType()->getPointeeType(),
                                                                    ctx) &&
             !(readView && e->getType()->getPointeeType().isConstQualified() &&
-              !e->getType()->getPointeeType().isVolatileQualified()))
-            reject("discarded pointer qualifier");
+              !e->getType()->getPointeeType().isVolatileQualified())) {
+            auto src = e->getType()->getPointeeType();
+            auto dst = c->getType()->getPointeeType();
+            if (!units.partial || c->getCastKind() != CK_BitCast || !src->isVoidType() ||
+                !src.isConstQualified() || src.isVolatileQualified() || src.hasAddressSpace() ||
+                !dst->isObjectType() || dst->isPointerType() || dst->isArrayType())
+                reject("discarded pointer qualifier");
+            restrictedView = true;
+        }
         switch (c->getCastKind()) {
         case CK_BitCast: {
             if (!c->getType()->isPointerType() || !e->getType()->isPointerType())
@@ -593,6 +729,7 @@ class Lower {
                 target->isObjectType() && !target->isPointerType() && !target->isArrayType()) {
                 scalar(e->getType());
                 auto id = result(scalar(c->getType()), Op::view, eval(e, effects));
+                f.code.back().imm = restrictedView;
                 f.code.back().name = storageType(target);
                 if (units.partial && (target->isIntegerType() || target->isEnumeralType() ||
                                       target->isRealFloatingType())) {
@@ -690,7 +827,7 @@ class Lower {
     bool isolated(const Expr *e) const {
         if (!e->HasSideEffects(ctx))
             return true;
-        if (units.globals)
+        if (units.globals || !units.states.empty())
             return false;
         auto *call = dyn_cast<CallExpr>(e->IgnoreParenImpCasts());
         if (!call || !call->getDirectCallee())
@@ -827,7 +964,11 @@ class Lower {
                 return arg->isIntegerConstantExpr(ctx) ||
                        isa<FloatingLiteral>(arg->IgnoreParenImpCasts());
             };
-            if ((!isolated(lhs) && !constant(rhs)) || (!isolated(rhs) && !constant(lhs)))
+            auto independent = [&](const Expr *a, const Expr *b) {
+                return isolated(a) || constant(b) ||
+                       (isa<CallExpr>(a->IgnoreParenImpCasts()) && stable(b));
+            };
+            if (!independent(lhs, rhs) || !independent(rhs, lhs))
                 reject("unspecified operand order");
             auto operand = [&](const Expr *arg, const Expr *other) {
                 if (b->isComparisonOp() && other->isIntegerConstantExpr(ctx) &&
@@ -1200,7 +1341,9 @@ class Lower {
         if (auto *d = dyn_cast<DeclStmt>(s)) {
             for (auto *decl : d->decls()) {
                 if (auto *vd = dyn_cast<VarDecl>(decl)) {
-                    if (!(vd->isStaticLocal() && vd->getType()->isArrayType() &&
+                    if (!(vd->isStaticLocal() &&
+                          (vd->getType()->isArrayType() ||
+                           (units.globals && vd->getType()->isIntegerType())) &&
                           (vd->getType().isConstQualified() || units.globals) &&
                           (!vd->hasInit() || vd->hasConstantInitialization())))
                         declare(vd, false);
@@ -1285,6 +1428,7 @@ class Lower {
         for (auto *p : fd->parameters())
             declare(p, true);
         f.params = fd->getNumParams();
+        collectAddresses(fd->getBody());
         statement(fd->getBody());
         for (auto *p : fd->parameters()) {
             auto type = p->getType();
@@ -1409,8 +1553,25 @@ static Units parse_units(const std::vector<std::string> &paths, const std::vecto
     units.allocators = pos != options.end();
     options.erase(pos, options.end());
     units.globals = std::find(options.begin(), options.end(), "--initial-globals") != options.end();
+    auto typed = std::remove(options.begin(), options.end(), "--typed-buffers");
+    units.typedBuffers = typed != options.end();
+    options.erase(typed, options.end());
+    if (units.typedBuffers && !units.partial)
+        reject("typed buffers require partial lifting");
     options.erase(std::remove_if(options.begin(), options.end(),
                                  [&](const std::string &s) {
+                                     if (s.rfind("--state=", 0) == 0) {
+                                         auto sep = s.find('=', 8);
+                                         if (sep == std::string::npos || sep == 8 || paths.size() != 1)
+                                             reject("external state needs one source and NAME=VALUE");
+                                         Word value = 0;
+                                         auto end = s.data() + s.size();
+                                         auto parsed = std::from_chars(s.data() + sep + 1, end, value);
+                                         if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                                             !units.states.emplace(s.substr(8, sep - 8), value).second)
+                                             reject("invalid external state");
+                                         return true;
+                                     }
                                      if (s.rfind("--callback=", 0) != 0)
                                          return s == "--initial-globals";
                                      auto sep = s.find('=', 11);
@@ -1466,6 +1627,10 @@ static Program lower_entry(Units &units, const std::string &entry) {
         p.abi += ":default-library-allocators";
     if (units.globals)
         p.abi += ":initial-globals";
+    if (units.typedBuffers)
+        p.abi += ":typed-buffers";
+    for (auto &[symbol, value] : units.states)
+        p.abi += ":state(" + symbol + "=" + std::to_string(value) + ")";
     for (auto &[symbol, target] : units.callbacks)
         p.abi += ":callback(" + symbol + "=" + target + ")";
     units.request(units.unique(entry));

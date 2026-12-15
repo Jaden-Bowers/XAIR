@@ -22,6 +22,7 @@ struct Expand {
     Function out;
     std::set<const Function *> active;
     std::map<std::string, Id> dataSlots{};
+    bool entryOnly = false;
 
     unsigned remaining() const {
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
@@ -108,7 +109,8 @@ struct Expand {
                 i.op = Op::address;
                 i.a = it->second;
                 i.name = src.name;
-            } else if (i.op == Op::call && !src.name.empty() && src.name.front() == '@') {
+            } else if (i.op == Op::call &&
+                       (entryOnly || (!src.name.empty() && src.name.front() == '@'))) {
                 i.op = Op::unsupported;
             } else if (i.op == Op::call) {
                 auto &original = program.functions.at(src.name);
@@ -191,7 +193,22 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
         check(goal.pc < f.code.size() && goal.test.slot < f.slots.size() && goal.inputs.size() <= 1024);
         Expand e{program, goal, Clock::now() + std::chrono::milliseconds(timeout_ms), {}, {}};
         e.out.params = f.params;
-        e.out.entry = e.body(f);
+        try {
+            e.out.entry = e.body(f);
+        } catch (const std::runtime_error &) {
+            // A large or recursive closure may be irrelevant to the witness.
+            // Retry the entry with calls as traps, never as no-ops.
+            e.remaining();
+            if (std::none_of(f.code.begin(), f.code.end(), [](auto &op) { return op.op == Op::choose; }))
+                throw;
+            e.out = {};
+            e.active.clear();
+            e.dataSlots.clear();
+            e.goal = goal;
+            e.entryOnly = true;
+            e.out.params = f.params;
+            e.out.entry = e.body(f);
+        }
         if (std::any_of(e.out.slots.begin(), e.out.slots.end(),
                         [](auto &s) { return s.pointer || s.count > 1; })) {
             // Partition only selectors observed along this path. Scalar
@@ -222,6 +239,15 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
                 } catch (NeedChoice choice) {
                     auto &r = g.inputs.at(choice.selector);
                     check(r.lo < r.hi && r.hi <= 16);
+                    if (choice.nullOnly) {
+                        check(!r.lo);
+                        auto nullCase = g;
+                        nullCase.inputs[choice.selector].hi = 0;
+                        r.lo = 1;
+                        pending.push_back({std::move(g), path});
+                        pending.push_back({std::move(nullCase), std::move(path)});
+                        continue;
+                    }
                     for (Word k = r.lo; k <= r.hi; ++k) {
                         auto child = g;
                         child.inputs[choice.selector] = {choice.selector, k, k};
@@ -237,7 +263,7 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
                     incomplete = true;
                 }
             }
-            if (incomplete || !proved)
+            if (e.entryOnly || incomplete || !proved)
                 return {Answer::unknown, "incomplete heap partition", {}, {}};
             return {Answer::excluded,
                     "checked finite heap partitions",

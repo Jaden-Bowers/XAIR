@@ -466,6 +466,23 @@ void Run::check() {
     if (!small && !q.replay_only && limit >= 16 &&
         s.program.abi.find(":typed-heap-") != std::string::npos) {
         std::vector<Id> selectors;
+        // Do not let one cyclic object graph starve every later candidate.
+        // Retried inputs start from a fresh machine and pay both budgets again.
+        std::vector<std::vector<Word>> deferred;
+        Word slice = std::min<Word>(16384, (q.max_steps ? q.max_steps : 1000000u) / 32);
+        auto explore = [&](const std::vector<Word> &probe, const char *reason) {
+            --limit;
+            try {
+                if (replay(*this, probe, slice)) {
+                    accept(reason);
+                    return true;
+                }
+            } catch (const ProbeLimit &) {
+                deferred.push_back(probe);
+            } catch (const std::exception &) { /* No exclusion from probes. */
+            }
+            return false;
+        };
         for (auto &i : f.code)
             if (i.op == Op::choose)
                 selectors.push_back(i.a);
@@ -505,13 +522,45 @@ void Run::check() {
             if (k == 3)
                 for (auto &range : goal.inputs)
                     probe[range.slot] = std::clamp(Word(1), range.lo, range.hi);
+            if (explore(probe, "replayed heap boundary"))
+                return;
+        }
+        // Probe finite lists and records independently of their nullable links.
+        // The original all-live patterns often form cycles or select self aliases.
+        for (unsigned pattern = 0; pattern < 8 && limit > 8; ++pattern) {
+            timeout();
+            auto probe = args;
+            size_t root = 0;
+            for (auto &range : goal.inputs) {
+                auto &slot = f.slots[range.slot];
+                Word v = pattern & 1 ? 1 : 0;
+                if (slot.name == "$alloc_fail")
+                    v = pattern >= 6;
+                probe[range.slot] = std::clamp(v, range.lo, range.hi);
+            }
+            for (auto id : selectors) {
+                auto &name = f.slots[id].name;
+                auto &range = goal.inputs[id];
+                Word v = 0;
+                if (name.find('[') == std::string::npos)
+                    v = pattern & 2 ? 1 + root++ % 2 : 1;
+                else if (pattern >= 4 && name.find("[1]") != std::string::npos && range.hi >= 2)
+                    v = 2;
+                probe[id] = std::clamp(v, range.lo, range.hi);
+            }
+            if (explore(probe, "replayed heap with nullable links"))
+                return;
+        }
+        for (auto &probe : deferred) {
+            if (!limit)
+                break;
             --limit;
             try {
                 if (replay(*this, probe)) {
-                    accept("replayed heap boundary");
+                    accept("replayed deferred heap candidate");
                     return;
                 }
-            } catch (const std::exception &) { /* Other shapes may execute normally. */
+            } catch (const std::exception &) { /* A failed probe proves nothing. */
             }
         }
     }

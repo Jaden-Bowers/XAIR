@@ -36,7 +36,11 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
             auto &s = f.slots[j];
             // A single direct recovery supplies a conditional backing type
             // for a void handle. Ambiguous handles retain opaque identity.
-            if (partial && s.type == "void") {
+            bool byteInput =
+                (s.type == "unsigned char" || s.type == "char" || s.type == "signed char") &&
+                p.abi.find(":typed-buffers") != std::string::npos;
+            bool recovered = false;
+            if (partial && (s.type == "void" || byteInput)) {
                 std::string target;
                 for (auto &op : f.code)
                     if (op.op == Op::view && op.a == j) {
@@ -46,10 +50,14 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                         }
                         target = op.name;
                     }
-                if (!target.empty() && models.count(target)) {
+                if (!target.empty() && models.count(target) &&
+                    (!byteInput ||
+                     (models.at(target).count("") && models.at(target).at("").bits >= 8))) {
+                    recovered = true;
                     s.type = target;
                     p.abi += ":view(" + s.name + "=" + target + ")";
-                } else if (extent > 1 && std::any_of(f.code.begin(), f.code.end(), [&](auto &op) {
+                } else if (!byteInput && extent > 1 &&
+                           std::any_of(f.code.begin(), f.code.end(), [&](auto &op) {
                                return (op.op == Op::offset && op.a == j && op.imm == 1) ||
                                       (op.op == Op::call &&
                                        (op.name == "@memcpy" || op.name == "@memmove" ||
@@ -62,7 +70,7 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                     p.abi += ":view(" + s.name + "=unsigned char)";
                 }
             }
-            if (f.pointees.count(j))
+            if (!recovered && f.pointees.count(j))
                 models[s.type][""] = f.pointees.at(j);
             if (f.object_inputs.count(j) || partial)
                 models.try_emplace(s.type);

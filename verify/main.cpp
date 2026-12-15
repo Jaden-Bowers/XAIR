@@ -25,7 +25,8 @@ int run(int argc, char **argv) {
         throw std::runtime_error(
             "usage: xair_check FILE ENTRY --list | LOCATION SLOT eq|ne|le|lt|ge|gt VALUE "
             "[--after] [--graph] [--partial] [--allocators] [--objects] [--heap N] [--buffer N] "
-            "[--alias PARAM OWNER] [--initial-globals] [--callback=SYMBOL=TARGET] [--owned PARAM] "
+            "[--alias PARAM OWNER] [--initial-globals] [--state=NAME=BITS] [--typed-buffers] "
+            "[--callback=SYMBOL=TARGET] [--owned PARAM] "
             "[--input NAME LO HI] "
             "[--witness "
             "VALUE] [--pc INDEX] "
@@ -85,7 +86,8 @@ int run(int argc, char **argv) {
             aliases.push_back({arg(), arg()});
         } else if (opt == "--partial")
             flags.push_back("--partial");
-        else if (opt == "--allocators" || opt == "--initial-globals" || opt.rfind("--callback=", 0) == 0)
+        else if (opt == "--allocators" || opt == "--initial-globals" || opt == "--typed-buffers" ||
+                 opt.rfind("--callback=", 0) == 0 || opt.rfind("--state=", 0) == 0)
             flags.push_back(argv[i - 1]);
         else if (opt == "--owned")
             cfg.owned_parameter = arg();

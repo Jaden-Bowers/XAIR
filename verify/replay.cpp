@@ -20,10 +20,12 @@ struct Pointer {
     Id slot;
     Word offset;
     std::string function;
+    bool readOnly = false;
 };
 struct Hit {};
 struct Machine {
     Run &r;
+    Word stopAt = 0;
     std::vector<Frame> frames;
     std::vector<Pointer> pointers{{0, 0, 0, 0, {}}};
     std::vector<Id> trace;
@@ -113,7 +115,9 @@ struct Machine {
         return pointers.size() - 1;
     }
     Cell &deref(const Pointer &p) {
-        require(p.function.empty() && p.object && p.frame < frames.size(), "invalid pointer");
+        require(p.function.empty(), "function pointer used as data");
+        require(p.object, "null pointer access");
+        require(p.frame < frames.size(), "expired pointer frame");
         auto &c = frames.at(p.frame).cells.at(p.slot);
         require(c.live && c.id == p.object, "expired object");
         return c;
@@ -133,7 +137,7 @@ struct Machine {
     Word access(Word token, const Slot &type, bool store, Word value = 0) {
         auto p = pointers.at(token);
         auto &c = deref(p);
-        require(!store || !readonly.count(c.id), "write to read-only array");
+        require(!store || (!p.readOnly && !readonly.count(c.id)), "write to read-only storage");
         if (dynamic.count(c.id)) {
             require(!members.count(c.id), "byte access to allocated record");
             rawAccess.insert(c.id);
@@ -312,6 +316,7 @@ struct Machine {
         bool transferred = false;
         if (old) {
             auto &p = pointers.at(old);
+            require(!p.readOnly, "release through read-only view");
             transferred = p.frame == 0 && !p.offset && p.function.empty() && owned.count(p.slot);
             if (name == "@free" && transferred) {
                 deref(p).live = false;
@@ -486,6 +491,8 @@ struct Machine {
         for (;;) {
             auto &f = frames.back();
             auto &op = fn.code.at(pc);
+            if (stopAt && r.result.steps >= stopAt)
+                throw ProbeLimit{};
             if (++r.result.steps > (r.request.max_steps ? r.request.max_steps : 1000000u))
                 throw std::runtime_error("step budget");
             if ((r.result.steps & 255u) == 0)
@@ -545,6 +552,11 @@ struct Machine {
                                  (op.name == "char" || op.name == "unsigned char" ||
                                   p.offset % stride(*cell.type) == 0)),
                             "incompatible pointer recovery");
+                    if (op.imm) {
+                        auto view = p;
+                        view.readOnly = true;
+                        token = ptr(view);
+                    }
                 }
                 put(token);
                 break;
@@ -591,7 +603,12 @@ struct Machine {
                         bool zero = block.defined.at(0) != 0;
                         token = storage(lookup->second.at(op.name), zero);
                     }
-                    put(token);
+                    if (p.readOnly) {
+                        auto view = pointers.at(token);
+                        view.readOnly = true;
+                        put(ptr(view));
+                    } else
+                        put(token);
                     break;
                 }
                 auto &owner = frames.at(p.frame);
@@ -601,7 +618,7 @@ struct Machine {
                 require(member != members.end(), "incompatible record layout");
                 auto &field = owner.cells.at(member->second);
                 require(field.live, "expired field");
-                put(ptr({p.frame, field.id, member->second, 0, {}}));
+                put(ptr({p.frame, field.id, member->second, 0, {}, p.readOnly}));
                 break;
             }
             case Op::address: {
@@ -703,11 +720,13 @@ struct Machine {
     }
 };
 } // namespace
-bool replay(Run &r, const std::vector<Word> &args) {
+bool replay(Run &r, const std::vector<Word> &args, Word slice) {
     Timer timer{r.result.replay_us};
     r.timeout();
     ++r.result.cases;
     Machine m(r);
+    if (slice)
+        m.stopAt = r.result.steps + slice;
     try {
         m.call(r.s.fn, args);
     } catch (const Hit &) {
