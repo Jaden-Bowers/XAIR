@@ -15,6 +15,11 @@ extern "C" unsigned reference_switch(unsigned, unsigned);
 extern "C" unsigned reference_alias(unsigned, unsigned);
 extern "C" unsigned alias_result(unsigned *, unsigned *);
 extern "C" unsigned odd_offset(unsigned);
+extern "C" unsigned nested_branches(unsigned);
+extern "C" unsigned recursive_swap(unsigned);
+extern "C" unsigned mutual(unsigned);
+extern "C" unsigned affine_result(unsigned);
+extern "C" unsigned branch_effect(unsigned *, unsigned *, unsigned);
 extern "C" xv_result check_c(xair_verify_session *, const xv_request *);
 int main(int argc, char **argv) {
     assert(argc == 2);
@@ -67,6 +72,71 @@ int main(int argc, char **argv) {
         return r;
     };
     auto contracts = dir / "contracts.c";
+    open("guarded_division", false, false, contracts);
+    xv_range domain[] = {{"flag", 0, 0}, {"n", 0, 0}};
+    q.ranges = domain;
+    q.range_count = 2;
+    check(XV_UNREACHABLE);
+    domain[0].hi = 1;
+    check(XV_UNKNOWN);
+    open("affine_result", false, false, contracts);
+    q.target.value = 2;
+    check(XV_UNREACHABLE);
+    for (uint64_t x : {0u, 1u, 31u, 33u, 85u, 256u, 1000u}) {
+        q.target.value = affine_result(unsigned(x));
+        q.witness = &x;
+        q.witness_count = 1;
+        q.replay_only = 1;
+        auto result = check(XV_REACHABLE, XV_ACCEPTED);
+        if (x > 32)
+            assert(result.summaries);
+    }
+    for (auto name : {"nested_branches", "recursive_swap", "mutual"}) {
+        open(name, false, false, contracts);
+        auto run = std::string(name) == "nested_branches" ? nested_branches
+                   : std::string(name) == "mutual"        ? mutual
+                                                          : recursive_swap;
+        q.target.value = 255;
+        check(XV_UNREACHABLE);
+        q.target.value = run(5);
+        check(XV_REACHABLE);
+        for (uint64_t x = 0; x < 64; ++x) {
+            q.replay_only = 1;
+            q.target.value = run(unsigned(x));
+            q.witness = &x;
+            q.witness_count = 1;
+            check(XV_REACHABLE, XV_ACCEPTED);
+        }
+    }
+    open("branch_effect", false, false, contracts, false, 2);
+    xv_range nonnull_pair[] = {{"a.ref", 1, 2}, {"b.ref", 1, 2}};
+    q.ranges = nonnull_pair;
+    q.range_count = 2;
+    q.target.value = 99;
+    check(XV_UNREACHABLE);
+    // The five x values exercise every branch. Both objects are
+    // initialized by the caller before the first helper invocation.
+    bool possible[18]{};
+    for (unsigned a = 1; a <= 2; ++a)
+        for (unsigned b = 1; b <= 2; ++b)
+            for (unsigned x = 0; x < 5; ++x) {
+                unsigned storage[2] = {0, 0};
+                q.target.value = branch_effect(&storage[a - 1], &storage[b - 1], x);
+                assert(q.target.value < 18);
+                possible[q.target.value] = true;
+                uint64_t args[] = {a, b, x, 0, 0};
+                q.witness = args;
+                q.witness_count = 5;
+                q.replay_only = 1;
+                check(XV_REACHABLE, XV_ACCEPTED);
+            }
+    q.witness = nullptr;
+    q.witness_count = 0;
+    q.replay_only = 0;
+    for (unsigned value = 0; value < 18; ++value) {
+        q.target.value = value;
+        check(possible[value] ? XV_REACHABLE : XV_UNREACHABLE);
+    }
     open("alias_result", false, false, contracts, false, 2);
     xv_range inputs[] = {{"a.ref", 1, 2}, {"b.ref", 1, 2}};
     q.ranges = inputs;

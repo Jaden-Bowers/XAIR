@@ -1,5 +1,76 @@
 #include <string.h>
 #include <stdlib.h>
+static unsigned affine_call(unsigned n) {
+    if (n == 0u)
+        return 3u;
+    return 5u * affine_call(n - 1u) + 2u;
+}
+unsigned affine_result(unsigned n) {return affine_call(n);}
+static int checked_divisor(int flag, int n) {
+    if (flag)
+        return 10 / n;
+    return 1;
+}
+int guarded_division(int flag, int n) {return checked_divisor(flag,n);}
+static unsigned classify_word(unsigned x) {
+    unsigned tag;
+    if (x < 9u) {
+        if (!x)
+            return 17u;
+        tag = 80u / x;
+    } else if (x == 55u) {
+        tag = 50u;
+    } else {
+        tag = x & 7u;
+    }
+    switch (tag) {
+    case 50u: return 73u;
+    case 3u: return 8u;
+    default: return tag & 31u;
+    }
+}
+unsigned nested_branches(unsigned x) {
+    return classify_word(x) + classify_word(x + 1u);
+}
+static unsigned rotate_step(unsigned n, unsigned a, unsigned b) {
+    if (!n)
+        return a;
+    return rotate_step(n - 1u, b, a);
+}
+unsigned recursive_swap(unsigned n) {
+    return rotate_step(n, 11u, 23u);
+}
+static unsigned parity_right(unsigned);
+static unsigned parity_left(unsigned n) {
+    if (!n)
+        return 2u;
+    return parity_right(n - 1u);
+}
+static unsigned parity_right(unsigned n) {
+    if (!n)
+        return 7u;
+    return parity_left(n - 1u);
+}
+unsigned mutual(unsigned n) {
+    return parity_left(n);
+}
+static void conditional_update(unsigned *a, unsigned *b, unsigned x) {
+    if (x == 0) {
+        *b = *a;
+        return;
+    }
+    if (x < 3u)
+        *a = *b + 1u;
+    else
+        *b = *a + 2u;
+}
+unsigned branch_effect(unsigned *a, unsigned *b, unsigned x) {
+    *a = 1u;
+    *b = 4u;
+    conditional_update(a, b, x);
+    conditional_update(b, a, x);
+    return *a + *b;
+}
 static unsigned bump(unsigned x) {
     return x + 3u;
 }

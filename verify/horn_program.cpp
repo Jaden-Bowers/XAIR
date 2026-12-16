@@ -2,6 +2,7 @@
 #include "memory.hpp"
 #include "recurrence.hpp"
 #include "summary.hpp"
+#include "tail.hpp"
 #include "cores.hpp"
 #include "fixpoint.hpp"
 
@@ -88,9 +89,22 @@ struct Expand {
             arg.dst = map(j);
             arg.a = base + call.args[j];
         }
+        const Id start = at, landing = start + Id(proc.steps.size());
         for (auto &step : proc.steps) {
             auto &op = out.code[at++];
+            if (step.op == Op::ret) {
+                op.next = landing;
+                if (step.a != none) {
+                    op.op = Op::copy;
+                    op.a = map(step.a);
+                    op.dst = dest == none ? op.a : dest;
+                }
+                continue;
+            }
             op.op = step.op;
+            op.next = start + step.next;
+            if (step.op == Op::branch)
+                op.alt = start + step.alt;
             op.name = step.name;
             op.imm = step.imm;
             op.a = map(step.a);
@@ -101,11 +115,6 @@ struct Expand {
         }
         auto &last = out.code[at];
         last.next = resume;
-        if (proc.result != none) {
-            last.op = Op::copy;
-            last.a = map(proc.result);
-            last.dst = dest == none ? last.a : dest;
-        }
         if (root && goal.after && goal.pc == pc)
             goal.pc = at;
         return true;
@@ -213,26 +222,12 @@ struct Expand {
                 }
                 Function reduced;
                 if (auto relation = recurrence(original)) {
-                    reduced.params = 1;
-                    reduced.slots.resize(5, original.slots[0]);
-                    reduced.code.resize(5);
-                    auto &c = reduced.code;
-                    c[0].op = Op::constant;
-                    c[0].dst = 1;
-                    c[0].imm = relation->step;
-                    c[1].op = Op::mul;
-                    c[1].dst = 2;
-                    c[1].a = 0;
-                    c[1].b = 1;
-                    c[2].op = Op::constant;
-                    c[2].dst = 3;
-                    c[2].imm = relation->base;
-                    c[3].op = Op::add;
-                    c[3].dst = 4;
-                    c[3].a = 2;
-                    c[3].b = 3;
-                    c[4].op = Op::ret;
-                    c[4].a = 4;
+                    reduced = relation->lower(original.slots[0]);
+                } else if (!original.code.empty() && !original.slots.empty() &&
+                           std::none_of(
+                               original.slots.begin(), original.slots.end(),
+                               [](const Slot &s) { return s.pointer || s.fp || s.count != 1; })) {
+                    reduced = tailComponent(program, src.name);
                 }
                 const auto &callee = reduced.code.empty() ? original : reduced;
                 check(src.args.size() == callee.params && callee.params <= callee.slots.size());
@@ -318,8 +313,23 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
             std::vector<Work> pending{{e.goal, {}}};
             size_t visited = 0, proved = 0, pruned = 0;
             bool incomplete = false;
+            // Only free and successful realloc can mark caller storage
+            // released during replay. If a partition already blocks a
+            // proof and the closure has neither, further solving cannot
+            // yield a replayable release. Keep the obligation unknown.
+            bool releaseOnly = goal.effect == Effect::released &&
+                               ((goal.test.cmp == Cmp::eq && goal.test.value == 1) ||
+                                (goal.test.cmp == Cmp::ne && goal.test.value == 0));
+            if (releaseOnly) {
+                for (const auto &entry : program.functions)
+                    for (const auto &op : entry.second.code)
+                        if (op.op == Op::call && (op.name == "@free" || op.name == "@realloc"))
+                            releaseOnly = false;
+            }
             ProofBank bank;
             while (!pending.empty()) {
+                if (incomplete && releaseOnly)
+                    break;
                 e.remaining();
                 check(++visited <= 4096);
                 auto item = std::move(pending.back());

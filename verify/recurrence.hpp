@@ -5,12 +5,67 @@ namespace xv {
 struct Linear {
     Word base, step;
     unsigned bits;
-    Word at(Word n) const { return (base + n * step) & mask(bits); }
+    Word scale = 1;
+    Word at(Word n) const {
+        Word a = scale, b = step, value = base;
+        for (; n; n >>= 1) {
+            if (n & 1)
+                value = a * value + b;
+            b *= a + 1;
+            a *= a;
+        }
+        return value & mask(bits);
+    }
+    // Compose powers of x -> a*x+b. Only the low 'bits' bits are
+    // observable, so unsigned wrap in Word is valid at every width.
+    Function lower(const Slot &arg) const {
+        Function f;
+        f.params = 1;
+        f.slots.resize(7, arg);
+        auto emit = [&](Op op, Id dst, Id x = none, Id y = none, Word k = 0) {
+            auto &i = f.code.emplace_back();
+            i.op = op;
+            i.dst = dst;
+            i.a = x;
+            i.b = y;
+            i.imm = k;
+        };
+        auto constant = [&](Id dst, Word value) {
+            emit(Op::constant, dst, none, none, value & mask(bits));
+        };
+        constant(1, base);
+        if (scale == 1) {
+            constant(2, step);
+            emit(Op::mul, 3, 0, 2);
+            emit(Op::add, 1, 1, 3);
+        } else {
+            Word a = scale, b = step;
+            constant(2, 1);
+            for (unsigned j = 0; j < bits; ++j) {
+                // Apply the correction (a-1)*value+b only for a set bit.
+                constant(3, j);
+                emit(Op::shr, 4, 0, 3);
+                emit(Op::band, 4, 4, 2);
+                constant(5, a - 1);
+                emit(Op::mul, 6, 1, 5);
+                constant(5, b);
+                emit(Op::add, 6, 6, 5);
+                emit(Op::mul, 6, 6, 4);
+                emit(Op::add, 1, 1, 6);
+                b *= a + 1;
+                a *= a;
+                if ((a & mask(bits)) == 1 && !(b & mask(bits)))
+                    break;
+            }
+        }
+        emit(Op::ret, none, 1);
+        return f;
+    }
 };
 // Check both paths structurally. The zero arm must return a constant;
-// the other must return exactly f(n-1)+k. No other effects or edges.
-// Unsigned subtraction strictly decreases nonzero n, so induction gives
-// f(n) = base + k*n modulo 2^bits for the entire input domain.
+// the other returns a*f(n-1)+b for fixed unsigned a,b. The sole
+// recursive call strictly decreases nonzero n, giving an induction
+// over the entire unsigned domain without any unrolling cutoff.
 inline std::optional<Linear> recurrence(const Function &f) {
     if (f.params != 1 || f.code.size() > 128 || f.slots.empty() || f.slots.size() > 256)
         return {};
@@ -24,6 +79,7 @@ inline std::optional<Linear> recurrence(const Function &f) {
     struct Value {
         Tag kind = unset;
         Word k = 0;
+        Word scale = 1;
     };
     Linear result{0, 0, arg.bits};
     for (bool base : {true, false}) {
@@ -45,6 +101,8 @@ inline std::optional<Linear> recurrence(const Function &f) {
                 if (!branch || called == base || !same(i.a) || a.kind != (base ? constant : recursive))
                     return {};
                 (base ? result.base : result.step) = a.k;
+                if (!base)
+                    result.scale = a.scale;
                 returned = true;
                 break;
             }
@@ -75,12 +133,17 @@ inline std::optional<Linear> recurrence(const Function &f) {
                      i.args.size() == 1 && value(i.args.front()).kind == previous) {
                 called = true;
                 d = {recursive};
-            } else if (i.op == Op::add && same(i.a) && same(i.b)) {
-                if (a.kind == constant)
+            } else if ((i.op == Op::add || i.op == Op::sub || i.op == Op::mul) && same(i.a) &&
+                       same(i.b)) {
+                if (a.kind == constant && i.op != Op::sub)
                     std::swap(a, b);
                 if (a.kind != recursive || b.kind != constant)
                     return {};
-                d = {recursive, (a.k + b.k) & mask(bits)};
+                if (i.op == Op::mul)
+                    d = {recursive, (a.k * b.k) & mask(bits), (a.scale * b.k) & mask(bits)};
+                else
+                    d = {recursive, (i.op == Op::add ? a.k + b.k : a.k - b.k) & mask(bits),
+                         a.scale};
             } else
                 return {};
             pc = next;

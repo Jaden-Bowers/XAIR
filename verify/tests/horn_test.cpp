@@ -78,6 +78,41 @@ void integration() {
     target.inputs[0] = {0, 127, 127};
     assert(horn_program(program, caller, target, 5000).kind != Answer::excluded);
 }
+void branch_domain() {
+    Program p;
+    Function &choose = p.functions["choose"];
+    choose.params = 1;
+    choose.slots.resize(1024, {"", 4});
+    choose.code = {op(Op::constant, 1, none, none, 1),
+                   op(Op::band, 2, 0, 1),
+                   op(Op::branch, none, 2),
+                   op(Op::add, 3, 0, 1),
+                   op(Op::sub, 3, 0, 1),
+                   op(Op::ret, none, 3)};
+    choose.code[2].alt = 4;
+    choose.code[3].next = 5;
+    Function caller;
+    caller.params = 1;
+    caller.slots = {{"x", 4}};
+    auto call = op(Op::call, 0);
+    call.name = "choose";
+    call.args = {0};
+    caller.code.assign(5, call);
+    caller.code.push_back(op(Op::ret, none, 0));
+    for (unsigned n = 0; n < 16; ++n) {
+        Word expected = (n + (n & 1 ? 1 : 15)) & 15;
+        Goal g{5, false, {0, Cmp::ne, expected}, {{0, n, n}}};
+        expect(horn_program(p, caller, g, 5000), Answer::excluded);
+        g.test.cmp = Cmp::eq;
+        expect(horn_program(p, caller, g, 5000), Answer::possible);
+    }
+    // One arm leaves the merge value undefined. Reusing an earlier
+    // invocation's scratch would be unsound.
+    choose.code[3] = op(Op::nop);
+    choose.code[3].next = 5;
+    Procedure proc;
+    assert(!summarize(choose, proc));
+}
 void finite_loop() {
     // Independently enumerate a 4-bit loop, checking all possible targets.
     Function f;
@@ -253,6 +288,7 @@ void call_frames() {
 } // namespace
 
 int main() {
+    branch_domain();
     integration();
     direct_calls();
     call_frames();

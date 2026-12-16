@@ -403,7 +403,7 @@ struct Checker {
         edges.push_back({from, to, guard, std::move(args)});
     }
 
-    // An exact relational summary for an integer leaf. Keep the domain
+    // An exact relational summary for an acyclic integer procedure. Keep the domain
     // predicate alongside the result so overflow and invalid arithmetic
     // reach the same unresolved edge as ordinary instructions.
     std::set<std::string> building;
@@ -424,14 +424,91 @@ struct Checker {
         auto parent = scope;
         scope = &f;
         Terms args;
-        std::map<Id, expr> state;
-        expr valid = c.bool_val(true);
+        using Values = std::map<Id, expr>;
+        struct Incoming {
+            expr guard;
+            Values values;
+        };
+        std::map<Id, Incoming> pending;
+        expr domain = c.bool_val(true);
+        expr result = c.bv_val(0, slot(proc.result).bits);
+        Values initial;
+        // The summary is topologically ordered, so one backward pass
+        // identifies values needed across each fork. Keep operands of
+        // dead computations too, since their validity is observable.
+        std::vector<std::vector<bool>> needed(proc.steps.size(), std::vector<bool>(f.slots.size()));
+        for (size_t j = proc.steps.size(); j-- > 0;) {
+            auto &op = proc.steps[j];
+            auto &bits = needed[j];
+            if (op.op != Op::ret)
+                bits = needed.at(op.next);
+            if (op.op == Op::branch)
+                for (size_t k = 0; k < bits.size(); ++k)
+                    bits[k] = bits[k] || needed.at(op.alt)[k];
+            if (op.dst != none)
+                bits.at(op.dst) = false;
+            for (auto id : {op.a, op.b})
+                if (id != none)
+                    bits.at(id) = true;
+            for (auto id : op.args)
+                bits.at(id) = true;
+        }
         for (Id j = 0; j < f.params; ++j) {
             args.push_back(c.bv_const(("formal_" + std::to_string(j)).c_str(), slot(j).bits));
-            state.emplace(j, args.back());
+            initial.emplace(j, args.back());
         }
-        for (auto &op : proc.steps) {
+        pending.emplace(0, Incoming{c.bool_val(true), std::move(initial)});
+        for (Id pc = 0; pc < proc.steps.size(); ++pc) {
             remaining();
+            auto &op = proc.steps[pc];
+            auto current = std::move(pending.at(pc));
+            pending.erase(pc);
+            auto &state = current.values;
+            auto &guard = current.guard;
+            auto forward = [&](Id to, expr path, Values values) {
+                if (op.op == Op::branch) {
+                    for (auto it = values.begin(); it != values.end();) {
+                        if (!needed.at(to).at(it->first))
+                            it = values.erase(it);
+                        else
+                            ++it;
+                    }
+                }
+                auto [it, added] = pending.try_emplace(to, Incoming{path, {}});
+                auto &incoming = it->second;
+                if (added) {
+                    incoming.values = std::move(values);
+                    return;
+                }
+                // Guards are disjoint by construction. Retain only slots
+                // defined on every incoming path and merge changed values.
+                for (auto v = incoming.values.begin(); v != incoming.values.end();) {
+                    auto other = values.find(v->first);
+                    if (other == values.end()) {
+                        v = incoming.values.erase(v);
+                        continue;
+                    }
+                    if (!eq(v->second, other->second))
+                        v->second = ite(path, other->second, v->second);
+                    ++v;
+                }
+                incoming.guard = incoming.guard || path;
+            };
+            if (op.op == Op::ret) {
+                result = ite(guard, state.at(op.a), result);
+                continue;
+            }
+            if (op.op == Op::branch) {
+                auto take = truth(state.at(op.a), op.a);
+                forward(op.next, guard && take, state);
+                forward(op.alt, guard && !take, std::move(state));
+                continue;
+            }
+            if (op.op == Op::nop) {
+                forward(op.next, guard, std::move(state));
+                continue;
+            }
+            expr valid = c.bool_val(true);
             auto w = slot(op.dst).bits;
             auto eval = [&]() -> expr {
                 if (op.op == Op::constant)
@@ -469,10 +546,14 @@ struct Checker {
             expr value = eval();
             require(value.get_sort().bv_size() == w, "summary width");
             state.insert_or_assign(op.dst, value);
+            if (!valid.is_true())
+                domain = domain && implies(guard, valid);
+            forward(op.next, guard, std::move(state));
         }
         scope = parent;
         building.erase(name);
-        return relations.emplace(name, Relation{args, state.at(proc.result), valid}).first->second;
+        return relations.emplace(name, Relation{args, result.simplify(), domain.simplify()})
+            .first->second;
     }
 
     // Collapse a chain with a single predecessor into one transition. UB

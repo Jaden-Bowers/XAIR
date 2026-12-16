@@ -521,6 +521,27 @@ void Run::check() {
     bool cyclic = false;
     for (Id i = 0; i < f.code.size(); ++i)
         cyclic |= f.code[i].next <= i || f.code[i].alt <= i;
+    // Try the first enumeration case before building a solver for a
+    // branching integer routine. Keep the original order and total case
+    // budget, and retry a truncated probe in the ordinary fallback.
+    bool firstChecked = false;
+    if (!small && !effect && !q.replay_only && limit >= 32 &&
+        (!q.max_steps || q.max_steps >= 16384) &&
+        std::none_of(f.slots.begin(), f.slots.end(),
+                     [](const Slot &s) { return s.pointer || s.fp; }) &&
+        std::any_of(f.code.begin(), f.code.end(),
+                    [](const Inst &op) { return op.op == Op::branch; })) {
+        --limit;
+        try {
+            if (replay(*this, args, 512)) {
+                accept("replayed scalar lower bounds");
+                return;
+            }
+            firstChecked = true;
+        } catch (const std::exception &) {
+            // A failed probe is never an exclusion.
+        }
+    }
     if (!small && !q.replay_only && limit >= 32 &&
         std::any_of(f.slots.begin(), f.slots.begin() + f.params,
                     [](auto &v) { return v.name.rfind("@state:", 0) == 0; })) {
@@ -580,7 +601,61 @@ void Run::check() {
         for (auto &i : f.code)
             if (i.op == Op::choose)
                 selectors.push_back(i.a);
-        for (size_t k = 0; k < std::min<size_t>(16, selectors.size() + 8); ++k) {
+        // Raw integer probes near zero produce subnormals, not 1.0.
+        // Try ordinary denominators and zero numerators before asking
+        // the solver to bit-blast floating-point division.
+        if (limit >= 48 && std::any_of(f.slots.begin(), f.slots.begin() + f.params,
+                                       [](auto &s) { return s.fp; })) {
+            auto unit = args;
+            std::vector<Id> fields;
+            for (auto &range : goal.inputs) {
+                auto &s = f.slots[range.slot];
+                if (!s.fp)
+                    continue;
+                Word one = s.bits == 32 ? 0x3f800000ULL : 0x3ff0000000000000ULL;
+                unit[range.slot] = std::clamp(one, range.lo, range.hi);
+                if (!range.lo)
+                    fields.push_back(range.slot);
+            }
+            for (auto id : selectors) {
+                auto &r = goal.inputs[id];
+                unit[id] = std::clamp(Word(1), r.lo, r.hi);
+            }
+            if (explore(unit, "replayed floating unit inputs"))
+                return;
+            // Give one input its own zero-valued record while the other
+            // operands retain unit values, including aliased input types.
+            unsigned records = 0;
+            for (auto &op : f.code) {
+                if (op.op != Op::choose || op.args.size() < 2 || records >= 6)
+                    continue;
+                auto &r = goal.inputs.at(op.a);
+                if (r.lo > 2 || r.hi < 2 || !f.records.count(op.args[1]))
+                    continue;
+                auto probe = unit;
+                bool changed = false;
+                for (auto &field : f.records.at(op.args[1])) {
+                    auto id = field.second;
+                    if (id < f.params && f.slots[id].fp && !goal.inputs[id].lo) {
+                        probe[id] = 0;
+                        changed = true;
+                    }
+                }
+                if (!changed)
+                    continue;
+                ++records;
+                probe[op.a] = 2;
+                if (explore(probe, "replayed distinct floating record"))
+                    return;
+            }
+            for (size_t j = 0; j < std::min<size_t>(12, fields.size()); ++j) {
+                auto probe = unit;
+                probe[fields[j]] = 0;
+                if (explore(probe, "replayed floating boundary"))
+                    return;
+            }
+        }
+        for (size_t k = 0; limit && k < std::min<size_t>(16, selectors.size() + 8); ++k) {
             auto probe = args;
             for (size_t j = 0; j < selectors.size(); ++j) {
                 auto id = selectors[j];
@@ -804,6 +879,17 @@ void Run::check() {
     }
     bool complete = true;
     std::string gap;
+    auto advance = [&] {
+        for (auto a : goal.inputs) {
+            if (args[a.slot] < a.hi) {
+                ++args[a.slot];
+                break;
+            }
+            args[a.slot] = a.lo;
+        }
+    };
+    if (firstChecked)
+        advance();
     for (size_t k = 0; k < (small ? combinations : limit); ++k) {
         timeout();
         try {
@@ -817,13 +903,7 @@ void Run::check() {
             if (gap.find("budget") != std::string::npos)
                 break;
         }
-        for (auto a : goal.inputs) {
-            if (args[a.slot] < a.hi) {
-                ++args[a.slot];
-                break;
-            }
-            args[a.slot] = a.lo;
-        }
+        advance();
     }
     if (small && complete && std::none_of(f.code.begin(), f.code.end(), [](auto &op) {
             return op.op == Op::choose && op.name.rfind("@callback-zero:", 0) == 0;
