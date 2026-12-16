@@ -78,6 +78,24 @@ xair_verify_session *xair_verify_open(const xv_config *, char *error, size_t cap
 const char *xair_verify_listing(xair_verify_session *);
 xv_result xair_verify_check(xair_verify_session *, const xv_request *);
 void xair_verify_close(xair_verify_session *);
+
+/* ABI 1 freezes the layouts above and this table. Future incompatible
+ * layouts must use a new table and preserve the v1 adapters. */
+#define XAIR_VERIFY_ABI_V1 1u
+typedef struct {
+    uint32_t version;
+    xair_verify_session *(*open)(const xv_config *, char *, size_t);
+    const char *(*listing)(xair_verify_session *);
+    int (*check)(xair_verify_session *, const xv_request *, xv_result *);
+    void (*close)(xair_verify_session *);
+} xv_api_v1;
+/* Returns a static table, or NULL on version or layout mismatch. */
+const xv_api_v1 *xair_verify_get_api(uint32_t version, size_t table_bytes,
+                                    size_t config_bytes, size_t request_bytes, size_t result_bytes);
+static inline const xv_api_v1 *xair_verify_v1(void) {
+    return xair_verify_get_api(XAIR_VERIFY_ABI_V1, sizeof(xv_api_v1), sizeof(xv_config),
+                               sizeof(xv_request), sizeof(xv_result));
+}
 #ifdef __cplusplus
 }
 #endif

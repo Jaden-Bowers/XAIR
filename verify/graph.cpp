@@ -9,6 +9,18 @@
 #include <sstream>
 using namespace std;
 int main(int argc, char **argv) try {
+    if (argc >= 4 && string(argv[1]) == "refresh") {
+        filesystem::path target = argv[3];
+        if (target.extension() != ".xvi" || !filesystem::is_regular_file(target))
+            throw runtime_error("choose an existing typed snapshot");
+        xv::Store db(argv[3], true);
+        auto delta = db.refresh(argv[2], vector<string>(argv + 4, argv + argc));
+        for (auto &s : delta.added) cout << "added\t" << s << '\n';
+        for (auto &s : delta.modified) cout << "modified\t" << s << '\n';
+        for (auto &s : delta.removed) cout << "removed\t" << s << '\n';
+        cerr << delta.unchanged << " unchanged\n";
+        return 0;
+    }
     if (argc >= 4 && string(argv[1]) == "lift") {
         filesystem::path target = argv[3];
         if (target.extension() != ".xvi" || filesystem::exists(target))
@@ -27,9 +39,9 @@ int main(int argc, char **argv) try {
     }
     if (argc < 3)
         throw runtime_error(
-            "usage: xair_graph pack source.json snapshot.xvg | lift file out.xvi [flags...] | "
+            "usage: xair_graph pack source.json snapshot.xvg | lift|refresh file out.xvi [flags...] | "
             "bench "
-            "snapshot | bench-heap snapshot | bench-buffer snapshot | "
+            "snapshot | bench-heap snapshot | bench-delta snapshot | bench-buffer snapshot | "
             "bench-changed|bench-written|bench-released "
             "snapshot baseline.tsv | "
             "source file [flags...] | source-objects file [flags...] | source-heap file "
@@ -47,6 +59,7 @@ int main(int argc, char **argv) try {
         cfg.entry = id.c_str();
         cfg.distinct_objects = string(argv[1]) == "source-objects";
         if (string(argv[1]) == "source-heap" || string(argv[1]) == "bench-heap" ||
+            string(argv[1]) == "bench-delta" ||
             string(argv[1]) == "source-buffer" || string(argv[1]) == "bench-buffer")
             cfg.heap_objects = 2;
         if (effects)
@@ -138,7 +151,11 @@ int main(int argc, char **argv) try {
     } else if (nonnull || string(argv[1]) == "source" || string(argv[1]) == "source-objects" ||
                string(argv[1]) == "source-heap" || string(argv[1]) == "source-buffer")
         xv::each_source(path, vector<string>(argv + 3, argv + argc), measure);
-    else if ((string(argv[1]) == "bench" || string(argv[1]) == "bench-heap" ||
+    else if (string(argv[1]) == "bench-delta" && argc == 3) {
+        xv::Store db(path, false);
+        for (auto &id : db.rows("SELECT id FROM last_delta WHERE kind != 'removed' ORDER BY id"))
+            measure(id, [&](const string &entry) { return db.load(entry); });
+    } else if ((string(argv[1]) == "bench" || string(argv[1]) == "bench-heap" ||
               string(argv[1]) == "bench-buffer") &&
              argc == 3) {
         xv::Store db(path, false);

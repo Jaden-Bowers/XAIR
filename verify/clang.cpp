@@ -1,6 +1,7 @@
 // Lower the supported sequential source subset directly from Clang's typed
 // AST. Do not infer an operation from its spelling or silently skip effects.
 #include "ir.hpp"
+#include "xair/xair_bits.h"
 #include "contracts.hpp"
 #include <charconv>
 #include <clang/AST/ASTContext.h>
@@ -229,7 +230,8 @@ static std::string effectProof(const Units &units, const FunctionDecl *entry, bo
                         "calloc", "abs", "labs", "floor", "floorf", "ceil", "ceilf", "fabs",
                         "fabsf", "sqrt", "sqrtf", "pow", "powf", "exp", "log", "sin", "cos",
                         "atan2", "atan", "acos", "asin", "fmod", "log10", "cbrt", "tan", "hypot",
-                        "__builtin_isnan", "__builtin_isinf_sign", "__builtin_expect"};
+                        "__builtin_isnan", "__builtin_isinf_sign", "__builtin_expect",
+                        "__builtin_bswap16", "__builtin_bswap32", "__builtin_bswap64"};
                     if (writes && (transferContract("@" + name) || name == "strcpy" ||
                                    name == "strcat" || name == "strncpy"))
                         return {};
@@ -856,6 +858,25 @@ class Lower {
             args.push_back(eval(arg));
         }
         Id dst = e->getType()->isVoidType() ? none : add(scalar(e->getType()));
+        if (direct && direct->getBuiltinID() && args.size() == 1 && dst != none) {
+            auto type = f.slots.at(dst);
+            type.name.clear();
+            if (!type.sign && !type.fp && !type.pointer &&
+                (type.bits == 16 || type.bits == 32 || type.bits == 64) &&
+                direct->getNameAsString() == "__builtin_bswap" + std::to_string(type.bits)) {
+                auto literal = [&](Word n) { return result(type, Op::constant, none, none, n); };
+                Id out = literal(0), byteMask = literal(255);
+                for (unsigned lane = 0; lane < type.bits / 8; ++lane) {
+                    Id shift = literal(xair_reverse_byte_shift(type.bits, lane));
+                    Id byte = result(type, Op::shr, args[0], shift);
+                    byte = result(type, Op::band, byte, byteMask);
+                    byte = result(type, Op::shl, byte, literal(lane * 8));
+                    out = result(type, Op::bor, out, byte);
+                }
+                emit(Op::copy, dst, out);
+                return dst;
+            }
+        }
         if (direct && units.observers.count(direct->getQualifiedNameAsString())) {
             if (dst != none || direct->isNoReturn() || direct->getDefinition() ||
                 units.definitions.count(direct->getQualifiedNameAsString()) ||
@@ -1584,8 +1605,13 @@ class Lower {
     }
     void selection(const SwitchStmt *sw) {
         auto *body = dyn_cast<CompoundStmt>(sw->getBody());
-        if (!body || sw->getInit() || sw->getConditionVariable())
+        if (!body)
             reject("unsupported switch header");
+        const auto mark = live.size();
+        if (auto *init = sw->getInit())
+            statement(init);
+        if (auto *var = sw->getConditionVariable())
+            declare(var, false);
         auto cond = eval(sw->getCond(), true);
         auto type = f.slots.at(cond);
         if (type.pointer || type.fp)
@@ -1629,6 +1655,8 @@ class Lower {
         for (auto j : loops.back().breaks)
             f.code[j].next = exit;
         loops.pop_back();
+        close(mark);
+        live.resize(mark);
     }
     void lowerStmt(const Stmt *s) {
         Depth limit(depth);

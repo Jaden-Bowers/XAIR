@@ -34,6 +34,9 @@ symbolic-analysis components.
 ## Source verification and acknowledgments
 
 The [source verifier](verify/README.md) checks candidate states in C++17 and exposes a C API.
+The [qualification report](verify/qualification.md) covers native comparisons, cross-frontend tests
+and incremental snapshot refresh. The [versioned C interface and C++ wrapper](verify/README.md#c-and-c-clients)
+are available through the optional `XAIR::verify` build target.
 The following projects informed XAIR's implementations. These are independent implementations
 against XAIR's own IR and existing Z3 interface. No upstream project is vendored or linked.
 

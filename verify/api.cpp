@@ -1346,3 +1346,28 @@ extern "C" xv_result xair_verify_check(xair_verify_session *handle, const xv_req
 extern "C" void xair_verify_close(xair_verify_session *handle) {
     delete handle;
 }
+extern "C" {
+static int check_v1(xair_verify_session *session, const xv_request *request, xv_result *out) {
+    if (!out)
+        return 0;
+    *out = {};
+    if (!session || !request)
+        return 0;
+    try {
+        *out = xair_verify_check(session, request);
+        return 1;
+    } catch (...) {
+        out->reason = "verification failed";
+        return 0;
+    }
+}
+const xv_api_v1 *xair_verify_get_api(uint32_t version, size_t table_bytes, size_t config_bytes,
+                                    size_t request_bytes, size_t result_bytes) {
+    static const xv_api_v1 api{XAIR_VERIFY_ABI_V1, xair_verify_open, xair_verify_listing, check_v1,
+                               xair_verify_close};
+    if (version != api.version || table_bytes != sizeof(api) || config_bytes != sizeof(xv_config) ||
+        request_bytes != sizeof(xv_request) || result_bytes != sizeof(xv_result))
+        return nullptr;
+    return &api;
+}
+}

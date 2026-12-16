@@ -1,0 +1,203 @@
+#include "xair_verify.hpp"
+#include "xair/xair_frontend.h"
+#include "../store.hpp"
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <set>
+
+extern "C" void test_c_client(const char *);
+unsigned transform(unsigned);
+unsigned mix(unsigned, unsigned);
+namespace fs = std::filesystem;
+using xair::verify::Session;
+
+static Session openEntry(const char *const &file, const char *name, bool indexed, unsigned heap = 0) {
+    xv_config cfg{};
+    cfg.files = &file;
+    cfg.file_count = 1;
+    cfg.entry = name;
+    cfg.graph_json = indexed;
+    cfg.heap_objects = heap;
+    return Session(cfg);
+}
+#if XAIR_HAVE_ZYDIS
+static void crossFrontend(const char *file, bool indexed, xair_arch arch) {
+    // add eax,edx / xor eax,edx / imul eax,eax,7 / bswap eax / ret.
+    const uint8_t bytes[] = {0x01,0xd0,0x31,0xd0,0x6b,0xc0,7,0x0f,0xc8,0xc3};
+    xair_module *module = nullptr;
+    xair_image image{};
+    xair_lift_options opts{};
+    xair_lift_result lift{};
+    opts.arch = arch;
+    opts.address = 0x4000;
+    assert(xair_image_init(&image, bytes, sizeof(bytes), opts.address) == XAIR_OK);
+    assert(xair_module_create(&module) == XAIR_OK);
+    assert(xair_lift_basic_block(module, &image, &opts, &lift) == XAIR_OK);
+    assert(lift.end_kind == XAIR_LIFT_END_RETURN);
+    assert(xair_verify_module(module, nullptr) == XAIR_OK);
+    xair_value_id output = XAIR_INVALID_ID;
+    for (size_t i = 0; i < lift.output_reg_count; ++i)
+        if (lift.output_regs[i].reg == XAIR_X86_RAX)
+            output = lift.output_regs[i].value;
+    assert(output != XAIR_INVALID_ID);
+    auto source = openEntry(file, "mix", indexed);
+    uint32_t seed = 0;
+    for (unsigned i = 0; i < 256; ++i) {
+        uint64_t inputs[] = {seed, i ? UINT32_MAX - i : 0};
+        seed = seed * 1664525u + 1013904223u;
+        auto native = mix(unsigned(inputs[0]), unsigned(inputs[1]));
+        xv_request q{};
+        q.target = {"$return", "$result", XV_EQ, native};
+        q.witness = inputs;
+        q.witness_count = 2;
+        q.replay_only = 1;
+        assert(source.check(q).proposal == XV_ACCEPTED);
+        xair_exec_state *state = nullptr;
+        xair_exec_result exec{};
+        xair_exec_value result{};
+        assert(xair_exec_state_create(module, &state) == XAIR_OK);
+        for (size_t j = 0; j < lift.input_reg_count; ++j) {
+            auto &reg = lift.input_regs[j];
+            assert(reg.reg == XAIR_X86_RAX || reg.reg == XAIR_X86_RDX);
+            auto value = xair_exec_i(arch == XAIR_ARCH_X86_32 ? 32 : 64, inputs[reg.reg == XAIR_X86_RDX]);
+            assert(xair_exec_set_param(state, reg.value, value) == XAIR_OK);
+        }
+        assert(xair_exec_run(module, lift.block, state, 128, &exec) == XAIR_OK);
+        assert(exec.kind == XAIR_EXEC_HALTED_RETURN);
+        assert(xair_exec_get_value(state, output, &result) == XAIR_OK && result.lo == native);
+        xair_exec_state_destroy(state);
+    }
+    xair_module_destroy(module);
+}
+#endif
+static void compare(const char *file, bool indexed) {
+#if XAIR_HAVE_ZYDIS
+    crossFrontend(file, indexed, XAIR_ARCH_X86_32);
+    crossFrontend(file, indexed, XAIR_ARCH_X86_64);
+#endif
+    auto program = openEntry(file, "transform", indexed);
+    xv_request q{};
+    q.target = {"$return", "$result", XV_EQ, 0};
+    std::set<unsigned> observed;
+    for (uint64_t x = 0; x < 256; ++x) {
+        unsigned native = transform(unsigned(x));
+        observed.insert(native);
+        q.witness = &x;
+        q.witness_count = q.replay_only = 1;
+        q.target.value = native;
+        auto answer = program.check(q);
+        assert(answer.proposal == XV_ACCEPTED && answer.verdict == XV_REACHABLE);
+        q.target.value ^= 1;
+        assert(program.check(q).proposal == XV_REJECTED);
+        assert(answer.witness.size() == 1 && answer.witness[0] == x);
+    }
+    xv_range range{"x", 0, 255};
+    q.witness = nullptr;
+    q.witness_count = q.replay_only = 0;
+    q.ranges = &range;
+    q.range_count = 1;
+    q.max_cases = 256;
+    for (unsigned n = 0; n < 32; ++n) {
+        q.target.value = n;
+        auto verdict = program.check(q).verdict;
+        assert(verdict == (observed.count(n) ? XV_REACHABLE : XV_UNREACHABLE));
+    }
+    q.ranges = nullptr;
+    q.range_count = 0;
+    q.replay_only = 1;
+    for (unsigned width : {16u, 32u, 64u}) {
+        auto name = "swap" + std::to_string(width);
+        auto swap = openEntry(file, name.c_str(), indexed);
+        uint64_t seed = 12345;
+        for (unsigned i = 0; i < 128; ++i) {
+            seed = seed * UINT64_C(6364136223846793005) + 1;
+            uint64_t x = seed >> (64-width), y = x, reversed = 0;
+            for (unsigned j = 0; j < width/8; ++j, y /= 256)
+                reversed = reversed * 256 + y % 256;
+            q.target.value = reversed;
+            q.witness = &x;
+            q.witness_count = 1;
+            assert(swap.check(q).proposal == XV_ACCEPTED);
+        }
+    }
+    for (auto name : {"toggled", "restricted", "set"}) {
+        auto memory = openEntry(file, name, indexed, 1);
+        for (unsigned n : {0u, 1u, 32u, 33u, 1000000u, 0xffffffffu}) {
+            uint64_t inputs[] = {1, n, 51};
+            q.witness = inputs;
+            q.witness_count = 3;
+            unsigned expected = !n ? 51u : name[0] == 't' ? 51u ^ (90u * (n & 1u))
+                                         : name[0] == 'r' ? (51u & 90u) : (51u | 90u);
+            q.target = {"$return", "$result", XV_EQ, expected};
+            auto answer = memory.check(q);
+            if (answer.proposal != XV_ACCEPTED)
+                std::cerr << name << " " << n << " " << answer.reason << "\n";
+            assert(answer.proposal == XV_ACCEPTED);
+            if (n > 32) assert(answer.summaries);
+            q.target = {"$exit", "$written", XV_EQ, n != 0};
+            assert(memory.check(q).proposal == XV_ACCEPTED);
+            q.target = {"$exit", "$changed", XV_EQ, expected != 51};
+            assert(memory.check(q).proposal == XV_ACCEPTED);
+        }
+    }
+}
+static void incremental(const fs::path &dir) {
+    auto source = (dir / "unit.c").string();
+    auto header = dir / "value.h";
+    auto path = (dir / "unit.xvi").string();
+    std::ofstream(header) << "#define VALUE 5u\n";
+    const char *common = "#include \"value.h\"\nunsigned helper(void){return VALUE;}\n"
+                         "unsigned outer(void){return helper();}\nunsigned stable(void){return 8;}\n";
+    std::ofstream(source) << common << "unsigned old(void){return 0;}\n";
+    xv::Store db(path, true);
+    db.lift(source, {});
+    assert(db.refresh(source, {}).unchanged == 4);
+    std::ofstream(header) << "#define VALUE 6u\n";
+    std::ofstream(source) << common << "unsigned added(void){return 9;}\n";
+    auto delta = db.refresh(source, {});
+    assert(delta.unchanged == 1 && delta.modified == std::vector<std::string>({"helper", "outer"}));
+    assert(delta.added == std::vector<std::string>{"added"});
+    assert(delta.removed == std::vector<std::string>{"old"});
+    auto before = db.rows("SELECT checksum FROM f ORDER BY id");
+    // Fail after a changed helper has already been written. The old caller,
+    // helper and most recent committed delta must all survive together.
+    std::ofstream(header) << "#define VALUE 7u\n";
+    assert(sqlite3_exec(db.db, "CREATE TEMP TRIGGER fail_outer BEFORE INSERT ON f "
+                        "WHEN NEW.id='outer' BEGIN SELECT RAISE(ABORT,'test failure'); END;",
+                        nullptr, nullptr, nullptr) == SQLITE_OK);
+    bool failed = false;
+    try { db.refresh(source, {}); }
+    catch (const std::runtime_error &) { failed = true; }
+    assert(failed && before == db.rows("SELECT checksum FROM f ORDER BY id"));
+    assert(sqlite3_exec(db.db, "DROP TRIGGER fail_outer", nullptr, nullptr, nullptr) == SQLITE_OK);
+    std::ofstream(header) << "#define VALUE 6u\n";
+    failed = false;
+    try { db.refresh(source, {"--unit=" + (dir / "absent.c").string()}); }
+    catch (const std::runtime_error &) { failed = true; }
+    assert(failed && before == db.rows("SELECT checksum FROM f ORDER BY id"));
+    assert(db.rows("SELECT id FROM last_delta ORDER BY id").size() == 4);
+    auto updated = openEntry(path.c_str(), "outer", true);
+    xv_request q{};
+    q.target = {"$return", "$result", XV_EQ, 6};
+    assert(updated.check(q).verdict == XV_REACHABLE);
+    assert(db.refresh(source, {}).unchanged == 4);
+    assert(db.rows("SELECT id FROM last_delta").empty());
+}
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    auto dir = fs::temp_directory_path() / ("xair-oracle-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert(fs::create_directory(dir));
+    auto index = (dir / "oracle.xvi").string();
+    test_c_client(argv[1]);
+    compare(argv[1], false);
+    { xv::Store db(index, true); db.lift(argv[1], {}); }
+    compare(index.c_str(), true);
+    incremental(dir);
+    fs::remove_all(dir);
+    std::cout << "Native oracle, replay, exclusions, snapshots, C and C++ clients passed\n";
+}

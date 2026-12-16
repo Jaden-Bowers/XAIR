@@ -16,9 +16,21 @@ inline std::optional<Function> memoryRecurrence(const Function &f) {
         auto &s = f.slots[id];
         return !s.pointer && !s.fp && !s.sign && s.count == 1 && s.bits == bits;
     };
-    const auto &head = f.code.front(), &exit = f.code.back();
+    // C++ emits an explicit integer-to-bool conversion for if (n).
+    Id branch = 0, condition = 1;
+    if (f.code.front().op == Op::cast) {
+        auto &cast = f.code.front();
+        if (cast.a != 1 || cast.dst >= f.slots.size())
+            return {};
+        auto &flag = f.slots[cast.dst];
+        if (flag.bits != 1 || flag.pointer || flag.fp || flag.count != 1)
+            return {};
+        branch = 1;
+        condition = cast.dst;
+    }
+    const auto &head = f.code[branch], &exit = f.code.back();
     if (!word(1) || (bits != 32 && bits != 64) || head.op != Op::branch ||
-        head.a != 1 || head.alt != f.code.size() - 1 || exit.op != Op::ret || exit.a != none)
+        head.a != condition || head.alt != f.code.size() - 1 || exit.op != Op::ret || exit.a != none)
         return {};
     std::vector<Id> steps;
     std::vector<bool> defined(f.slots.size());
@@ -31,7 +43,7 @@ inline std::optional<Function> memoryRecurrence(const Function &f) {
                 return {};
             defined[op.dst] = true;
         }
-        if (pc && op.op != Op::nop)
+        if (pc > branch && op.op != Op::nop)
             steps.push_back(pc);
     }
     if (steps.size() != 7 && steps.size() != 8)
@@ -58,18 +70,40 @@ inline std::optional<Function> memoryRecurrence(const Function &f) {
         return {};
     auto &delta = at(update), &load = at(update + 1), &op = at(update + 2), &store = at(update + 3);
     if (delta.op != Op::constant || !word(delta.dst) || load.op != Op::load || load.a != 0 ||
-        !word(load.dst) || (op.op != Op::add && op.op != Op::sub) || op.a != load.dst ||
+        !word(load.dst) || (op.op != Op::add && op.op != Op::sub && op.op != Op::bxor &&
+                            op.op != Op::band && op.op != Op::bor) || op.a != load.dst ||
         op.b != delta.dst || !word(op.dst) || store.op != Op::store || store.a != 0 ||
         store.b != op.dst)
         return {};
     Function folded = f;
     folded.code[steps[dec + 2]] = Inst{};
+    // AND and OR are idempotent for any positive count. XOR applies the
+    // mask on odd counts only. Retain the store even for even counts.
+    if (op.op == Op::band || op.op == Op::bor)
+        return folded;
+    Id multiplier = 1;
+    if (op.op == Op::bxor) {
+        multiplier = Id(folded.slots.size());
+        folded.slots.push_back({"", bits});
+        folded.code[steps[update]].next = Id(folded.code.size());
+        Inst oneBit;
+        oneBit.op = Op::constant;
+        oneBit.dst = multiplier;
+        oneBit.imm = 1;
+        folded.code.push_back(oneBit);
+        Inst parity;
+        parity.op = Op::band;
+        parity.a = 1;
+        parity.b = parity.dst = multiplier;
+        folded.code.push_back(parity);
+    } else {
+        folded.code[steps[update]].next = Id(folded.code.size());
+    }
     auto &scale = folded.code.emplace_back();
     scale.op = Op::mul;
     scale.dst = scale.a = delta.dst;
-    scale.b = 1;
+    scale.b = multiplier;
     scale.next = steps[update] + 1;
-    folded.code[steps[update]].next = Id(folded.code.size() - 1);
     return folded;
 }
 struct Linear {

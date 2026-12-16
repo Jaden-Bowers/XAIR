@@ -1,6 +1,7 @@
 #pragma once
 #include "ir.hpp"
 #include "xair_verify.h"
+#include "xair/xair_bits.h"
 #include <algorithm>
 #include <chrono>
 #include <deque>
@@ -27,7 +28,7 @@ inline void require(bool b, const std::string &message) {
 }
 inline Word mask(unsigned bits) {
     require(bits && bits <= 64, "invalid integer width");
-    return UINT64_MAX >> (64 - bits);
+    return xair_low_mask(bits);
 }
 inline bool constantData(const std::string &name) {
     return name.rfind("@array:", 0) == 0 || name.rfind("@literal:", 0) == 0 ||

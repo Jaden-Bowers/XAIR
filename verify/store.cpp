@@ -1,6 +1,7 @@
 #include "store.hpp"
 #include "engine.hpp"
 #include <fstream>
+#include <filesystem>
 #include <iomanip>
 #include <rapidjson/document.h>
 #include <rapidjson/istreamwrapper.h>
@@ -325,7 +326,9 @@ Program decodeProgram(const std::string &row) {
 }
 } // namespace
 void Store::lift(const std::string &path, const std::vector<std::string> &flags) {
-    exec(db, "BEGIN; CREATE TABLE f(id TEXT PRIMARY KEY,body TEXT,checksum TEXT,error TEXT);");
+    exec(db, "BEGIN; CREATE TABLE f(id TEXT PRIMARY KEY,body TEXT,checksum TEXT,error TEXT);"
+             "CREATE TABLE source_identity(path TEXT NOT NULL);");
+    Statement(db, "INSERT INTO source_identity VALUES(?)").insert({std::filesystem::canonical(path).string()});
     Statement insert(db, "INSERT INTO f VALUES(?,?,?,?)");
     each_source(path, flags, [&](const std::string &id, const LoadEntry &load) {
         std::string data, error;
@@ -337,6 +340,57 @@ void Store::lift(const std::string &path, const std::vector<std::string> &flags)
         insert.insert({id, data, digest(id + "\n" + data), error});
     });
     exec(db, "PRAGMA user_version=2; COMMIT;");
+}
+Changes Store::refresh(const std::string &path, const std::vector<std::string> &flags) {
+    // Reparse the full build context so headers, flags and indirect changes
+    // participate in invalidation. Compare one complete entry closure at a
+    // time. Readers see either the previous revision or the committed one.
+    Changes changes;
+    exec(db, "BEGIN IMMEDIATE");
+    try {
+        check(rows("PRAGMA user_version") == std::vector<std::string>{"2"} &&
+                  rows("SELECT path FROM source_identity") ==
+                      std::vector<std::string>{std::filesystem::canonical(path).string()},
+              "snapshot source mismatch");
+        exec(db, "CREATE TEMP TABLE current_ids(id TEXT PRIMARY KEY)");
+        Statement seen(db, "INSERT INTO current_ids VALUES(?)");
+        Statement write(db, "INSERT OR REPLACE INTO f(id,body,checksum,error) VALUES(?,?,?,?)");
+        each_source(path, flags, [&](const std::string &id, const LoadEntry &load) {
+            seen.insert({id});
+            std::string data, error;
+            try {
+                data = encodeProgram(load(id));
+            } catch (const std::runtime_error &e) {
+                error = e.what();
+            }
+            auto sum = digest(id + "\n" + data);
+            auto old = rows("SELECT checksum FROM f WHERE id=?", id);
+            if (!old.empty() && old.front() == sum &&
+                rows("SELECT error FROM f WHERE id=?", id).at(0) == error &&
+                rows("SELECT body FROM f WHERE id=?", id).at(0) == data) {
+                ++changes.unchanged;
+                return;
+            }
+            (old.empty() ? changes.added : changes.modified).push_back(id);
+            write.insert({id, data, sum, error});
+        });
+        changes.removed = rows("SELECT id FROM f EXCEPT SELECT id FROM current_ids ORDER BY id");
+        exec(db, "CREATE TABLE IF NOT EXISTS last_delta(id TEXT PRIMARY KEY, kind TEXT NOT NULL);"
+                 "DELETE FROM last_delta;");
+        Statement delta(db, "INSERT INTO last_delta VALUES(?,?)");
+        for (const auto &id : changes.added)
+            delta.insert({id, "added"});
+        for (const auto &id : changes.modified)
+            delta.insert({id, "modified"});
+        for (const auto &id : changes.removed)
+            delta.insert({id, "removed"});
+        exec(db, "DELETE FROM f WHERE id NOT IN (SELECT id FROM current_ids);"
+                 "DROP TABLE current_ids; COMMIT");
+    } catch (...) {
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        throw;
+    }
+    return changes;
 }
 Program Store::load(const std::string &entry) const {
     auto error = rows("SELECT error FROM f WHERE id=?", entry);

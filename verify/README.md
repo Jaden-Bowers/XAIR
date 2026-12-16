@@ -4,6 +4,8 @@ This optional C++17 library accepts a fixed problem from a client and checks can
 
 ## Verification strategy
 
+See the [cross-frontend qualification results](qualification.md) for the native oracle, incremental refresh measurements and current limits.
+
 See the [memory-effect results](memory-effects.md), [previous candidate-state benchmark](domains.md) and [original single-file and linked controls](prefix-coverage.md).
 
 ### Ordered candidate states
@@ -213,6 +215,29 @@ For unsigned single-input functions the [recurrence checker](recurrence.hpp) rec
 A process allows four concurrent solver calls through the API. The local symbolic context has a 256 MiB budget. Horn search limits relations, terms, time and solver work. There is no hard in-process Z3 memory cap. Linux --isolate puts import and all repeats in one worker with a 2 GiB address-space limit and a 30-second alarm. Timeouts within the library are cooperative. A worker killed by the supervisor gives no definite result for the unfinished query.
 
 ## Repeated queries
+
+### Incremental typed snapshots
+
+```sh
+g=build/verify/xair_graph
+"$g" lift main.c project.xvi --partial --unit=helpers.c
+"$g" bench-heap project.xvi
+# After editing a source file or header, repeat the original build arguments.
+"$g" refresh main.c project.xvi --partial --unit=helpers.c
+"$g" bench-delta project.xvi
+```
+
+Refresh requires a typed snapshot created with source identity metadata. Rebuild older snapshots once. The canonical primary file must match. Pass the entire helper list and all flags on every refresh. The lifter reparses these inputs and compares each serialized entry with its previous closure, including referenced helpers and import diagnostics. It rewrites only changed entries, adds new ones and deletes removed ones in one SQLite transaction. Parse or transaction failure preserves the previous revision. Individual lowering failures become diagnostic rows.
+
+Refresh prints tab-separated change kinds and names. Delete results for removed names. `bench-delta` reruns the first-return heap query on added and modified names from the last successful refresh. Consume the delta before refreshing again. Recheck everything if the verifier, query, contract or resource policy changes. A delta tracks the lifted representation and does not identify every textual change. Use separate snapshots for separate configurations. Existing sessions keep their previous program until reopened.
+
+### C and C++ clients
+
+Link the build-tree target `XAIR::verify`. The [C header](include/xair_verify.h) exposes `xair_verify_v1()` for version and structure size negotiation. Check for a null table before calling through it. Zero-initialize configurations and requests. A zero return from `api->check` indicates an invalid or failed API call. A successful call can produce `XV_UNKNOWN`. The session owns the C result pointers until the next check or close. Existing direct functions remain available.
+
+The [C++17 wrapper](include/xair_verify.hpp) manages session lifetime and copies results, including trace and witness storage. Use one thread per session. The [C client](tests/client.c) and [C++ qualification test](tests/qualification.cpp) show both APIs in use.
+
+### Query cache
 
 The session retains up to 4,096 pure value summaries and 16 checked exclusions. A private --cache directory stores records up to 256 KiB each. Manage overall disk usage externally. SHA-256 covers the semantic version, ABI and all lowered dependencies including callee bodies. The query key also includes position, operand, comparison and all input ranges. A changed helper invalidates the caller when reopened. Disk witnesses are replayed and user invariants are checked again. Other disk exclusions are audit records only. Supplied evidence always receives its own check. Pure summaries and fast exclusion reuse are session-local.
 
