@@ -32,7 +32,7 @@ struct Machine {
     Word serial = 0, allocated = 0;
     std::deque<Slot> backing;
     std::map<std::string, Word> constants;
-    std::unordered_set<Word> readonly, literals, dynamic;
+    std::unordered_set<Word> readonly, literals, dynamic, opaque;
     std::map<Word, std::string> views;
     std::map<Word, std::map<std::string, Word>> members;
     std::unordered_set<Word> rawAccess;
@@ -137,6 +137,7 @@ struct Machine {
     Word access(Word token, const Slot &type, bool store, Word value = 0) {
         auto p = pointers.at(token);
         auto &c = deref(p);
+        require(!opaque.count(c.id), "opaque global access");
         require(!store || (!p.readOnly && !readonly.count(c.id)), "write to read-only storage");
         if (dynamic.count(c.id)) {
             require(!members.count(c.id), "byte access to allocated record");
@@ -570,6 +571,10 @@ struct Machine {
                     break;
                 }
                 auto id = op.args.at(selected - 1);
+                if (op.name.rfind("@callback-zero:", 0) == 0) {
+                    put(ptr({0, 0, 0, 0, op.name + "#" + std::to_string(selected)}));
+                    break;
+                }
                 if (root && op.imm == 1)
                     owned.insert(id);
                 auto &cell = f.cells.at(id);
@@ -650,9 +655,72 @@ struct Machine {
             case Op::call:
             case Op::indirect: {
                 auto name = op.op == Op::call ? op.name : pointers.at(get(op.a)).function;
+                if (op.op == Op::indirect && name.rfind("@callback-zero:", 0) == 0) {
+                    require(name.substr(0, name.rfind('#')) == op.name && op.dst != none &&
+                                !fn.slots.at(op.dst).pointer && !fn.slots.at(op.dst).fp,
+                            "callback input signature mismatch");
+                    for (auto id : op.args)
+                        (void)get(id);
+                    put(0);
+                    break;
+                }
                 if (op.op == Op::indirect)
                     require(!name.empty() && name != r.s.fn.name, "unresolved or recursive callback");
                 if (op.op == Op::call && !name.empty() && name.front() == '@') {
+                    if (name.rfind("@opaque:", 0) == 0 || name.rfind("@state:", 0) == 0) {
+                        auto &token = constants[name];
+                        if (!token) {
+                            bool input = name.rfind("@state:", 0) == 0;
+                            token = storage({"", input ? unsigned(op.imm) : 8u, false, 1, false, false,
+                                             fn.slots.at(op.dst).type},
+                                            input);
+                            auto &cell = deref(pointers.at(token));
+                            if (input) {
+                                auto &entry = r.s.fn;
+                                Id j = 0;
+                                while (j < entry.params && entry.slots[j].name != name)
+                                    ++j;
+                                require(j < entry.params, "missing global input");
+                                write(cell, read(frames.front().cells.at(j)));
+                                if (r.goal.effect != Effect::none)
+                                    watched.insert(pointers.at(token).slot);
+                            } else
+                                opaque.insert(cell.id);
+                        }
+                        put(token);
+                        break;
+                    }
+                    if (name == "@distance") {
+                        auto a = pointers.at(get(op.args.at(0))), b = pointers.at(get(op.args.at(1)));
+                        deref(a);
+                        deref(b);
+                        auto delta = __int128(a.offset) - b.offset;
+                        require(op.imm && a.object == b.object && delta % op.imm == 0,
+                                "incompatible pointer difference");
+                        put(Word(delta / op.imm));
+                        break;
+                    }
+                    if (name.rfind("@fp:", 0) == 0) {
+                        auto id = op.args.at(0);
+                        auto value = decode(get(id), fn.slots.at(id));
+                        if (name == "@fp:__builtin_isnan")
+                            put(value.isNaN());
+                        else if (name == "@fp:__builtin_isinf_sign")
+                            put(value.isInfinity() ? (value.isNegative() ? Word(-1) : 1) : 0);
+                        else {
+                            require(!value.isNaN(), "unspecified NaN payload");
+                            if (name == "@fp:fabs" || name == "@fp:fabsf")
+                                value.clearSign();
+                            else if (name == "@fp:floor" || name == "@fp:floorf")
+                                value.roundToIntegral(Float::rmTowardNegative);
+                            else if (name == "@fp:ceil" || name == "@fp:ceilf")
+                                value.roundToIntegral(Float::rmTowardPositive);
+                            else
+                                throw std::runtime_error("unknown floating builtin");
+                            put(value.bitcastToAPInt().getZExtValue());
+                        }
+                        break;
+                    }
                     if (constantData(name)) {
                         put(data(op, fn.slots.at(op.dst)));
                         break;

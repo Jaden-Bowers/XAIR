@@ -577,6 +577,30 @@ int main(int argc, char **argv) {
     q.range_count = 1;
     check(XV_UNKNOWN);
     auto effects = dir / "effects.c";
+    {
+        auto a = tmp / "a.c", b = tmp / "b.c", snapshot = tmp / "linked.xvi";
+        std::ofstream(a) << "static int same(void){return 1;} extern int other(void);"
+                            "int read_next(void){int i=same(); return i+other();}";
+        std::ofstream(b) << "static int same(void){return 41;} int other(void){return same();}";
+        {
+            xv::Store db(snapshot.string(), true);
+            db.lift(a.string(), {"--partial", "--unit=" + b.string()});
+        }
+        open("read_next", false, true, snapshot);
+        check(XV_REACHABLE);
+        auto input = tmp / "globals.xvi";
+        {
+            xv::Store db(input.string(), true);
+            db.lift(effects.string(), {"--partial", "--global-inputs"});
+        }
+        open("read_next", false, true, input);
+        uint64_t initial = 41;
+        q.witness = &initial;
+        q.witness_count = 1;
+        check(XV_REACHABLE, XV_ACCEPTED);
+        initial = 40;
+        check(XV_UNKNOWN, XV_REJECTED);
+    }
     auto savedEffects = tmp / "effects.xvi";
     open("callback_write", false, false, effects, false, 1, 0, true);
     q.target = {"$exit", "$written", XV_EQ, 1};
@@ -652,6 +676,46 @@ int main(int argc, char **argv) {
         check(XV_UNREACHABLE);
         modeled("reset_global");
         check(XV_UNREACHABLE);
+        modeled("blocked_multiple");
+        q.target.value = 0;
+        check(XV_UNKNOWN);
+        modeled("blocked_constant");
+        q.target.value = 0;
+        check(XV_UNREACHABLE);
+        q.target.value = UINT32_MAX;
+        check(XV_UNKNOWN);
+        modeled("blocked_zero");
+        q.target.value = 0;
+        check(XV_UNKNOWN);
+        modeled("escaped_cursor", 1);
+        q.target.value = 0;
+        q.max_cases = 32;
+        check(XV_REACHABLE);
+        modeled("contradictory", 2);
+        q.target.value = 2;
+        check(XV_UNREACHABLE);
+        modeled("possible_null", 2);
+        q.target.value = 2;
+        check(XV_UNKNOWN);
+        modeled("advanced", 1);
+        q.target.value = 0;
+        check(XV_UNREACHABLE);
+        modeled("reset_cursor", 1);
+        q.target.value = 0;
+        q.max_cases = 32;
+        check(XV_REACHABLE);
+        modeled("optional_step", 1);
+        q.target.value = 0;
+        q.max_cases = 32;
+        check(XV_REACHABLE);
+        modeled("invoke_reader", 2);
+        q.target.value = 0;
+        q.max_cases = 32;
+        check(XV_REACHABLE);
+        modeled("distance", 1);
+        q.target.value = 1;
+        q.max_cases = 32;
+        check(XV_REACHABLE);
         modeled("global_steps");
         check(XV_REACHABLE);
         q.target = {"$exit", "$changed", XV_EQ, 1};

@@ -34,10 +34,17 @@ struct Units {
     bool partial = false;
     bool allocators = false;
     bool globals = false;
+    bool globalInputs = false;
     bool typedBuffers = false;
     std::map<std::string, Word> states;
     std::map<std::string, std::string> callbacks;
     std::vector<std::unique_ptr<ASTUnit>> trees;
+    std::string unitId(const ASTContext &ctx) const {
+        for (size_t i = 0; i < trees.size(); ++i)
+            if (&trees[i]->getASTContext() == &ctx)
+                return "tu" + std::to_string(i);
+        reject("missing translation unit");
+    }
     std::map<std::string, std::vector<const FunctionDecl *>> definitions;
     std::map<std::string, const FunctionDecl *> pending;
     std::string abi;
@@ -60,6 +67,18 @@ struct Units {
     }
     const FunctionDecl *unique(const std::string &name) const {
         auto it = definitions.find(name);
+        if (it != definitions.end() && it->second.size() > 1 && trees.size() > 1) {
+            const FunctionDecl *local = nullptr;
+            for (auto *candidate : it->second)
+                if (&candidate->getASTContext() == &trees.front()->getASTContext() &&
+                    !candidate->isExternallyVisible()) {
+                    if (local)
+                        reject("ambiguous local definition " + name);
+                    local = candidate;
+                }
+            if (local)
+                return local;
+        }
         if (it == definitions.end() || it->second.size() != 1)
             reject("missing or ambiguous definition " + name);
         return it->second.front();
@@ -86,6 +105,10 @@ struct Units {
         }
         if (decl != fd)
             checkCallable(fd);
+        if (!fd->isExternallyVisible() && trees.size() > 1 &&
+            &fd->getASTContext() != &trees.front()->getASTContext()) {
+            name += "#" + unitId(fd->getASTContext());
+        }
         auto ins = pending.emplace(name, fd);
         if (!ins.second && ins.first->second != fd)
             reject("ambiguous reachable function " + name);
@@ -94,6 +117,7 @@ struct Units {
 };
 
 class Lower {
+    const FunctionDecl *sourceFunction = nullptr;
     Units &units;
     ASTContext &ctx;
     Function f;
@@ -128,6 +152,23 @@ class Lower {
         if (t->isPointerType()) {
             if (ctx.getTypeSize(t) != 64 || t->getPointeeType().isVolatileQualified())
                 reject("unsupported pointer type");
+            // For a caller-supplied callback a concrete, typed function
+            // returning zero is one possible witness. Never substitute for
+            // a named external function or an unresolved non-input.
+            if (units.partial && !ctx.getLangOpts().CPlusPlus)
+                if (auto *proto = t->getPointeeType()->getAs<FunctionProtoType>()) {
+                    auto result = proto->getReturnType();
+                    if (!proto->isVariadic() && !proto->getNoReturnAttr() &&
+                        proto->getCallConv() == CC_C && result->isIntegerType() &&
+                        !result->isBitIntType() && ctx.getTypeSize(result) <= 64)
+                        return {"",
+                                64,
+                                false,
+                                1,
+                                true,
+                                false,
+                                "@callback-zero:" + storageType(t->getPointeeType())};
+                }
             return {"", 64, false, 1, true, false, storageType(t->getPointeeType())};
         }
         auto name = storageType(t);
@@ -211,8 +252,15 @@ class Lower {
             scalar(e->getType());
         if (auto *r = dyn_cast<DeclRefExpr>(e)) {
             auto *v = dyn_cast<VarDecl>(r->getDecl());
+            if (v && v->hasGlobalStorage() && units.globalInputs && v->getType()->isRecordType() &&
+                !v->getType().isVolatileQualified() && !v->isWeak() && !v->hasAttr<AliasAttr>() &&
+                v->getTLSKind() == VarDecl::TLS_None) {
+                auto id = result(scalar(ctx.getPointerType(v->getType())), Op::call);
+                f.code.back().name = "@opaque:" + globalName(v);
+                return {none, id};
+            }
             if (v && v->hasGlobalStorage() && v->getType()->isIntegerType() &&
-                (units.globals || units.states.count(v->getNameAsString())))
+                (units.globals || units.globalInputs || units.states.count(v->getNameAsString())))
                 return {none, scalarAddress(v)};
             return {local(r), none};
         }
@@ -284,9 +332,12 @@ class Lower {
         if (auto *u = dyn_cast<UnaryOperator>(e); u && u->getOpcode() == UO_Deref)
             return {none, eval(u->getSubExpr())};
         if (auto *sub = dyn_cast<ArraySubscriptExpr>(e)) {
-            if (sub->HasSideEffects(ctx))
+            if (sub->HasSideEffects(ctx) &&
+                !(stable(sub->getBase()) && isa<UnaryOperator>(sub->getIdx()->IgnoreParenImpCasts()) &&
+                  cast<UnaryOperator>(sub->getIdx()->IgnoreParenImpCasts())->isIncrementDecrementOp() &&
+                  stable(cast<UnaryOperator>(sub->getIdx()->IgnoreParenImpCasts())->getSubExpr())))
                 reject("effectful subscript");
-            Id base = eval(sub->getBase()), index = eval(sub->getIdx());
+            Id base = eval(sub->getBase()), index = eval(sub->getIdx(), true);
             return {none,
                     result({"", 64, false, 1, true}, Op::offset, base, index, stride(e->getType()))};
         }
@@ -408,6 +459,15 @@ class Lower {
                 return v;
             }
         }
+        if (auto *in = cursor(rhs);
+            in && e->getOpcode() == BO_Assign && isa<DeclRefExpr>(lhs->IgnoreParens()) &&
+            lhs->getType()->isIntegerType() && !lhs->getType().isConstQualified() &&
+            rhs->IgnoreParenImpCasts()->getType()->isIntegerType()) {
+            auto v = result(scalar(rhs->IgnoreParenImpCasts()->getType()), Op::load, adjust(in));
+            v = convert(v, scalar(lhs->getType()));
+            assign(locate(lhs), v);
+            return v;
+        }
         if (lhs->HasSideEffects(ctx) || lhs->getType().isConstQualified())
             reject("effectful or const destination");
         bool called = isa<CallExpr>(rhs->IgnoreParenImpCasts());
@@ -460,6 +520,12 @@ class Lower {
         assign(p, updated);
         return e->isPostfix() ? old : updated;
     }
+    std::string globalName(const VarDecl *v) const {
+        if (v->hasExternalFormalLinkage())
+            return v->getNameAsString();
+        return v->getNameAsString() + "#" + units.unitId(ctx) + "#" +
+               std::to_string(v->getCanonicalDecl()->getLocation().getRawEncoding());
+    }
     Id scalarAddress(const VarDecl *v) {
         auto type = v->getType();
         auto elem = scalar(type);
@@ -476,13 +542,17 @@ class Lower {
         }
         auto name = v->getNameAsString();
         auto binding = units.states.find(name);
-        auto &sm = ctx.getSourceManager();
+        if (units.globalInputs && !type.isConstQualified() && binding == units.states.end()) {
+            auto id = result(scalar(ctx.getPointerType(type)), Op::call, none, none, elem.bits);
+            f.code.back().name = "@state:" + globalName(v);
+            return id;
+        }
         std::string key = type.isConstQualified() ? "@array:" : "@global:";
         if (v->hasExternalFormalLinkage() && v->getDeclContext()->isTranslationUnit() &&
             !ctx.getLangOpts().CPlusPlus)
             key += "symbol#" + name;
         else
-            key += sm.getBufferName(sm.getLocForStartOfFile(sm.getMainFileID())).str() + "#scalar#" +
+            key += units.unitId(ctx) + "#scalar#" +
                    std::to_string(v->getCanonicalDecl()->getLocation().getRawEncoding());
         if (binding != units.states.end()) {
             if (owner || !v->hasExternalStorage() || !v->getDeclContext()->isTranslationUnit() ||
@@ -527,7 +597,7 @@ class Lower {
         if (auto *lit = dyn_cast<clang::StringLiteral>(expr)) {
             if (lit->getCharByteWidth() != 1 || lit->getLength() >= n)
                 reject("unsupported string");
-            key = "@literal:" + identity(lit->getBeginLoc());
+            key = "@literal:" + units.unitId(ctx) + "#" + identity(lit->getBeginLoc());
             for (unsigned j = 0; j < lit->getLength(); ++j)
                 values[j] = lit->getCodeUnit(j);
         } else {
@@ -550,9 +620,7 @@ class Lower {
             auto *val = init ? owner->evaluateValue() : nullptr;
             if (init && (!val || !val->isArray() || val->getArraySize() != n))
                 reject("nonconstant array");
-            auto &sm = ctx.getSourceManager();
-            key = std::string(writable ? "@global:" : "@array:") +
-                  sm.getBufferName(sm.getLocForStartOfFile(sm.getMainFileID())).str() + "#" +
+            key = std::string(writable ? "@global:" : "@array:") + units.unitId(ctx) + "#" +
                   identity(owner->getLocation());
             for (unsigned j = 0; init && j < n; ++j) {
                 auto &item = j < val->getArrayInitializedElts() ? val->getArrayInitializedElt(j)
@@ -639,6 +707,12 @@ class Lower {
         if (direct && !direct->getDefinition() && direct->getDeclContext()->isTranslationUnit()) {
             auto name = direct->getNameAsString();
             if (direct->getBuiltinID() &&
+                (name == "floor" || name == "floorf" || name == "ceil" || name == "ceilf" ||
+                 name == "fabs" || name == "fabsf" || name == "__builtin_isnan" ||
+                 name == "__builtin_isinf_sign") &&
+                args.size() == 1 && f.slots.at(args[0]).fp)
+                model = "@fp:" + name;
+            if (direct->getBuiltinID() &&
                 (name == "malloc" || name == "free" || name == "realloc" || name == "calloc" ||
                  (signOnly && (name == "memcmp" || name == "strcmp" || name == "strncmp")) ||
                  name == "strcpy" || name == "memchr"))
@@ -658,6 +732,8 @@ class Lower {
             }
         }
         Id i = emit(direct || !model.empty() ? Op::call : Op::indirect, dst, target);
+        if (!direct && model.empty())
+            f.code[i].name = scalar(e->getCallee()->getType()).type;
         f.code[i].args = std::move(args);
         if (!model.empty()) {
             auto &actual = f.code[i].args;
@@ -827,7 +903,7 @@ class Lower {
     bool isolated(const Expr *e) const {
         if (!e->HasSideEffects(ctx))
             return true;
-        if (units.globals || !units.states.empty())
+        if (units.globals || units.globalInputs || !units.states.empty())
             return false;
         auto *call = dyn_cast<CallExpr>(e->IgnoreParenImpCasts());
         if (!call || !call->getDirectCallee())
@@ -980,6 +1056,20 @@ class Lower {
             };
             Id a = operand(lhs, rhs), v = operand(rhs, lhs);
             if (lhs->getType()->isPointerType() || rhs->getType()->isPointerType()) {
+                if (b->getOpcode() == BO_Sub && lhs->getType()->isPointerType()) {
+                    auto step = stride(lhs->getType()->getPointeeType());
+                    if (rhs->getType()->isPointerType()) {
+                        auto id = result(s, Op::call, none, none, step);
+                        f.code.back().name = "@distance";
+                        f.code.back().args = {a, v};
+                        return id;
+                    }
+                    if (f.slots.at(v).bits < 64 || f.slots.at(v).sign) {
+                        Slot delta{"", 64, true};
+                        auto index = result(delta, Op::neg, convert(v, delta));
+                        return result(s, Op::offset, a, index, step);
+                    }
+                }
                 if (b->getOpcode() == BO_Add && s.pointer) {
                     if (rhs->getType()->isPointerType())
                         std::swap(a, v);
@@ -1343,8 +1433,8 @@ class Lower {
                 if (auto *vd = dyn_cast<VarDecl>(decl)) {
                     if (!(vd->isStaticLocal() &&
                           (vd->getType()->isArrayType() ||
-                           (units.globals && vd->getType()->isIntegerType())) &&
-                          (vd->getType().isConstQualified() || units.globals) &&
+                           ((units.globals || units.globalInputs) && vd->getType()->isIntegerType())) &&
+                          (vd->getType().isConstQualified() || units.globals || units.globalInputs) &&
                           (!vd->hasInit() || vd->hasConstantInitialization())))
                         declare(vd, false);
                 } else if (auto *td = dyn_cast<TypedefNameDecl>(decl)) {
@@ -1357,7 +1447,9 @@ class Lower {
         }
         if (auto *ret = dyn_cast<ReturnStmt>(s)) {
             Id value = ret->getRetValue() ? eval(ret->getRetValue(), true) : none;
-            emit(Op::ret, none, value);
+            auto id = emit(Op::ret, none, value);
+            if (units.partial && value != none)
+                annotateReturn(f.code[id], ret);
             return;
         }
         if (auto *test = dyn_cast<IfStmt>(s)) {
@@ -1421,7 +1513,137 @@ class Lower {
 
   public:
     Lower(Units &u, ASTContext &context) : units(u), ctx(context) {}
+    // A constant expression constrains the value even when the entire
+    // incoming state is arbitrary. It cannot establish a path to the site.
+    // In C an object pointer produced by array arithmetic designates
+    // an element or the one-past position. No such value is null.
+    // For a returned local also require a dominating update, no alternate
+    // assignment and no escape of its address.
+    bool cursorResult(const ReturnStmt *ret) {
+        auto *expr = ret->getRetValue()->IgnoreParenImpCasts();
+        if (auto *b = dyn_cast<BinaryOperator>(expr))
+            return (b->getOpcode() == BO_Add || b->getOpcode() == BO_Sub) &&
+                   b->getType()->isPointerType() && b->getType()->getPointeeType()->isObjectType();
+        auto *ref = dyn_cast<DeclRefExpr>(expr);
+        auto *v = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+        auto *body = dyn_cast<CompoundStmt>(sourceFunction->getBody());
+        if (!v || !body || !v->hasLocalStorage() || !v->getType()->isPointerType() ||
+            v->getType().isVolatileQualified())
+            return false;
+        auto same = [&](const Expr *e) {
+            auto *r = dyn_cast<DeclRefExpr>(e->IgnoreParenImpCasts());
+            return r && r->getDecl() == v;
+        };
+        bool updated = false;
+        for (auto *stmt : body->body()) {
+            if (stmt == ret)
+                return updated;
+            std::vector<const Stmt *> todo{stmt};
+            while (!todo.empty()) {
+                auto *s = todo.back();
+                todo.pop_back();
+                if (!s)
+                    continue;
+                if (isa<GotoStmt, IndirectGotoStmt, AsmStmt, StmtExpr, LabelStmt, BlockExpr, SwitchCase>(
+                        s))
+                    return false;
+                if (auto *call = dyn_cast<CallExpr>(s);
+                    call && call->getDirectCallee() &&
+                    call->getDirectCallee()->getNameAsString() == "__builtin_addressof")
+                    return false;
+                if (auto *u = dyn_cast<UnaryOperator>(s);
+                    u && u->getOpcode() == UO_AddrOf && same(u->getSubExpr()))
+                    return false;
+                if (auto *b = dyn_cast<BinaryOperator>(s);
+                    b && b->isAssignmentOp() && same(b->getLHS()) && b->getOpcode() != BO_AddAssign &&
+                    b->getOpcode() != BO_SubAssign)
+                    return false;
+                for (auto *child : s->children())
+                    todo.push_back(child);
+            }
+            // Follow only operations that unconditionally evaluate this operand.
+            auto *part = dyn_cast<Expr>(stmt);
+            while (part) {
+                part = part->IgnoreParenCasts();
+                if (auto *u = dyn_cast<UnaryOperator>(part)) {
+                    if (u->isIncrementDecrementOp() && same(u->getSubExpr()))
+                        updated = true;
+                    part = u->getSubExpr();
+                } else if (auto *b = dyn_cast<BinaryOperator>(part)) {
+                    if ((b->getOpcode() == BO_AddAssign || b->getOpcode() == BO_SubAssign) &&
+                        same(b->getLHS()))
+                        updated = true;
+                    part = b->isAssignmentOp() && isa<DeclRefExpr>(b->getLHS()->IgnoreParens())
+                               ? b->getRHS()
+                               : b->getLHS();
+                } else if (auto *sub = dyn_cast<ArraySubscriptExpr>(part))
+                    part = sub->getBase();
+                else
+                    break;
+            }
+        }
+        return false;
+    }
+    void annotateReturn(Inst &op, const ReturnStmt *ret) {
+        auto *e = ret->getRetValue();
+        if (e && !ctx.getLangOpts().CPlusPlus && e->getType()->isPointerType() &&
+            e->getType()->getPointeeType()->isObjectType() && cursorResult(ret)) {
+            op.name = "@offset-result";
+            return;
+        }
+        if (!e || !e->getType()->isIntegerType() || e->HasSideEffects(ctx) ||
+            e->getType()->isBitIntType() || ctx.getTypeSize(e->getType()) > 64)
+            return;
+        auto c = e->getIntegerConstantExpr(ctx);
+        if (c) {
+            op.name = "@integer-result";
+            op.imm = c->getZExtValue();
+        }
+    }
+    Function returnSummary(const FunctionDecl *fd, const std::string &reason, bool &multiple) {
+        // Keep the original C return site when its predecessor cannot be
+        // lowered. The entry trap prevents any execution or inferred edge.
+        sourceFunction = fd;
+        if (ctx.getLangOpts().CPlusPlus ||
+            !(fd->getReturnType()->isIntegerType() || fd->getReturnType()->isPointerType()))
+            reject(reason);
+        std::vector<const Stmt *> work{fd->getBody()};
+        const ReturnStmt *first = nullptr;
+        while (!work.empty()) {
+            auto *s = work.back();
+            work.pop_back();
+            if (!s)
+                continue;
+            if (isa<StmtExpr>(s))
+                reject(reason);
+            if (isa<BlockExpr>(s))
+                continue;
+            if (auto *ret = dyn_cast<ReturnStmt>(s)) {
+                if (first) {
+                    multiple = true;
+                    break;
+                }
+                first = ret;
+                continue;
+            }
+            auto mark = work.size();
+            for (auto *child : s->children())
+                work.push_back(child);
+            std::reverse(work.begin() + mark, work.end());
+        }
+        if (!first)
+            reject(reason);
+        f.name = fd->getQualifiedNameAsString();
+        f.code[emit(Op::unsupported)].name = reason;
+        auto dst = add(scalar(fd->getReturnType()));
+        auto &op = f.code[emit(Op::ret, none, dst)];
+        annotateReturn(op, first);
+        if (op.name.empty())
+            reject(reason);
+        return std::move(f);
+    }
     Function lower(const FunctionDecl *fd, bool entry) {
+        sourceFunction = fd;
         f.name = fd->getQualifiedNameAsString();
         if (!fd->getReturnType()->isVoidType())
             scalar(fd->getReturnType());
@@ -1553,6 +1775,9 @@ static Units parse_units(const std::vector<std::string> &paths, const std::vecto
     units.allocators = pos != options.end();
     options.erase(pos, options.end());
     units.globals = std::find(options.begin(), options.end(), "--initial-globals") != options.end();
+    auto inputs = std::remove(options.begin(), options.end(), "--global-inputs");
+    units.globalInputs = inputs != options.end();
+    options.erase(inputs, options.end());
     auto typed = std::remove(options.begin(), options.end(), "--typed-buffers");
     units.typedBuffers = typed != options.end();
     options.erase(typed, options.end());
@@ -1603,6 +1828,8 @@ static Units parse_units(const std::vector<std::string> &paths, const std::vecto
         if (!tree || tree->getDiagnostics().hasErrorOccurred())
             reject("Clang diagnostics");
         auto &ctx = tree->getASTContext();
+        if (units.globalInputs && ctx.getLangOpts().CPlusPlus)
+            reject("global inputs require C");
         // Limit retained syntax trees. Clang's own transient parser
         // allocations are separate from this post-parse accounting.
         for (size_t bytes : {ctx.getASTAllocatedMemory(), ctx.getSideTableAllocatedMemory()}) {
@@ -1627,6 +1854,8 @@ static Program lower_entry(Units &units, const std::string &entry) {
         p.abi += ":default-library-allocators";
     if (units.globals)
         p.abi += ":initial-globals";
+    if (units.globalInputs)
+        p.abi += ":global-inputs";
     if (units.typedBuffers)
         p.abi += ":typed-buffers";
     for (auto &[symbol, value] : units.states)
@@ -1634,6 +1863,7 @@ static Program lower_entry(Units &units, const std::string &entry) {
     for (auto &[symbol, target] : units.callbacks)
         p.abi += ":callback(" + symbol + "=" + target + ")";
     units.request(units.unique(entry));
+    std::map<std::string, const FunctionDecl *> lowered;
     size_t inst = 0;
     while (!units.pending.empty()) {
         auto it = units.pending.begin();
@@ -1641,16 +1871,33 @@ static Program lower_entry(Units &units, const std::string &entry) {
         auto fd = it->second;
         units.pending.erase(it);
         if (p.functions.count(name)) {
-            if (units.unique(name) != fd)
+            if (lowered.at(name) != fd)
                 reject("ambiguous function " + name);
             continue;
         }
         Function f;
+        lowered.emplace(name, fd);
         try {
             f = Lower(units, fd->getASTContext()).lower(fd, name == entry);
+            f.name = name;
         } catch (const std::runtime_error &ex) {
-            if (!units.partial || name == entry)
+            if (!units.partial)
                 throw;
+            if (name == entry) {
+                try {
+                    bool multiple = false;
+                    auto summary =
+                        Lower(units, fd->getASTContext()).returnSummary(fd, ex.what(), multiple);
+                    p.functions.clear();
+                    p.functions.emplace(name, std::move(summary));
+                    p.abi += ":return-summary";
+                    if (!multiple)
+                        p.abi += ":unique-return";
+                    return p;
+                } catch (const std::runtime_error &) {
+                }
+                throw;
+            }
             f.name = name;
             f.code.emplace_back().op = Op::unsupported;
             f.code.back().name = ex.what();
@@ -1670,11 +1917,19 @@ Program from_clang(const std::vector<std::string> &paths, const std::string &ent
 }
 void each_source(const std::string &path, const std::vector<std::string> &flags,
                  const std::function<void(const std::string &, const LoadEntry &)> &visit) {
-    auto units = parse_units({path}, flags);
+    std::vector<std::string> paths{path}, options;
+    for (auto &flag : flags) {
+        if (flag.rfind("--unit=", 0) == 0)
+            paths.push_back(flag.substr(7));
+        else
+            options.push_back(flag);
+    }
+    auto units = parse_units(paths, options);
     auto &sm = units.trees.front()->getSourceManager();
     for (auto &[name, defs] : units.definitions) {
         for (auto *fd : defs) {
-            if (!sm.isWrittenInMainFile(sm.getExpansionLoc(fd->getLocation())))
+            if (&fd->getASTContext() != &units.trees.front()->getASTContext() ||
+                !sm.isWrittenInMainFile(sm.getExpansionLoc(fd->getLocation())))
                 continue;
             visit(name, [&](const std::string &key) { return lower_entry(units, key); });
             break;

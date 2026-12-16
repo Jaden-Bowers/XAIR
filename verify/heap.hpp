@@ -238,6 +238,8 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
     for (auto &binding : pending) {
         auto &op = f.code.emplace_back();
         op.op = Op::choose;
+        if (binding.type.rfind("@callback-zero:", 0) == 0)
+            op.name = binding.type;
         if (owner != none)
             op.imm = binding.old == map.at(owner) ? 1 : 2;
         op.a = binding.selector;

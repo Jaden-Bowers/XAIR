@@ -4,6 +4,8 @@ This optional C++17 library accepts a fixed problem from a client and checks can
 
 ## Build and try it
 
+See [heap and return coverage](prefix-coverage.md) for matched single-file results, linked source results and the assumptions behind each query.
+
 Install SQLite 3 development files alongside the dependencies below. The verifier uses SQLite for indexed source snapshots. See the [full benchmark](benchmark.md) for the population, failures and memory costs.
 
 Use the top-level build with LLVM and Clang 21.1 development files, RapidJSON headers, and the normal XAIR dependencies. The tested target is little-endian x86-64 Ubuntu under WSL with GCC or Clang and Z3 5.0.0. Integer replay uses the compiler's 128-bit integer extension. Set XAIR_VERIFY_JSON to the directory containing rapidjson/document.h when it is outside the include search path.
@@ -60,6 +62,12 @@ By default `$released` assumes input pool roots are individually freeable alloca
 The importer preserves ordinary string literals and up to 4,096 elements of a constant-initialized, nonvolatile, read-only integer array with a visible definition. Missing definitions, pointer tables and writes into immutable data remain unsupported. Ambiguous comparisons of separately emitted string literals can stop replay.
 
 Use `--initial-globals` only when integer globals and static locals start at their constant initializer or static zero state. Each execution shares one cell or array per declaration across calls. A later execution starts fresh. Writes can contribute to `$written` and `$changed`. Prior invocations, thread-local storage and arbitrary external state are outside this contract.
+
+For a C function called with arbitrary prior state, `--global-inputs` exposes supported mutable integer globals as additional witness values. An explicit `--state=NAME=BITS` binding takes precedence. Replay shares the cells across calls. A positive result can depend on a state that program startup never creates. Inspect the listing for state inputs and callback choices. A nonzero selector for an `@callback-zero` input supplies a matching integer-returning callback that returns zero without modifying storage.
+
+For example, use `xair_graph lift main.c project.xvi --partial --allocators --unit=helpers.c --global-inputs`. Repeat `--unit` for additional definitions compiled with the same flags. Only the primary file supplies benchmark entries. With `xair_check`, use `--file helpers.c` for additional source files.
+
+Partial C lifting can retain a return expression when the body fails to lower. Only a contradiction at that return can decide a query from this summary. Specify the return instruction explicitly for a function with multiple returns. A matching constant alone leaves reachability unknown. Regenerate older snapshots to include these annotations.
 
 For a single C translation unit, `--state=external_count=41` gives an externally declared integer without a definition an initial bit pattern. Supply unsigned decimal bits within the declared width. Writes update the same storage in subsequent calls. Use one flag per symbol. An unresolved external has no implicit zero binding. Like other source flags, these options are fixed when a snapshot is lifted.
 

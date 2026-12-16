@@ -218,17 +218,37 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
                 std::map<Id, bool> path;
             };
             std::vector<Work> pending{{e.goal, {}}};
-            size_t visited = 0, proved = 0;
+            size_t visited = 0, proved = 0, pruned = 0;
             bool incomplete = false;
             while (!pending.empty()) {
                 e.remaining();
                 check(++visited <= 4096);
-                auto [g, path] = std::move(pending.back());
+                auto item = std::move(pending.back());
+                auto &g = item.query;
+                auto &path = item.path;
                 pending.pop_back();
+                Id frontier = none;
+                auto impossible = [&]() {
+                    if (frontier == none || path.empty())
+                        return false;
+                    try {
+                        auto prefix = e.out;
+                        auto reach = g;
+                        specialize_memory(prefix, reach, &path, nullptr, frontier);
+                        if (horn(prefix, reach, {}, e.remaining()).kind == Answer::excluded) {
+                            ++pruned;
+                            return true;
+                        }
+                    } catch (const std::exception &) {
+                        // An uncheckable prefix cannot discharge an obligation.
+                    }
+                    return false;
+                };
                 try {
                     auto body = e.out;
                     auto specialized = g;
-                    specialize_memory(body, specialized, &path);
+                    specialize_memory(body, specialized, &path, &frontier);
+                    frontier = none;
                     auto ans = horn(body, specialized, {}, e.remaining());
                     if (ans.kind == Answer::possible)
                         return ans;
@@ -237,6 +257,8 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
                     else
                         incomplete = true;
                 } catch (NeedChoice choice) {
+                    if (impossible())
+                        continue;
                     auto &r = g.inputs.at(choice.selector);
                     check(r.lo < r.hi && r.hi <= 16);
                     if (choice.nullOnly) {
@@ -260,7 +282,8 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
                     path[branch.pc] = true;
                     pending.push_back({std::move(g), std::move(path)});
                 } catch (const std::exception &) {
-                    incomplete = true;
+                    if (!impossible())
+                        incomplete = true;
                 }
             }
             if (e.entryOnly || incomplete || !proved)
@@ -268,7 +291,8 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
             return {Answer::excluded,
                     "checked finite heap partitions",
                     {},
-                    "excluded " + std::to_string(proved) + " disjoint cases"};
+                    "excluded " + std::to_string(proved) + " disjoint cases, pruned " +
+                        std::to_string(pruned) + " infeasible prefixes"};
         }
         specialize_memory(e.out, e.goal);
         return horn(e.out, e.goal, {}, e.remaining());

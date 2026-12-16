@@ -13,7 +13,8 @@ struct NeedBranch {
 // Specialize straight-line memory operations after expanding calls. Pointers
 // denote object generations, never numeric addresses. Every alias of an
 // element reads and writes the same scalar slot. Preserve the entry PC map.
-inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> *path = nullptr) {
+inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> *path = nullptr,
+                              Id *frontier = nullptr, Id stop = none) {
     if (std::none_of(f.slots.begin(), f.slots.end(), [](auto &s) { return s.pointer || s.count != 1; }))
         return;
     auto guard = [](bool ok) { require(ok, "unsupported symbolic memory region"); };
@@ -97,8 +98,22 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
         goal.test = {flag, goal.test.cmp, 1};
     };
     for (Id pc = f.entry;;) {
+        if (frontier)
+            *frontier = pc;
         guard(!seen.at(pc));
         seen[pc] = true;
+        if (pc == stop) {
+            // Certify reachability of the prefix alone. Opposite branch
+            // edges go to the bypass return below and never hit this flag.
+            guard(target == none && !bypass.empty());
+            auto flag = temp({"", 1});
+            emit(Op::constant, flag, none, none, 1);
+            target = emit(Op::ret);
+            goal.test = {flag, Cmp::eq, 1};
+            goal.after = false;
+            goal.effect = Effect::none;
+            break;
+        }
         auto i = f.code.at(pc);
         Id next = i.next == none ? pc + 1 : i.next;
         i.next = none;
@@ -319,7 +334,7 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             pointerTest();
         if (first == code.size())
             emit(Op::nop);
-        if (pc == goal.pc) {
+        if (pc == goal.pc && goal.effect == Effect::none) {
             if (goal.after && code.size() > first + 1)
                 emit(Op::nop);
             target = goal.after ? Id(code.size() - 1) : first;

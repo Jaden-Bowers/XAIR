@@ -2,6 +2,71 @@
 #include <string.h>
 
 extern unsigned external_count;
+extern void missing_step(void);
+int blocked_multiple(int n) {
+    volatile int flag = n;
+    if (flag)
+        return -1;
+    return 0;
+}
+int blocked_constant(void) {
+    missing_step();
+    return -1;
+}
+int blocked_zero(void) {
+    missing_step();
+    return 0;
+}
+unsigned *escaped_cursor(unsigned *p) {
+    unsigned **alias = &p;
+    ++p;
+    *alias = NULL;
+    return p;
+}
+int contradictory(unsigned *p, unsigned n) {
+    if (n < 10) {
+        if (n > 20)
+            *p = 7;
+    }
+    return n == 42;
+}
+int possible_null(unsigned *p, unsigned n) {
+    if (n < 10) {
+        if (n > 2)
+            *p = 7;
+    }
+    return n == 42;
+}
+unsigned *advanced(unsigned *p) {
+    ++p;
+    return p;
+}
+unsigned *reset_cursor(unsigned *p) {
+    ++p;
+    p = NULL;
+    return p;
+}
+unsigned *optional_step(unsigned *p, int n) {
+    if (n)
+        ++p;
+    return p;
+}
+struct Reader {
+    unsigned (*read)(unsigned *);
+};
+unsigned invoke_reader(struct Reader *r) {
+    unsigned u = 7;
+    return r->read(&u);
+}
+unsigned distance(unsigned *p) {
+    unsigned *q = p + 1;
+    return q - p;
+}
+unsigned int shared_counter;
+unsigned read_next(void) {
+    shared_counter++;
+    return shared_counter;
+}
 unsigned uneven_paths(unsigned *p) {
     if (!p) {
         unsigned i = 0;

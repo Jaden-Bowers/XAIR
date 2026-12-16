@@ -193,18 +193,34 @@ Program bindObjects(Program p, const xv_config &cfg) {
         for (auto &[alias, owner] : aliases)
             p.abi += ":alias(" + std::to_string(alias) + "," + std::to_string(owner) + ")";
     }
+    std::map<std::string, Slot> globals;
+    for (auto &[name, fn] : p.functions)
+        for (auto &op : fn.code)
+            if (op.op == Op::call && op.name.rfind("@state:", 0) == 0) {
+                auto &type = fn.slots.at(op.dst).type;
+                auto [it, added] = globals.emplace(
+                    op.name, Slot{op.name, unsigned(op.imm), false, 1, false, false, type});
+                require(added || (it->second.bits == op.imm && it->second.type == type),
+                        "conflicting global input types");
+            }
     bool allocation = false;
     for (auto &[name, fn] : p.functions)
         for (auto &i : fn.code)
             if (i.op == Op::call && (i.name == "@malloc" || i.name == "@zero" || i.name == "@dup" ||
                                      i.name == "@calloc" || i.name == "@realloc"))
                 allocation = true;
-    if (allocation) {
+    if (allocation || !globals.empty()) {
         // Allocation choices are witness inputs, including calls in helpers.
-        auto at = f.params++;
+        auto at = f.params;
         require(at <= f.slots.size(), "invalid allocator parameters");
-        f.slots.insert(f.slots.begin() + at, Slot{"$alloc_fail", 32});
-        auto remap = [&](Id id) { return id == none || id < at ? id : id + 1; };
+        std::vector<Slot> extra;
+        for (auto &[key, s] : globals)
+            extra.push_back(s);
+        if (allocation)
+            extra.push_back({"$alloc_fail", 32});
+        f.slots.insert(f.slots.begin() + at, extra.begin(), extra.end());
+        f.params += extra.size();
+        auto remap = [&](Id id) { return id == none || id < at ? id : id + Id(extra.size()); };
         for (auto &i : f.code) {
             for (auto *id : {&i.a, &i.b, &i.dst})
                 *id = remap(*id);
@@ -218,7 +234,8 @@ Program bindObjects(Program p, const xv_config &cfg) {
             for (auto &[key, id] : fields)
                 dest[key] = remap(id);
         }
-        p.abi += ":allocation-mask32";
+        if (allocation)
+            p.abi += ":allocation-mask32";
     }
     for (auto &[name, fn] : p.functions)
         fn.object_inputs.clear();
@@ -269,6 +286,14 @@ void Run::check() {
     require(!q.invariant_count || (q.invariants && q.invariant_count <= 256), "invalid invariants");
     bool effect = str(q.target.location) == "$exit";
     auto pc = effect ? f.entry : location(f, q.target.location);
+    bool summary = s.program.abi.find(":return-summary") != std::string::npos;
+    if (summary && str(q.target.location) == "$return")
+        require(s.program.abi.find(":unique-return") != std::string::npos,
+                "return summary requires an explicit return site");
+    if (summary)
+        require(!effect && !q.witness && !q.witness_count && !q.invariant_count && !q.trace_count &&
+                    !q.range_count && !q.replay_only && str(q.target.slot) == "$result",
+                "only a return expression is available");
     if (effect) {
         auto name = str(q.target.slot);
         require(name == "$written" || name == "$changed" || name == "$released",
@@ -283,7 +308,8 @@ void Run::check() {
                                      return std::any_of(entry.second.code.begin(),
                                                         entry.second.code.end(), [](auto &i) {
                                                             return i.op == Op::call &&
-                                                                   i.name.rfind("@global:", 0) == 0;
+                                                                   (i.name.rfind("@global:", 0) == 0 ||
+                                                                    i.name.rfind("@state:", 0) == 0);
                                                         });
                                  })),
                 "no modeled caller storage");
@@ -399,6 +425,39 @@ void Run::check() {
         return;
     }
     if (!q.replay_only) {
+        auto &site = f.code.at(pc);
+        if (!effect && site.op == Op::ret && site.name == "@offset-result" &&
+            str(q.target.slot) == "$result" && site.a == goal.test.slot && f.slots.at(site.a).pointer &&
+            goal.test.cmp == Cmp::eq && !goal.test.value) {
+            exclude({Answer::excluded,
+                     "array position cannot equal null",
+                     {},
+                     "C pointer arithmetic yields an element or one-past pointer at #" +
+                         std::to_string(pc)});
+            return;
+        }
+        if (!effect && site.op == Op::ret && site.name == "@integer-result" &&
+            str(q.target.slot) == "$result" && site.a == goal.test.slot) {
+            auto &type = f.slots.at(site.a);
+            require(!type.pointer && !type.fp && site.imm <= mask(type.bits), "invalid return fact");
+            auto a = number(site.imm, type), b = number(goal.test.value, type);
+            auto cmp = goal.test.cmp;
+            bool matches = cmp == Cmp::eq   ? a == b
+                           : cmp == Cmp::ne ? a != b
+                           : cmp == Cmp::lt ? a < b
+                           : cmp == Cmp::le ? a <= b
+                           : cmp == Cmp::gt ? a > b
+                                            : a >= b;
+            if (!matches) {
+                exclude({Answer::excluded,
+                         "constant return contradicts predicate",
+                         {},
+                         "Clang integer constant expression at #" + std::to_string(pc) +
+                             " has raw bits " + std::to_string(site.imm) + " for every incoming state"});
+                return;
+            }
+        }
+        require(!summary, "return expression alone cannot establish reachability");
         auto hit = s.exclusions.find(key);
         if (hit != s.exclusions.end()) {
             ++result.cache_hits;
@@ -461,6 +520,40 @@ void Run::check() {
     bool cyclic = false;
     for (Id i = 0; i < f.code.size(); ++i)
         cyclic |= f.code[i].next <= i || f.code[i].alt <= i;
+    if (!small && !q.replay_only && limit >= 32 &&
+        std::any_of(f.slots.begin(), f.slots.begin() + f.params,
+                    [](auto &v) { return v.name.rfind("@state:", 0) == 0; })) {
+        // Initial state is independent of the pointer graph and allocator
+        // choices. Vary them together without relaxing any supplied ranges.
+        for (unsigned k = 0; k < 12; ++k) {
+            auto probe = args;
+            for (auto &range : goal.inputs) {
+                auto &slot = f.slots[range.slot];
+                Word v = k & 4 ? 1 : 0;
+                if (slot.name.rfind("@state:", 0) == 0)
+                    v = 1;
+                if (slot.name == "$alloc_fail")
+                    v = (k & 1) ? 1 : 0;
+                probe[range.slot] = std::clamp(v, range.lo, range.hi);
+            }
+            for (auto &op : f.code)
+                if (op.op == Op::choose) {
+                    auto &r = goal.inputs.at(op.a);
+                    Word v = (k & 2) ? 1 : 0;
+                    if (k >= 8 && f.slots[op.a].name.find('[') != std::string::npos)
+                        v = 0;
+                    probe[op.a] = std::clamp(v, r.lo, r.hi);
+                }
+            --limit;
+            try {
+                if (replay(*this, probe, 16384)) {
+                    accept("replayed global state");
+                    return;
+                }
+            } catch (const std::exception &) {
+            }
+        }
+    }
     // Check boundary shapes before allocating a solver for the closure.
     // These probes can establish reachability only.
     if (!small && !q.replay_only && limit >= 16 &&
@@ -682,7 +775,9 @@ void Run::check() {
             args[a.slot] = a.lo;
         }
     }
-    if (small && complete)
+    if (small && complete && std::none_of(f.code.begin(), f.code.end(), [](auto &op) {
+            return op.op == Op::choose && op.name.rfind("@callback-zero:", 0) == 0;
+        }))
         exclude({Answer::excluded,
                  "complete finite replay",
                  {},
@@ -757,7 +852,7 @@ extern "C" const char *xair_verify_listing(xair_verify_session *handle) {
                 text << " a=#" << op.a;
             if (op.b != xv::none)
                 text << " b=#" << op.b;
-            if (op.op == xv::Op::constant)
+            if (op.op == xv::Op::constant || (op.op == xv::Op::ret && op.name == "@integer-result"))
                 text << " value=" << op.imm;
             if (op.next != xv::none)
                 text << " next=#" << op.next;

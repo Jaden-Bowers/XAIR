@@ -32,7 +32,8 @@ int main(int argc, char **argv) try {
             "bench-changed|bench-written|bench-released "
             "snapshot baseline.tsv | "
             "source file [flags...] | source-objects file [flags...] | source-heap file [--partial] "
-            "[flags...] | source-buffer file [--partial] [flags...] | source-nonnull file [flags...]");
+            "[--unit=helper.c] [--global-inputs] [flags...] | source-buffer file [--partial] [flags...] "
+            "| source-nonnull file [flags...]");
     const char *path = argv[2];
     const bool nonnull = string(argv[1]) == "source-nonnull";
     const bool effects = string(argv[1]) == "bench-changed" || string(argv[1]) == "bench-written" ||
