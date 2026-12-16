@@ -397,6 +397,10 @@ struct Machine {
             auto &block = deref(p);
             require(!p.offset, "interior allocation pointer");
             transferred = p.frame == 0 && owned.count(p.slot);
+            if (transferred && r.s.program.abi.find(":member-alias(") != std::string::npos)
+                for (auto &[owner, fields] : r.s.fn.records)
+                    for (auto &[key, field] : fields)
+                        require(field != p.slot, "release of record member");
             if (!transferred && !p.frame && !dynamic.count(block.id)) {
                 for (const auto &choice : r.s.fn.code) {
                     if (choice.op != Op::choose || (choice.imm & 3) || choice.a >= r.goal.inputs.size())
@@ -821,7 +825,11 @@ struct Machine {
                         auto [it, fresh] = views.emplace(cell.id, op.name);
                         require(fresh || it->second == op.name, "conflicting allocated types");
                     }
-                    require((dynamic.count(cell.id) && !p.offset) ||
+                    // Recover an actual T* array through void*, without
+                    // interpreting numeric cells or unrelated links as T*.
+                    bool table = cell.type->pointer && !cell.type->type.empty() &&
+                                 op.name == cell.type->type + " *" && p.offset % 8 == 0;
+                    require((dynamic.count(cell.id) && !p.offset) || table ||
                                 (compatibleView(*cell.type, op.name) &&
                                  (op.name == "char" || op.name == "unsigned char" ||
                                   p.offset % stride(*cell.type) == 0)),
@@ -847,6 +855,14 @@ struct Machine {
                 }
                 auto id = op.args.at(selected - 1);
                 if (op.name.rfind("@callback-zero:", 0) == 0) {
+                    auto &bodies = r.s.program.callbackBodies;
+                    if (auto it = bodies.find(op.name); it != bodies.end()) {
+                        auto base = op.args.size() - it->second.size();
+                        if (selected > base) {
+                            put(ptr({0, 0, 0, 0, it->second.at(selected - base - 1)}));
+                            break;
+                        }
+                    }
                     put(ptr({0, 0, 0, 0, op.name + "#" + std::to_string(selected)}));
                     break;
                 }
@@ -1139,6 +1155,10 @@ struct Machine {
                     actual.push_back(get(id));
                 }
                 if (op.op == Op::indirect) {
+                    auto &tag = it->second.code.at(it->second.entry);
+                    if (tag.op == Op::nop && tag.name.rfind("@callback-body:", 0) == 0)
+                        require(tag.name.substr(15) == op.name && actual.size() == it->second.params,
+                                "source callback signature mismatch");
                     for (auto &exit : it->second.code)
                         if (exit.op == Op::ret) {
                             require((exit.a == none) == (op.dst == none), "indirect return mismatch");

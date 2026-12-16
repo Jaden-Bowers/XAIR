@@ -717,6 +717,45 @@ void Run::check() {
         }
     }
     if (!small && !q.replay_only && limit >= 32 &&
+        s.program.abi.find(":member-alias(") != std::string::npos) {
+        // A field-sized copy may need more space than the scalar buffer.
+        // Pair each eligible root with a full member and leave unrelated
+        // roots null. Try both directions of the initial byte difference.
+        std::set<Id> members;
+        for (auto &[obj, fields] : f.records)
+            for (auto &[key, id] : fields)
+                members.insert(id);
+        for (Word seed : {1u, 0u}) {
+            auto probe = args;
+            for (const auto &r : goal.inputs) {
+                const auto &name = f.slots[r.slot].name;
+                Word v = r.lo;
+                if (s.program.stateLinks.count(name))
+                    v = 1;
+                else if (name.rfind("$member", 0) == 0 && name.size() >= 3 &&
+                         name.compare(name.size() - 3, 3, "[0]") == 0)
+                    v = seed;
+                else if (name.rfind("@state:", 0) == 0)
+                    v = 1 - seed;
+                probe[r.slot] = std::clamp(v, r.lo, r.hi);
+            }
+            for (auto &op : f.code)
+                if (op.op == Op::choose && op.name.empty() && !(op.imm >> 2) &&
+                    !op.args.empty() && members.count(op.args.back())) {
+                    const auto &r = goal.inputs.at(op.a);
+                    probe[op.a] = std::clamp(Word(op.args.size()), r.lo, r.hi);
+                }
+            --limit;
+            try {
+                if (replay(*this, probe, 16384)) {
+                    accept("replayed record member buffer");
+                    return;
+                }
+            } catch (const std::exception &) { /* Failed probes never prove exclusion. */
+            }
+        }
+    }
+    if (!small && !q.replay_only && limit >= 32 &&
         (!s.program.stateLinks.empty() ||
          s.program.abi.find(":global-callback-zero-v1") != std::string::npos ||
          std::any_of(f.slots.begin(), f.slots.begin() + f.params,
@@ -774,6 +813,8 @@ void Run::check() {
             if (f.slots[r.slot].name.rfind("@pointer-state:", 0) == 0)
                 pointerStates.push_back(r.slot);
         auto explore = [&](std::vector<Word> probe, const char *reason) {
+            if (!limit)
+                return false;
             for (auto id : pointerStates)
                 probe[id] = goal.inputs[id].lo;
             --limit;
@@ -791,6 +832,23 @@ void Run::check() {
         for (auto &i : f.code)
             if (i.op == Op::choose)
                 selectors.push_back(i.a);
+        if (effect && limit >= 48 && !s.program.callbackBodies.empty()) {
+            for (auto &[type, names] : s.program.callbackBodies)
+                for (size_t i = 0; i < names.size() && limit >= 2; ++i)
+                    for (Word seed : {1u, 0u}) {
+                        auto probe = args;
+                        for (auto &r : goal.inputs)
+                            probe[r.slot] = std::clamp(seed, r.lo, r.hi);
+                        for (auto &op : f.code)
+                            if (op.op == Op::choose) {
+                                auto &r = goal.inputs.at(op.a);
+                                Word value = op.name == type ? op.args.size() - names.size() + i + 1 : 1;
+                                probe[op.a] = std::clamp(value, r.lo, r.hi);
+                            }
+                        if (explore(probe, "replayed source callback"))
+                            return;
+                    }
+        }
         if (effect && limit >= 48 &&
             s.program.abi.find(":callback-output-byte-v1") != std::string::npos &&
             std::any_of(f.code.begin(), f.code.end(), [](const Inst &op) {
@@ -1470,6 +1528,7 @@ void Run::check() {
             // Explore shallow, acyclic heaps with empty child objects.
             // In particular, a growable buffer can have a live descriptor
             // while its backing store has not been allocated yet.
+            std::vector<std::vector<Word>> failures;
             if (effect && goal.effect != Effect::released && !f.records.empty() && digits.empty()) {
                 std::map<Id, const Inst *> linksByField;
                 std::map<Id, unsigned> levels;
@@ -1485,6 +1544,7 @@ void Run::check() {
                 for (auto id : selectors)
                     if (f.slots.at(id).name.find('[') == std::string::npos)
                         probe[id] = std::clamp(Word(1), goal.inputs[id].lo, goal.inputs[id].hi);
+                const auto roots = probe;
                 for (unsigned depth = 0; depth < 3; ++depth) {
                     for (const auto &[obj, fields] : f.records) {
                         if (!levels.count(obj) || levels.at(obj) != depth)
@@ -1498,6 +1558,17 @@ void Run::check() {
                                 continue;
                             auto &r = goal.inputs[op.a];
                             probe[op.a] = std::clamp(Word(1), r.lo, r.hi);
+                            // Error handling may mutate a parent only when its
+                            // child exists but allocating a grandchild fails.
+                            if (!depth && failures.size() < 8 && probe[op.a] != roots[op.a] &&
+                                f.records.count(op.args.front()) &&
+                                f.slots[f.params - 1].name == "$alloc_fail" &&
+                                goal.inputs.back().lo == 0 && goal.inputs.back().hi) {
+                                auto failed = roots;
+                                failed[op.a] = probe[op.a];
+                                failed.back() = 1;
+                                failures.push_back(std::move(failed));
+                            }
                         }
                     }
                     enqueue(probe, false);
@@ -1552,6 +1623,9 @@ void Run::check() {
                 }
             }
             guide = false;
+            for (auto &failed : failures)
+                if (limit && explore(failed, "replayed allocation failure in shallow heap"))
+                    return;
         }
         for (auto &probe : deferred) {
             if (!limit)
@@ -1836,8 +1910,12 @@ extern "C" const char *xair_verify_listing(xair_verify_session *handle) {
                 if (op.imm >> 2)
                     text << " digit=(input/" << (op.imm >> 2) << ")%" << op.args.size() + 1;
                 text << " objects";
-                for (auto obj : op.args)
-                    text << " " << (obj + 1) << "=" << f.slots.at(obj).name;
+                auto bodies = s.program.callbackBodies.find(op.name);
+                auto n = bodies == s.program.callbackBodies.end() ? 0 : bodies->second.size();
+                for (size_t k = 0; k < op.args.size() - n; ++k)
+                    text << " " << (k + 1) << "=" << f.slots.at(op.args[k]).name;
+                for (size_t k = 0; k < n; ++k)
+                    text << " " << (op.args.size() - n + k + 1) << "=" << bodies->second[k];
             }
             if (op.dst != xv::none)
                 text << " dst=#" << op.dst;

@@ -1,3 +1,20 @@
+#include <stdlib.h>
+#include <string.h>
+
+static void reset(unsigned **table) {
+    table[0] = NULL;
+}
+void reset_handle(void *handle) {
+    reset((unsigned **)handle);
+}
+struct Fixed { unsigned cells[6]; };
+void copy_member(unsigned *dst, struct Fixed *src) {
+    memcpy(dst, src->cells, sizeof(src->cells));
+}
+void release_member(unsigned *dst, struct Fixed *src) {
+    copy_member(dst, src);
+    free(dst);
+}
 struct Envelope { void *data; };
 struct Payload { unsigned number; };
 struct Other { unsigned second; };

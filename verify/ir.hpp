@@ -117,6 +117,7 @@ struct Program {
     std::map<std::string, std::map<std::string, Slot>> stateFields{};
     // Session bindings derived from the source initializer annotations.
     std::map<std::string, std::pair<std::string, std::string>> stateLinks{};
+    std::map<std::string, std::vector<std::string>> callbackBodies{};
 };
 Program from_clang(const std::string &path, const std::string &entry,
                    const std::vector<std::string> &flags);

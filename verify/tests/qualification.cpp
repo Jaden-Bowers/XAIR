@@ -199,6 +199,51 @@ void test_control_paths(const std::filesystem::path &);
 void test_packed(const std::filesystem::path &);
 void test_aggregate86(const std::filesystem::path &);
 void test_heap86(const std::filesystem::path &);
+
+static void test_source_effects(const fs::path &dir) {
+    auto path = (dir / "guard_effects.c").string();
+    const char *file = path.c_str(), *flag = "--partial";
+    xv_config cfg{};
+    cfg.files = &file;
+    cfg.file_count = 1;
+    cfg.flags = &flag;
+    cfg.flag_count = 1;
+    cfg.heap_objects = 2;
+    xv_request q{};
+    q.target = {"$exit", "$released", XV_EQ, 1};
+    cfg.entry = "guard_safe";
+    assert(Session(cfg).check(q).verdict == XV_UNREACHABLE);
+#if __has_include(<pthread.h>)
+    cfg.entry = "mutex_release";
+    assert(Session(cfg).check(q).verdict == XV_UNREACHABLE);
+#endif
+    for (auto entry : {"guard_unknown", "guard_mixed", "guard_changed", "guard_jump"}) {
+        cfg.entry = entry;
+        assert(Session(cfg).check(q).verdict == XV_UNKNOWN);
+    }
+    path = (dir / "source_callback.c").string();
+    file = path.c_str();
+    cfg.entry = "incompatible";
+    q.target = {"$exit", "$written", XV_EQ, 1};
+    assert(Session(cfg).check(q).verdict == XV_UNKNOWN);
+    cfg.entry = "invoke";
+    Session session(cfg);
+    assert(session.listing().find("3=advance") != std::string::npos);
+    auto result = session.check(q);
+    assert(result.verdict == XV_REACHABLE);
+    q.replay_only = 1;
+    q.witness = result.witness.data();
+    q.witness_count = result.witness.size();
+    assert(session.check(q).proposal == XV_ACCEPTED);
+    // Selecting the prior zero-returning implementation cannot cause
+    // the new write. Selecting null does not prove absence of a write.
+    uint64_t inputs[] = {1, 0, 1, 0, 0};
+    q.witness = inputs;
+    q.witness_count = 5;
+    assert(session.check(q).proposal == XV_REJECTED);
+    inputs[2] = 0;
+    assert(session.check(q).proposal == XV_INCOMPLETE);
+}
 void test_search86(const std::filesystem::path &);
 static void test_state(const std::string &path, bool indexed) {
     const char *file = path.c_str();
@@ -320,6 +365,7 @@ int main(int argc, char **argv) {
     test_packed(fs::path(argv[1]).parent_path());
     test_aggregate86(fs::path(argv[1]).parent_path());
     test_heap86(fs::path(argv[1]).parent_path());
+    test_source_effects(fs::path(argv[1]).parent_path());
     test_search86(fs::path(argv[1]).parent_path());
     auto states = (fs::path(argv[1]).parent_path() / "state_cells.c").string();
     auto stateIndex = (dir / "states.xvi").string();

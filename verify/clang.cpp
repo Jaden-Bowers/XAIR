@@ -16,6 +16,7 @@
 #include <clang/Frontend/ASTUnit.h>
 #include <clang/Tooling/Tooling.h>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -52,6 +53,7 @@ struct Units {
         reject("missing translation unit");
     }
     std::map<std::string, std::vector<const FunctionDecl *>> definitions;
+    std::map<std::string, std::vector<const FunctionDecl *>> callbackLeaves;
     std::map<std::string, std::vector<const VarDecl *>> externalArrays;
     std::map<std::string, const FunctionDecl *> pending;
     struct Tail {
@@ -157,16 +159,109 @@ static bool privatePlace(const Expr *e) {
     return false;
 }
 
+// Only specialize a leading check on unmodified integer parameters.
+static const IfStmt *excludedGuard(const FunctionDecl *fd, const CallExpr *site) {
+    auto *block = dyn_cast_or_null<CompoundStmt>(fd->getBody());
+    if (!block || fd->getNumParams() != site->getNumArgs())
+        return nullptr;
+    const IfStmt *guard = nullptr;
+    for (auto *s : block->body()) {
+        if (auto *decl = dyn_cast<DeclStmt>(s)) {
+            for (auto *d : decl->decls()) {
+                auto *v = dyn_cast<VarDecl>(d);
+                if (!v || v->hasInit() || v->getType()->isVariablyModifiedType())
+                    return nullptr;
+            }
+            continue;
+        }
+        guard = dyn_cast<IfStmt>(s);
+        break;
+    }
+    if (!guard || guard->getInit() || guard->getConditionVariable())
+        return nullptr;
+    auto &ctx = fd->getASTContext();
+    auto &caller = site->getDirectCallee()->getASTContext();
+    auto value = [&](auto &self, const Expr *e) -> std::optional<llvm::APSInt> {
+        auto t = e->getType();
+        if (!t->isIntegralOrEnumerationType() || ctx.getTypeSize(t) > 64 ||
+            t.isVolatileQualified() || t->isAtomicType() || t->isBitIntType())
+            return {};
+        if (auto v = e->getIntegerConstantExpr(ctx))
+            return *v;
+        e = e->IgnoreParens();
+        if (auto *cast = dyn_cast<CastExpr>(e)) {
+            if (cast->getCastKind() != CK_IntegralCast && cast->getCastKind() != CK_NoOp &&
+                cast->getCastKind() != CK_LValueToRValue)
+                return {};
+            if (auto v = self(self, cast->getSubExpr())) {
+                auto result = v->extOrTrunc(ctx.getTypeSize(t));
+                result.setIsUnsigned(t->isUnsignedIntegerOrEnumerationType());
+                return result;
+            }
+        } else if (auto *ref = dyn_cast<DeclRefExpr>(e)) {
+            for (unsigned i = 0; i < fd->getNumParams(); ++i)
+                if (ref->getDecl() == fd->getParamDecl(i)) {
+                    auto *arg = site->getArg(i);
+                    auto a = arg->getType();
+                    if (a->isIntegralOrEnumerationType() &&
+                        caller.getTypeSize(a) == ctx.getTypeSize(t) &&
+                        a->isUnsignedIntegerOrEnumerationType() == t->isUnsignedIntegerOrEnumerationType())
+                        return arg->getIntegerConstantExpr(caller);
+                }
+        }
+        return {};
+    };
+    std::vector<const Expr *> tests{guard->getCond()};
+    while (!tests.empty()) {
+        auto *b = dyn_cast<BinaryOperator>(tests.back()->IgnoreParens());
+        tests.pop_back();
+        if (!b)
+            return nullptr;
+        if (b->getOpcode() == BO_LOr) {
+            tests.push_back(b->getLHS());
+            tests.push_back(b->getRHS());
+            continue;
+        }
+        if (!b->isComparisonOp())
+            return nullptr;
+        auto a = value(value, b->getLHS()), c = value(value, b->getRHS());
+        if (!a || !c || a->isUnsigned() != c->isUnsigned() || a->getBitWidth() != c->getBitWidth())
+            return nullptr;
+        switch (b->getOpcode()) {
+        case BO_LT: if (*a < *c) return nullptr; break;
+        case BO_LE: if (*a <= *c) return nullptr; break;
+        case BO_GT: if (*a > *c) return nullptr; break;
+        case BO_GE: if (*a >= *c) return nullptr; break;
+        case BO_EQ: if (*a == *c) return nullptr; break;
+        case BO_NE: if (*a != *c) return nullptr; break;
+        default: return nullptr;
+        }
+    }
+    // Do not skip blocks another jump can enter.
+    std::vector<const Stmt *> pending{guard->getThen()};
+    while (!pending.empty()) {
+        auto *s = pending.back();
+        pending.pop_back();
+        if (isa<LabelStmt, SwitchCase>(s))
+            return nullptr;
+        for (auto *child : s->children())
+            if (child)
+                pending.push_back(child);
+    }
+    return guard;
+}
+
 // Project the original AST onto one effect flag independently of partial
-// lowering. Inspect every arm and close recursive edges by induction.
+// lowering. Inspect every feasible arm and close recursive edges by induction.
 static std::string effectProof(const Units &units, const FunctionDecl *entry, bool writes) {
-    std::vector<const FunctionDecl *> work{entry};
-    std::set<const FunctionDecl *> seen;
+    using Context = std::pair<const FunctionDecl *, const IfStmt *>;
+    std::vector<Context> work{{entry, nullptr}};
+    std::set<Context> seen;
     size_t inspected = 0, calls = 0;
     while (!work.empty()) {
-        auto *fd = work.back();
+        auto [fd, guard] = work.back();
         work.pop_back();
-        if (!seen.insert(fd).second)
+        if (!seen.emplace(fd, guard).second)
             continue;
         const auto &lang = fd->getASTContext().getLangOpts();
         if (lang.CPlusPlus || lang.ObjC || lang.OpenMP || lang.Blocks)
@@ -184,6 +279,12 @@ static std::string effectProof(const Units &units, const FunctionDecl *entry, bo
             pending.pop_back();
             if (++inspected > 100000 || isa<AsmStmt, IndirectGotoStmt, BlockExpr, AtomicExpr>(s))
                 return {};
+            if (s == guard) {
+                pending.push_back(guard->getCond());
+                if (guard->getElse())
+                    pending.push_back(guard->getElse());
+                continue;
+            }
             if (auto *trait = dyn_cast<UnaryExprOrTypeTraitExpr>(s);
                 trait && trait->getTypeOfArgument()->isVariablyModifiedType())
                 return {};
@@ -254,7 +355,7 @@ static std::string effectProof(const Units &units, const FunctionDecl *entry, bo
                         return {};
                 }
                 if (body) {
-                    work.push_back(body);
+                    work.emplace_back(body, excludedGuard(body, call));
                 } else {
                     static const std::set<std::string> safe{
                         "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strcpy",
@@ -282,7 +383,15 @@ static std::string effectProof(const Units &units, const FunctionDecl *entry, bo
                                     safe.count(name) || (writes && (name == "free" || name == "realloc")) ||
                                     (!writes && (name == "__builtin_va_start" || name == "__builtin_va_end" ||
                                                  name == "__builtin_va_copy")));
-                    if (!builtin && !allocator &&
+                    // POSIX mutex operations can mutate a mutex but do not
+                    // free its enclosing storage. Do not simulate success.
+                    bool mutex = !writes && decl->hasExternalFormalLinkage() &&
+                                 decl->getASTContext().getSourceManager().isInSystemHeader(decl->getLocation()) &&
+                                 !decl->isVariadic() && decl->getNumParams() == 1 &&
+                                 decl->getParamDecl(0)->getType()->isPointerType() &&
+                                 (name == "pthread_mutex_lock" || name == "pthread_mutex_unlock" ||
+                                  name == "pthread_mutex_destroy");
+                    if (!builtin && !allocator && !mutex &&
                         !(decl->isNoReturn() && (name == "__assert_fail" || name == "abort")))
                         return {};
                 }
@@ -3249,6 +3358,67 @@ static Units parse_units(const std::vector<std::string> &paths, const std::vecto
         units.collect(ctx.getTranslationUnitDecl());
         units.trees.push_back(std::move(tree));
     }
+    // Track concrete functions assigned to callback fields. A direct
+    // invocation alone does not expose a private function as an input.
+    std::set<const FunctionDecl *> assigned;
+    if (units.partial && !units.callbackOutputs)
+        for (auto &[name, defs] : units.definitions)
+            for (auto *fd : defs) {
+                auto &ctx = fd->getASTContext();
+                if (ctx.getLangOpts().CPlusPlus || !fd->getBody())
+                    continue;
+                std::vector<const Stmt *> todo{fd->getBody()};
+                while (!todo.empty()) {
+                    auto *s = todo.back();
+                    todo.pop_back();
+                    for (auto *child : s->children())
+                        if (child)
+                            todo.push_back(child);
+                    auto *b = dyn_cast<BinaryOperator>(s);
+                    if (!b || b->getOpcode() != BO_Assign ||
+                        !b->getLHS()->getType()->isFunctionPointerType() ||
+                        !isa<MemberExpr>(b->getLHS()->IgnoreParens()))
+                        continue;
+                    auto *rhs = b->getRHS()->IgnoreParenImpCasts();
+                    if (auto *u = dyn_cast<UnaryOperator>(rhs); u && u->getOpcode() == UO_AddrOf)
+                        rhs = u->getSubExpr()->IgnoreParenImpCasts();
+                    auto *ref = dyn_cast<DeclRefExpr>(rhs);
+                    auto *fn = ref ? dyn_cast<FunctionDecl>(ref->getDecl()) : nullptr;
+                    if (fn && fn->getDefinition() &&
+                        ctx.hasSameType(fn->getType(), b->getLHS()->getType()->getPointeeType()))
+                        assigned.insert(fn->getDefinition());
+                }
+            }
+    // Keep address-taken C leaf definitions as possible input values.
+    // Only use ordinary prototypes. Never bind a missing direct call.
+    if (units.partial && !units.callbackOutputs)
+        for (auto &[name, defs] : units.definitions)
+            for (auto *fd : defs) {
+                if (fd->getASTContext().getLangOpts().CPlusPlus || fd->isVariadic() ||
+                    !fd->getType()->isFunctionProtoType() || !fd->hasBody() ||
+                    !assigned.count(fd) || !fd->getBody() || !fd->getNumParams())
+                    continue;
+                bool writes = false;
+                std::vector<const Stmt *> todo{fd->getBody()};
+                size_t cost = 0;
+                while (!todo.empty() && ++cost <= 256) {
+                    auto *s = todo.back();
+                    todo.pop_back();
+                    if (isa<CallExpr, AsmStmt>(s)) {
+                        writes = false;
+                        break;
+                    }
+                    if (auto *b = dyn_cast<BinaryOperator>(s))
+                        writes |= b->isAssignmentOp() && !privatePlace(b->getLHS());
+                    if (auto *u = dyn_cast<UnaryOperator>(s))
+                        writes |= u->isIncrementDecrementOp() && !privatePlace(u->getSubExpr());
+                    for (auto *child : s->children())
+                        if (child)
+                            todo.push_back(child);
+                }
+                if (writes && cost <= 256)
+                    units.callbackLeaves["@callback-zero:" + signature(fd)].push_back(fd);
+            }
     return units;
 }
 static Program lower_entry(Units &units, const std::string &entry) {
@@ -3279,6 +3449,7 @@ static Program lower_entry(Units &units, const std::string &entry) {
     p.releaseProof = effectProof(units, root, false);
     p.writeProof = effectProof(units, root, true);
     std::map<std::string, const FunctionDecl *> lowered;
+    std::map<std::string, std::string> candidates;
     size_t inst = 0;
     while (!units.pending.empty()) {
         auto it = units.pending.begin();
@@ -3319,10 +3490,34 @@ static Program lower_entry(Units &units, const std::string &entry) {
             f.code.emplace_back().op = Op::unsupported;
             f.code.back().name = ex.what();
         }
+        for (auto &op : f.code) {
+            if (op.op != Op::indirect || !units.callbackLeaves.count(op.name))
+                continue;
+            for (auto *leaf : units.callbackLeaves.at(op.name)) {
+                if (leaf == root || candidates.size() >= 16)
+                    continue;
+                try {
+                    auto symbol = units.request(leaf);
+                    candidates.emplace(symbol, op.name);
+                } catch (const std::runtime_error &) {
+                    // Unsupported callback types add no input choice.
+                }
+            }
+        }
         inst += f.code.size();
         if (p.functions.size() >= 4096 || inst > 500000)
             reject("reachable IR limit");
         p.functions.emplace(name, std::move(f));
+    }
+    for (auto &[symbol, type] : candidates) {
+        auto &body = p.functions.at(symbol);
+        if (body.code.empty() || body.code.front().op == Op::unsupported)
+            continue;
+        Inst tag;
+        tag.name = "@callback-body:" + type;
+        tag.next = body.entry;
+        body.entry = body.code.size();
+        body.code.push_back(std::move(tag));
     }
     return p;
 }

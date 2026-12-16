@@ -37,4 +37,36 @@ void test_heap86(const std::filesystem::path &sourceDir) {
     args[1] = 1;
     auto incomplete = large.check(q);
     assert(incomplete.proposal == XV_INCOMPLETE && incomplete.verdict == XV_UNKNOWN);
+
+    cfg.heap_objects = 2;
+    cfg.buffer_elements = 4;
+    cfg.entry = "reset_handle";
+    xair::verify::Session table(cfg);
+    q = {};
+    q.target = {"$exit", "$written", XV_EQ, 1};
+    auto write = table.check(q);
+    assert(write.verdict == XV_REACHABLE);
+    q.replay_only = 1;
+    q.witness = write.witness.data();
+    q.witness_count = write.witness.size();
+    assert(table.check(q).proposal == XV_ACCEPTED);
+
+    cfg.entry = "copy_member";
+    xair::verify::Session copy(cfg);
+    assert(copy.listing().find(":member-alias(") != std::string::npos);
+    args.assign(2 + 2 * 4 + 2 * 6, 0);
+    args[0] = 3; // first record's inline array
+    args[1] = 2; // distinct source record
+    q.witness = args.data();
+    q.witness_count = args.size();
+    assert(copy.check(q).proposal == XV_ACCEPTED);
+    args[0] = 1; // standalone buffers still hold only four elements
+    assert(copy.check(q).proposal == XV_INCOMPLETE);
+    args[0] = 3;
+    args[1] = 1; // overlapping memcpy
+    assert(copy.check(q).proposal == XV_INCOMPLETE);
+    args[1] = 2;
+    cfg.entry = "release_member";
+    q.target = {"$exit", "$released", XV_EQ, 1};
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_INCOMPLETE);
 }

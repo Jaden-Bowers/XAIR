@@ -21,6 +21,11 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
     std::string inner = "$heap.body." + f.name;
     bool recursive = false;
     for (auto &[name, fn] : p.functions) {
+        if (fn.entry < fn.code.size()) {
+            auto &tag = fn.code[fn.entry];
+            if (tag.op == Op::nop && tag.name.rfind("@callback-body:", 0) == 0)
+                p.callbackBodies[tag.name.substr(15)].push_back(name);
+        }
         for (auto &op : fn.code)
             if (op.op == Op::call && op.name == f.name) {
                 recursive = true;
@@ -38,6 +43,16 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                             (other.count == s.count && other.bits == s.bits && other.sign == s.sign &&
                              other.pointer == s.pointer && other.fp == s.fp && other.type == s.type),
                         "conflicting heap layouts");
+            }
+        // A callee accepting T** supplies a concrete table layout for a
+        // void* handle recovered as T**. Require the canonical pointer
+        // spelling as well as the pointee metadata, excluding callbacks
+        // and differently qualified cells.
+        if (partial)
+            for (auto &[id, cell] : fn.pointees) {
+                auto &type = fn.slots.at(id).type;
+                if (cell.pointer && !cell.type.empty() && type == cell.type + " *")
+                    models[type].try_emplace("", cell);
             }
     }
     if (recursive) {
@@ -369,6 +384,68 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
             }
             objects.push_back(std::move(obj));
         }
+    // An argument of a whole-field copy may point into a distinct
+    // instance of the same record. Keep the scalar buffers unchanged
+    // and append only exact, declared array members as extra choices.
+    std::map<std::string, std::pair<std::string, std::string>> aliases;
+    if (partial && extent > 1 && count < 255 && !compact) {
+        std::set<std::string> scalarRoots;
+        for (Id j = 0; j < f.params; ++j) {
+            const auto &slot = f.slots[j];
+            if (slot.pointer && models.at(slot.type).count("") &&
+                !models.at(slot.type).at("").pointer)
+                scalarRoots.insert(slot.type);
+        }
+        for (const auto &[name, body] : p.functions) {
+            std::map<Id, std::string> fields;
+            std::map<Id, Word> lengths;
+            for (auto &op : body.code) {
+                if (op.op == Op::constant)
+                    lengths[op.dst] = op.imm;
+                if (op.op == Op::field)
+                    fields[op.dst] = op.name;
+                if (op.op != Op::call || op.name != "@memcpy" || op.args.size() != 3 ||
+                    !lengths.count(op.args[2]))
+                    continue;
+                for (unsigned i : {0u, 1u}) {
+                    auto arg = op.args[i];
+                    auto member = fields.find(op.args[1 - i]);
+                    if (member == fields.end() || arg >= body.params)
+                        continue;
+                    const auto &type = body.slots.at(arg).type;
+                    if (aliases.count(type) || !scalarRoots.count(type))
+                        continue;
+                    for (auto &[record, layout] : body.heap_types) {
+                        if (!layout.count(member->second))
+                            continue;
+                        auto cell = layout.at(member->second);
+                        if (cell.type != type || cell.pointer || cell.count <= extent ||
+                            cell.count > 128 || cell.bits < 8 || cell.bits % 8 ||
+                            lengths.at(op.args[2]) != cell.count * (cell.bits / 8))
+                            continue;
+                        if (!types.count(record)) {
+                            if (inputs.size() + trailing + cell.count > 512)
+                                continue;
+                            Object obj;
+                            obj.type = record;
+                            obj.name = "$member" + std::to_string(objects.size()) + "[1]";
+                            auto length = cell.count;
+                            cell.count = 1;
+                            auto prefix = obj.name + cell.name;
+                            for (Id k = 0; k < length; ++k) {
+                                cell.name = prefix + "[" + std::to_string(k) + "]";
+                                obj.arrays[member->second].push_back(input(cell));
+                            }
+                            objects.push_back(std::move(obj));
+                        }
+                        aliases[type] = {record, member->second};
+                        p.abi += ":member-alias(" + member->second + ")";
+                        break;
+                    }
+                }
+            }
+        }
+    }
     f.params = inputs.size();
     for (Id j = 0; j < f.slots.size(); ++j)
         if (map[j] == none) {
@@ -471,6 +548,20 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
         op.a = binding.selector;
         op.dst = binding.old;
         op.args = pools.at(binding.type);
+        if (auto it = aliases.find(binding.type); it != aliases.end() &&
+            f.slots[op.a].name.find('[') == std::string::npos) {
+            const auto &[record, key] = it->second;
+            for (auto root : pools.at(record))
+                if (f.records.at(root).count(key)) {
+                    op.args.push_back(f.records.at(root).at(key));
+                    break;
+                }
+        }
+        if (auto it = p.callbackBodies.find(op.name); it != p.callbackBodies.end()) {
+            require(op.args.size() + it->second.size() <= 255, "callback selector budget");
+            auto placeholder = op.args.front();
+            op.args.insert(op.args.end(), it->second.size(), placeholder);
+        }
     }
     // Build the arrays only after all selectors have been resolved. This
     // permits cycles, shared pointees and independently null elements.
