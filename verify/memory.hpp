@@ -29,6 +29,12 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
     };
     auto slots = f.slots;
     std::vector<Address> points(slots.size());
+    using PointerKey = std::pair<Id, Id>;
+    std::map<PointerKey, Address> table, savedPointers;
+    auto pointerCell = [&](Id base, Id index) -> Address & {
+        guard(index < slots.at(base).count);
+        return slots[base].count == 1 ? points.at(base) : table[{base, index}];
+    };
     std::vector<Id> generations(slots.size());
     std::vector<bool> live(slots.size(), true), seen(f.code.size());
     std::vector<std::vector<Id>> cells(slots.size());
@@ -73,7 +79,7 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
     };
     for (Id j = 0; j < slots.size(); ++j) {
         guard(!(j < f.params && (slots[j].pointer || slots[j].count != 1)));
-        guard(!slots[j].pointer || slots[j].count == 1);
+        guard(!slots[j].pointer || slots[j].count <= 64);
         if (slots[j].count != 1 || slots[j].pointer)
             f.slots[j] = {"", 64};
     }
@@ -88,7 +94,7 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
         return v[index];
     };
     auto address = [&](Id id, bool nullable = false, bool nullOnly = false) {
-        guard(slots.at(id).pointer && live.at(id));
+        guard(slots.at(id).pointer && slots.at(id).count == 1 && live.at(id));
         auto p = points.at(id);
         if (p.selector != none) {
             // Heap roots have entry lifetime. A null test need not select
@@ -281,6 +287,9 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             live[i.a] = i.op == Op::begin;
             ++generations[i.a];
             cells[i.a].clear();
+            if (s.pointer && s.count > 1)
+                for (Id j = 0; j < s.count; ++j)
+                    table.erase({i.a, j});
             invalidate(i.a);
             if (s.count == 1 && !s.pointer)
                 emit(i.op, none, i.a);
@@ -348,6 +357,16 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             points.at(i.dst) = {member, generations.at(member)};
             points.at(i.dst).readOnly = p.readOnly;
         } else if (i.op == Op::address) {
+            // State arguments remain immutable. Initialize the shared
+            // mutable backing cells once, at first use on this path.
+            if ((i.name.rfind("@state:", 0) == 0 || i.name.rfind("@array-state:", 0) == 0) &&
+                initializedData.insert(i.a).second) {
+                guard(i.args.size() == slots.at(i.a).count);
+                for (Id k = 0; k < i.args.size(); ++k)
+                    emit(Op::copy, cell(i.a, k), i.args[k]);
+                if (goal.effect != Effect::none)
+                    watched.insert(i.a);
+            }
             if (constantData(i.name) && initializedData.insert(i.a).second) {
                 if (i.name.rfind("@global:", 0) != 0)
                     immutable.insert(i.a);
@@ -359,7 +378,7 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
                 for (Id j = 0; j < words.size(); ++j)
                     emit(Op::constant, cell(i.a, j), none, none, words[j]);
             }
-            guard(live.at(i.a) && live.at(i.dst) && slots.at(i.dst).pointer && !slots.at(i.a).pointer);
+            guard(live.at(i.a) && live.at(i.dst) && slots.at(i.dst).pointer);
             points.at(i.dst) = {i.a, generations.at(i.a)};
         } else if (i.op == Op::offset) {
             auto p = address(i.a);
@@ -442,10 +461,39 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             auto &s = slots.at(p.object);
             Id val = load ? i.dst : i.b;
             auto &t = slots.at(val);
-            if (!load && watched.count(p.object)) {
+            if (s.pointer && p.dynamic != none) {
+                // Pointer identities cannot be multiplexed as scalar data.
+                // Split the bounded subscript into checked equality edges.
+                // Each (instruction,index) has a distinct key past the CFG.
+                const auto range = offsets.at(p.dynamic);
+                guard(path && s.count <= 64 && range.hi < s.count);
+                p.index = Id(range.hi);
+                for (Id k = 0; k < range.hi; ++k) {
+                    if (!range.contains(k))
+                        continue;
+                    Id key = Id(f.code.size()) + 64 * pc + k;
+                    if (!path->count(key))
+                        throw NeedBranch{key};
+                    auto literal = temp(f.slots.at(p.dynamic)), eq = temp({"", 1});
+                    emit(Op::constant, literal, none, none, k);
+                    emit(Op::eq, eq, p.dynamic, literal);
+                    auto br = emit(Op::branch, none, eq);
+                    bool matches = path->at(key);
+                    bypass.emplace_back(br, matches);
+                    if (matches) {
+                        p.index = k;
+                        break;
+                    }
+                    code[br].alt = br + 1;
+                }
+                p.dynamic = none;
+            }
+            if (!load && watched.count(p.object) && i.name != "@input-table") {
                 wrote = true;
-                if (goal.effect == Effect::changed) {
-                    guard(!s.pointer && !s.fp);
+                if (goal.effect == Effect::changed && s.pointer) {
+                    savedPointers.try_emplace(PointerKey{p.object, p.index}, pointerCell(p.object, p.index));
+                } else if (goal.effect == Effect::changed) {
+                    guard(!s.fp);
                     for (Id k = 0; k < s.count; ++k) {
                         auto current = cell(p.object, k);
                         if (originals.count(current))
@@ -459,10 +507,15 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             guard(t.pointer == s.pointer && t.count == 1 && s.bits == t.bits && t.fp == s.fp &&
                   live.at(val));
             if (t.pointer) {
-                guard(!p.index && p.dynamic == none && s.count == 1);
-                auto src = load ? p.object : val;
-                points.at(load ? val : p.object) =
-                    points.at(src).selector != none ? points.at(src) : address(src, true);
+                // Keep selectors lazy. A table assignment copies the selected
+                // identity, not the referenced object's current contents.
+                guard(p.dynamic == none);
+                auto &member = pointerCell(p.object, p.index);
+                auto src = load ? member : points.at(val);
+                guard(src.null || src.selector != none ||
+                      (src.object != none && live.at(src.object) &&
+                       generations.at(src.object) == src.generation));
+                (load ? points.at(val) : member) = src;
             } else {
                 invalidate(load ? val : p.object);
                 auto transfer = [&](Id index) {
@@ -545,8 +598,25 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
         auto ret = code.back();
         code.pop_back();
         auto flag = temp({"", 1});
+        bool pointerChanged = false;
+        for (const auto &[key, old] : savedPointers) {
+            auto cur = pointerCell(key.first, key.second);
+            guard(live.at(key.first));
+            if (old.selector != none && old.selector == cur.selector && old.choices == cur.choices)
+                continue;
+            for (const auto &p : {old, cur}) {
+                if (p.selector != none) {
+                    auto &range = goal.inputs.at(p.selector);
+                    guard(range.lo != range.hi);
+                    throw NeedChoice{p.selector};
+                }
+                guard(p.null || (p.object != none && p.dynamic == none && live.at(p.object) &&
+                                 generations.at(p.object) == p.generation));
+            }
+            pointerChanged |= old.null != cur.null || old.object != cur.object || old.index != cur.index;
+        }
         emit(Op::constant, flag, none, none,
-             (goal.effect == Effect::written && wrote) ||
+             pointerChanged || (goal.effect == Effect::written && wrote) ||
                  (goal.effect == Effect::released && released));
         for (auto [cur, old] : originals) {
             auto neq = temp({"", 1});

@@ -30,6 +30,12 @@ inline Word mask(unsigned bits) {
     require(bits && bits <= 64, "invalid integer width");
     return xair_low_mask(bits);
 }
+inline std::string stateElement(const std::string &name, Id count, Id index) {
+    return count == 1 ? name : name + "[" + std::to_string(index) + "]";
+}
+inline std::string stateMember(const std::string &owner, const Slot &field) {
+    return (field.pointer ? "@pointer-state:" : "@state:") + owner + field.name;
+}
 inline bool constantData(const std::string &name) {
     return name.rfind("@array:", 0) == 0 || name.rfind("@literal:", 0) == 0 ||
            name.rfind("@global:", 0) == 0;
@@ -41,7 +47,7 @@ inline std::vector<Word> constantWords(const Inst &op) {
     auto digits = op.imm / 4;
     auto n = op.name.size() - pos - 1;
     require(n && n % digits == 0 && n / digits <= 4096, "invalid constant size");
-    std::vector<Word> result(n / digits);
+    std::vector<Word> result(static_cast<unsigned>(n / digits));
     for (auto &x : result)
         for (unsigned k = 0; k < op.imm; k += 4) {
             auto ch = op.name.at(++pos);

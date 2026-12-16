@@ -57,6 +57,29 @@ The supplemental run in `D:\Datasets\XAIR-verify-r75linked3` added `error tree x
 
 This configuration decided 454 of 684 functions (66.37%), including 360 with witnesses and 94 with exclusions only. Peak effect RSS was 232.5 MiB. The return count fell to 1,434 of 2,711. Larger closures exceeded the heap input limit in some entries. Among the 230 functions with no decided effect, the release query reported 53 null accesses, 25 entries without modeled caller storage, 18 incomplete heap partitions and 21 variadic storage failures including helper failures. These diagnostics describe verification limits. They do not establish defects in the libraries.
 
+## Memory-effect recheck
+
+The recheck uses 394 libxml2 and 290 Little CMS function IDs from the original skip list. Each of the 684 functions gets three queries on normal exit, with a 1,000 ms and 256-case limit per query, two objects per type and four elements per buffer. One decided query earns a function one count. Each reachable result must replay with the proposed inputs and trace. Unknown results and import failures remain in the denominator.
+
+Both source configurations keep `--partial --global-inputs --allocators`. Neither overrides linked allocator definitions or substitutes observer contracts. The expanded configuration uses the same seven additional helper units listed above. The comparison is within each configuration.
+
+| Helper definitions | Earlier | Current | With a witness | Exclusions only |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 397 | 416 (60.82%) | 334 | 82 |
+| Expanded | 454 | 520 (76.02%) | 428 | 92 |
+
+Both runs preserved all previous decisions within their respective configurations. Peak RSS per process was 533.3 MiB with the original helpers and 401.3 MiB with expanded helpers. In the expanded run all 761 positive query results replayed. Three functions exceeded the heap input budget on import (`xmlParseContent`, `xmlParseContentInternal` and `xmlParseReference`). Of the 684 functions, 164 had no decision. These are coverage measurements. They do not measure the accuracy of findings in the two libraries.
+
+| Expanded query | Reachable | Excluded | Unknown | Import failure | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Changed | 294 | 83 | 304 | 3 | 401.3 |
+| Written | 309 | 83 | 289 | 3 | 399.0 |
+| Released | 158 | 182 | 341 | 3 | 216.6 |
+
+All 36 CTest checks passed. The verifier and qualification suites passed under AddressSanitizer and UndefinedBehaviorSanitizer in a separate build. A native harness checked selected positive state and variadic fixtures with GCC and Clang 21 at `-O0`, `-O2` and `-O3`. The tests also cover consumed and incompatible variadic arguments, truncation, pointer-table restoration, bounded symbolic subscripts, shared global state and a call that changes its assignment destination.
+
+The full source runs, per-query TSV files and per-unit process RSS measurements are in `D:\Datasets\XAIR-verify-r76small` and `D:\Datasets\XAIR-verify-r76verified`. The latter includes isolated measurements under `rss`. The Little CMS function `FillFirstShaper` alone peaked at 487,372 KiB on the write query. Excluding both shaper functions from that **diagnostic only** brought the remaining `cmsopt` write pass to 106,308 KiB. Both shapers remained unknown and are included in all headline measurements.
+
 ## Remaining qualification gaps
 
 The oracle covers focused scalar and memory examples. It does not validate all compiler optimizations, Windows builds, arbitrary object graphs, external effects, C++ unwinding or dynamic dispatch. The mnemonic inventory records 170 of 1,885 exact entries for accepted forms. A representative instruction-frequency measurement is still needed. The v1 verifier interface has build-tree consumer tests. Compatibility across multiple independently packaged releases remains untested.

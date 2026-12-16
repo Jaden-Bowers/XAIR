@@ -193,6 +193,59 @@ static void incremental(const fs::path &dir) {
 }
 void test_parse_reuse(const std::filesystem::path &);
 void test_ordered(const std::filesystem::path &);
+void test_partition(const std::filesystem::path &);
+void test_nullable(const std::filesystem::path &);
+static void test_state(const std::string &path, bool indexed) {
+    const char *file = path.c_str();
+    const char *flags[] = {"--partial", "--global-inputs"};
+    xv_config cfg{};
+    cfg.files = &file;
+    cfg.file_count = 1;
+    cfg.flags = flags;
+    cfg.flag_count = indexed ? 0 : 2;
+    cfg.heap_objects = 1;
+    cfg.graph_json = indexed;
+    auto check = [&](const char *name, std::initializer_list<uint64_t> args, const char *slot,
+                     uint64_t value) {
+        cfg.entry = name;
+        Session s(cfg);
+        xv_request q{};
+        q.target = {std::string(slot) == "$result" ? "$return" : "$exit", slot, XV_EQ, value};
+        q.witness = args.begin();
+        q.witness_count = args.size();
+        q.replay_only = 1;
+        auto answer = s.check(q);
+        if (answer.proposal != XV_ACCEPTED)
+            std::cerr << name << " " << answer.reason << "\n";
+        assert(answer.proposal == XV_ACCEPTED);
+    };
+    check("nested", {1, 5}, "$result", 42);
+    check("independent_field", {1}, "$result", 1);
+    check("nested_only", {1, 5}, "$changed", 1);
+    check("shared_field", {3}, "$result", 42);
+    check("shared_alias", {42}, "$changed", 0);
+    check("shared_alias", {3}, "$written", 1);
+    check("global_table", {3, 2, 41}, "$result", 42);
+    check("global_float", {0}, "$changed", 1);
+    check("partial_clear", {1, 3, 42}, "$result", 42);
+    check("reset_shared", {3}, "$changed", 1);
+    check("reset_shared", {0}, "$changed", 0);
+    check("chained", {21}, "$result", 42);
+    check("ordered_bytes", {1, 0}, "$result", 1);
+    check("null_cast", {0}, "$result", 1);
+    check("literal_names", {41}, "$result", 42);
+    check("assignment_test", {1, 42, 1}, "$result", 42);
+    check("indirect_store", {1, 0, 1}, "$written", 1);
+    cfg.entry = "rebound_store";
+    Session changed(cfg);
+    uint64_t inputs[] = {1, 0, 1};
+    xv_request q{};
+    q.target = {"$exit", "$written", XV_EQ, 1};
+    q.witness = inputs;
+    q.witness_count = 3;
+    q.replay_only = 1;
+    assert(changed.check(q).verdict == XV_UNKNOWN);
+}
 static void tables(const std::string &name, bool indexed) {
     const char *file = name.c_str();
     const char *flag = "--partial";
@@ -256,6 +309,13 @@ int main(int argc, char **argv) {
     incremental(dir);
     test_parse_reuse(dir);
     test_ordered(fs::path(argv[1]).parent_path());
+    test_partition(fs::path(argv[1]).parent_path());
+    test_nullable(fs::path(argv[1]).parent_path());
+    auto states = (fs::path(argv[1]).parent_path() / "state_cells.c").string();
+    auto stateIndex = (dir / "states.xvi").string();
+    test_state(states, false);
+    { xv::Store db(stateIndex, true); db.lift(states, {"--partial", "--global-inputs"}); }
+    test_state(stateIndex, true);
     auto source = (fs::path(argv[1]).parent_path() / "tables.c").string();
     auto tableIndex = (dir / "tables.xvi").string();
     tables(source, false);

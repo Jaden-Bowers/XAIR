@@ -111,7 +111,7 @@ Replay supports the first element of indexed records where the layout and offset
 
 ## Arrays, library calls and allocation
 
-The importer preserves ordinary string literals and up to 4,096 elements of a constant-initialized, nonvolatile, read-only integer array with a visible definition. Missing definitions, pointer tables and writes into immutable data remain unsupported. Ambiguous comparisons of separately emitted string literals can stop replay.
+The importer preserves ordinary string literals and up to 4,096 elements of a constant-initialized, nonvolatile, read-only integer array with a visible definition. Missing constant definitions and writes into immutable data remain unsupported. Ambiguous comparisons of separately emitted string literals can stop replay.
 
 Use `--initial-globals` only when integer globals and static locals start at their constant initializer or static zero state. Each execution shares one cell or array per declaration across calls. A later execution starts fresh. Writes can contribute to `$written` and `$changed`. Prior invocations, thread-local storage and arbitrary external state are outside this contract.
 
@@ -146,6 +146,16 @@ Heap and allocated records support fixed numeric array fields up to 64 elements.
 Heap pointer tables and fixed arrays of pointers use independent selectors per element. Entries can be null or share a pointee. Building the initial table does not count as a caller write. In partial mode a single consistent cast after loading a `void *` field can select a backing type, recorded as `:field-view` in the ABI. Results depend on that layout. A conflicting cast leaves the field opaque.
 
 With `--partial --global-inputs`, supported mutable pointer globals have an extra selector. Zero supplies a null initial pointer. An unbound nonzero address stops that path. Explicit callback bindings and allocator hooks retain their own contracts. A failed probe, including a comparison-guided retry, never establishes an exclusion.
+
+The C global input model also accepts scalar floating-point state, fixed numeric arrays up to 64 elements and accessed fields of supported mutable records. Each element has an input. Addressing a record through a helper shares the same cells as direct field access. The finite memory solver can track integer globals and pointer tables across supported helper calls. It checks changes against the original pointee identities. A write followed by a restore satisfies `$written` and leaves `$changed` false.
+
+In partial mode, an address such as `&owner->part` retains its path within the owning record. Field reads and writes through a helper reach that subobject. Ambiguous parent and child pointer comparisons, raw byte access to a subrecord and attempts to free interior pointers remain unresolved. Zeroing a fully modeled record uses the same zero representations as the allocation model.
+
+### Variadic C helpers
+
+Partial lifting specializes directly called C definitions on the promoted argument types. The supported local array form of `va_list` tracks start, copy, consumption and end. A mismatched or exhausted argument stops that path. Passing a list through arbitrary helpers and variadic entry points remain unsupported.
+
+Replay interprets a bounded subset of `vsnprintf` with an ASCII format and up to 4,096 output bytes. It supports strings, characters, decimal and hexadecimal integers, octal, literal percent, decimal widths, and string precision. It checks argument types, rejects overlapping buffers and tracks actual destination writes, including the terminator on truncation. A zero capacity writes nothing. Unsupported conversions, including floating-point formatting, stay unknown.
 
 The verifier recognizes Clang builtins for bounded byte operations, strlen, strcpy, memchr and comparisons against zero using memcmp, strcmp and strncmp. The comparison models supply only the specified sign. Dynamic library operations generally require concrete replay.
 
@@ -199,7 +209,7 @@ The first check excludes 14 because writing 7 through left leaves right.x at 9. 
 
 ### Remaining limits
 
-The semantics cover a sequential, fixed-width integer subset, local objects and arrays, casts and promotions, byte views on little-endian integers, branches, loops, direct calls and selected resolved function pointers. A signed overflow encountered during replay stops that execution. Direct Clang and typed snapshots also support scalar IEEE binary32 and binary64 and selected enum types. Conservative rejection includes ambiguous symbols, many global and external effects, variadic calls, nontrivial C++ lifetime behavior and unsupported evaluation orders. Use trusted normalized graphs matching this ABI and trusted project build inputs. Treat verdicts as scoped to the selected frontend's lowered semantics.
+The semantics cover a sequential, fixed-width integer subset, local objects and arrays, casts and promotions, byte views on little-endian integers, branches, loops, direct calls and selected resolved function pointers. A signed overflow encountered during replay stops that execution. Direct Clang and typed snapshots also support scalar IEEE binary32 and binary64 and selected enum types. Conservative rejection includes ambiguous symbols, many global and external effects, nontrivial C++ lifetime behavior and unsupported evaluation orders. Use trusted normalized graphs matching this ABI and trusted project build inputs. Treat verdicts as scoped to the selected frontend's lowered semantics.
 
 Direct import accepts up to 128 translation units sharing flags, 32 MiB of main files and 512 MiB of accounted AST storage. Lowering follows reachable dependencies. ASTs coexist during import. The default 64 MiB IR estimate is checked after lowering. These checks do not cap transient parsing memory. Supply flags explicitly.
 

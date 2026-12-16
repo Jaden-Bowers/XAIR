@@ -29,11 +29,26 @@ Cache::Cache(const Program &p, const char *directory) : dir(directory ? director
         hash.update(llvm::StringRef(std::to_string(s.size()) + ":"));
         hash.update(llvm::StringRef(s));
     };
-    put("xair-verify-10:sequential:twos-complement:signed-overflow-unknown:ieee-rne:byte-contract-"
+    put("xair-verify-11:sequential:twos-complement:signed-overflow-unknown:ieee-rne:byte-contract-"
         "2");
     put(p.abi);
     put(p.releaseProof);
     put(p.writeProof);
+    for (auto &[owner, fields] : p.stateFields) {
+        put("state-layout");
+        put(owner);
+        put(std::to_string(fields.size()));
+        for (auto &[key, v] : fields) {
+            put(key);
+            put(v.name);
+            put(v.type);
+            put(std::to_string(v.bits));
+            put(std::to_string(v.count));
+            put(v.pointer ? "ptr" : "val");
+            put(v.fp ? "ieee" : "bits");
+            put(v.sign ? "signed" : "unsigned");
+        }
+    }
     std::map<std::string, std::vector<std::string>> callers;
     std::deque<std::string> impure;
     for (const auto &[key, f] : p.functions) {

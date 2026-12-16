@@ -92,6 +92,40 @@ const char *operation(Op op) {
 // storage and append a binding prologue to preserve every original PC.
 Program bindObjects(Program p, const xv_config &cfg) {
     auto &f = p.functions.at(cfg.entry);
+    // Project helper accesses through &owner.member onto the same flattened
+    // keys used by owner.member.field, including nested chains.
+    for (unsigned depth = 0; depth <= 12; ++depth) {
+        bool added = false;
+        for (auto &[name, fn] : p.functions)
+            for (auto &op : fn.code) {
+                if (op.op != Op::field || op.name.rfind("@sub:", 0))
+                    continue;
+                auto &parent = fn.slots.at(op.a).type;
+                auto &child = fn.slots.at(op.dst).type;
+                if (parent.empty() || child.empty())
+                    continue;
+                require(parent != child, "recursive inline record");
+                for (auto &[helper, body] : p.functions) {
+                    auto layout = body.heap_types.find(child);
+                    if (layout == body.heap_types.end())
+                        continue;
+                    auto &fields = fn.heap_types[parent];
+                    for (auto &[key, member] : layout->second) {
+                        if (key.empty())
+                            continue;
+                        auto [it, fresh] = fields.emplace(op.name.substr(5) + key, member);
+                        if (fresh) {
+                            it->second.name = "." + op.name.substr(5) + member.name;
+                            added = true;
+                        }
+                        require(fields.size() <= 4096, "nested field budget");
+                    }
+                }
+            }
+        if (!added)
+            break;
+        require(depth < 12, "nested record depth");
+    }
     require(!cfg.buffer_elements || cfg.heap_objects, "buffers require heap mode");
     require(!cfg.owned_parameter || cfg.heap_objects, "ownership requires heap mode");
     if (cfg.heap_objects) {
@@ -196,6 +230,55 @@ Program bindObjects(Program p, const xv_config &cfg) {
             p.abi += ":alias(" + std::to_string(alias) + "," + std::to_string(owner) + ")";
     }
     std::map<std::string, Slot> globals;
+    auto addState = [&](const std::string &name, const Slot &s) {
+        require(s.count && s.count <= 64 && s.bits && s.bits <= 64, "invalid state input");
+        for (Id i = 0; i < s.count; ++i) {
+            auto key = stateElement(name, s.count, i);
+            auto [it, added] = globals.emplace(key,
+                Slot{key, s.pointer ? 1u : s.bits, false, 1, false, false, s.type});
+            require(added || (it->second.bits == (s.pointer ? 1u : s.bits) &&
+                              it->second.type == s.type), "conflicting state layout");
+            require(globals.size() <= 512, "state input budget");
+        }
+    };
+    std::map<std::string, std::string> owners;
+    std::map<std::string, Word> extents;
+    for (const auto &[name, fn] : p.functions)
+        for (const auto &op : fn.code) {
+            if (op.op != Op::call)
+                continue;
+            if (op.name.rfind("@array-state:", 0) == 0 || op.name.rfind("@opaque:", 0) == 0) {
+                auto &type = fn.slots.at(op.dst).type;
+                auto [it, added] = owners.emplace(op.name, type);
+                require(added || it->second == type, "conflicting global type");
+                if (op.name.rfind("@array-state:", 0) == 0) {
+                    require(op.imm >> 8 && (op.imm >> 8) <= 64, "invalid state extent");
+                    auto [prior, fresh] = extents.emplace(op.name, op.imm);
+                    require(fresh || prior->second == op.imm, "conflicting state extent");
+                    addState(op.name, {"", unsigned(op.imm & 255), false, Id(op.imm >> 8),
+                                      false, false, type});
+                }
+            }
+        }
+    for (auto &[name, type] : owners) {
+        if (name.rfind("@opaque:", 0) != 0)
+            continue;
+        for (auto &[id, fn] : p.functions) {
+            auto layout = fn.heap_types.find(type);
+            if (layout == fn.heap_types.end())
+                continue;
+            for (auto &[key, field] : layout->second) {
+                if (key.empty() || field.name.empty() || field.bits < 8)
+                    continue;
+                auto [it, added] = p.stateFields[name].emplace(key, field);
+                require(added || (it->second.count == field.count && it->second.type == field.type &&
+                                  it->second.bits == field.bits && it->second.pointer == field.pointer),
+                        "conflicting global field type");
+                if (added)
+                    addState(stateMember(name, field), field);
+            }
+        }
+    }
     for (auto &[name, fn] : p.functions)
         for (auto &op : fn.code)
             if (op.op == Op::call && (op.name.rfind("@state:", 0) == 0 ||
@@ -319,17 +402,18 @@ void Run::check() {
                     (q.target.comparison == XV_EQ || q.target.comparison == XV_NE),
                 "invalid memory effect query");
         require(std::any_of(f.code.begin(), f.code.end(), [](auto &i) { return i.op == Op::choose; }) ||
-                    (name != "$released" &&
+                    (name != "$released" && (!s.program.stateFields.empty() ||
                      std::any_of(s.program.functions.begin(), s.program.functions.end(),
                                  [](auto &entry) {
                                      return std::any_of(entry.second.code.begin(),
                                                         entry.second.code.end(), [](auto &i) {
                                                             return i.op == Op::call &&
                                                                    (i.name.rfind("@global:", 0) == 0 ||
+                                                                    i.name.rfind("@array-state:", 0) == 0 ||
                                                                     i.name.rfind("@state:", 0) == 0 ||
                                                                     i.name.rfind("@pointer-state:", 0) == 0);
                                                         });
-                                 })),
+                                 }))),
                 "no modeled caller storage");
         goal = {pc,
                 false,
@@ -1058,10 +1142,13 @@ void Run::check() {
         // Mutate only the input involved in a comparison or null access.
         // Carry successful earlier choices into nested calls and replay
         // each new vector independently. Exhausting the queue proves nothing.
-        if (!selectors.empty() && limit >= 64 && !f.records.empty()) {
+        if (!selectors.empty() && limit >= 64) {
             std::deque<std::vector<Word>> queue;
             std::set<std::vector<Word>> seen;
+            std::set<Id> links(selectors.begin(), selectors.end());
             auto enqueue = [&](std::vector<Word> candidate, bool urgent) {
+                for (auto id : pointerStates)
+                    candidate[id] = goal.inputs[id].lo;
                 if (seen.size() >= 128 || !seen.insert(candidate).second)
                     return;
                 if (urgent)
@@ -1086,20 +1173,39 @@ void Run::check() {
                 enqueue(std::move(candidate), false);
             }
             guide = true;
-            for (unsigned j = 0; j < 36 && limit > 32 && !queue.empty(); ++j) {
+            for (unsigned j = 0; j < 64 && limit > 32 && !queue.empty(); ++j) {
                 auto probe = std::move(queue.front());
                 queue.pop_front();
                 if (explore(probe, "replayed comparison-guided heap"))
                     return;
-                if (missing != none && missing < probe.size() && !probe[missing] &&
+                if (links.count(missing) && !probe[missing] &&
                     goal.inputs[missing].hi) {
                     auto next = probe;
+                    if (goal.inputs[missing].hi > 1) {
+                        next[missing] = 2;
+                        enqueue(next, false);
+                    }
                     next[missing] = 1;
                     enqueue(std::move(next), true);
                 }
                 for (auto it = hints.rbegin(); it != hints.rend() && seen.size() < 128; ++it) {
                     auto next = probe;
                     next[it->first] = it->second;
+                    enqueue(std::move(next), false);
+                }
+                // A null flip cannot satisfy a comparison requiring distinct
+                // live objects. Try another identity without resetting the
+                // scalar guards already satisfied on the way to this point.
+                for (auto it = hints.rbegin(); it != hints.rend() && seen.size() < 128; ++it) {
+                    Id id = it->first;
+                    if (!links.count(id))
+                        continue;
+                    const auto &range = goal.inputs[id];
+                    Word first = std::max<Word>(1, range.lo);
+                    if (first >= range.hi)
+                        continue;
+                    auto next = probe;
+                    next[id] = probe[id] == first ? first + 1 : first;
                     enqueue(std::move(next), false);
                 }
             }

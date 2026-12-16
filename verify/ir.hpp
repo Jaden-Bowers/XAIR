@@ -113,6 +113,8 @@ struct Program {
     // Native entry-specific source proof. Empty for unexamined closures.
     std::string releaseProof{};
     std::string writeProof{};
+    // Derived at session binding from all referenced global record layouts.
+    std::map<std::string, std::map<std::string, Slot>> stateFields{};
 };
 Program from_clang(const std::string &path, const std::string &entry,
                    const std::vector<std::string> &flags);

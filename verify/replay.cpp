@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "format.hpp"
 #include "contracts.hpp"
 #include "numeric.hpp"
 #include "recurrence.hpp"
@@ -22,6 +23,7 @@ struct Pointer {
     Word offset;
     std::string function;
     bool readOnly = false;
+    std::string fieldPath{};
 };
 struct Hit {};
 struct Machine {
@@ -34,6 +36,7 @@ struct Machine {
     Word serial = 0, allocated = 0;
     std::deque<Slot> backing;
     std::map<std::string, Word> constants;
+    std::map<Word, std::string> globalOwners;
     std::unordered_set<Word> readonly, literals, dynamic, opaque;
     std::map<Word, std::string> views;
     std::map<Word, std::map<std::string, Word>> members;
@@ -52,6 +55,30 @@ struct Machine {
         cells.push_back({&backing.back(), ++serial, std::vector<Word>(size),
                          std::vector<Word>(size, initialized ? mask(backing.back().bits) : 0)});
         return ptr({0, serial, id, 0, {}});
+    }
+    Word stateStorage(const std::string &name, Slot type) {
+        auto token = storage(type, true);
+        auto &cell = deref(pointers.at(token));
+        auto &entry = r.s.fn;
+        for (Id i = 0; i < type.count; ++i) {
+            auto key = stateElement(name, type.count, i);
+            Id j = 0;
+            while (j < entry.params && entry.slots[j].name != key)
+                ++j;
+            require(j < entry.params, "missing global input");
+            auto initial = read(frames.front().cells.at(j));
+            require(!type.pointer || !initial, "unbound nonnull global pointer");
+            cell.elements[i] = initial;
+            if (r.guide) {
+                if (type.count == 1)
+                    nullSource[cell.id] = j;
+                else
+                    elementSources[{cell.id, i * stride(type)}] = j;
+            }
+        }
+        if (r.goal.effect != Effect::none)
+            watched.insert(pointers.at(token).slot);
+        return token;
     }
     Word data(const Inst &op, const Slot &dst) {
         if (auto it = constants.find(op.name); it != constants.end())
@@ -122,7 +149,8 @@ struct Machine {
         pointers.push_back(std::move(p));
         return pointers.size() - 1;
     }
-    Cell &deref(const Pointer &p) {
+    Cell &deref(const Pointer &p, bool memberAccess = false) {
+        require(memberAccess || p.fieldPath.empty(), "unsupported nested record access");
         require(p.function.empty(), "function pointer used as data");
         require(p.object, "null pointer access");
         require(p.frame < frames.size(), "expired pointer frame");
@@ -262,18 +290,32 @@ struct Machine {
             auto &p = pointers.at(x);
             auto &q = pointers.at(y);
             if (x && p.function.empty())
-                deref(p);
+                deref(p, true);
             if (y && q.function.empty())
-                deref(q);
-            require(!x || !y || p.object == q.object || !literals.count(p.object) ||
-                        !literals.count(q.object),
-                    "unspecified literal pooling");
+                deref(q, true);
+            auto record = [&](const Pointer &v) {
+                return globalOwners.count(v.object) || frames.at(v.frame).fn->records.count(v.slot);
+            };
+            // Two distinct live record roots have disjoint subobjects.
+            // A parent and its first member can have the same address.
+            require(!x || !y || p.fieldPath == q.fieldPath ||
+                        (p.object != q.object && record(p) && record(q)),
+                    "ambiguous subobject identity");
+            if (x && y && p.object != q.object && literals.count(p.object) &&
+                literals.count(q.object)) {
+                // Compilers may merge identical literals or their suffixes.
+                // A differing byte in the common range rules out equality.
+                auto &left = deref(p).elements;
+                auto &right = deref(q).elements;
+                require(!p.offset && !q.offset &&
+                        !std::equal(left.begin(), left.begin() + std::min(left.size(), right.size()),
+                                    right.begin()), "unspecified literal pooling");
+            }
             if (x && y && p.object != q.object)
                 require(!p.offset && !q.offset &&
                             ((!p.function.empty() && !q.function.empty()) ||
                              (p.function.empty() && q.function.empty() &&
-                              frames.at(p.frame).fn->records.count(p.slot) ==
-                                  frames.at(q.frame).fn->records.count(q.slot))),
+                              record(p) == record(q))),
                         "ambiguous adjacent objects");
             bool equal = p.object == q.object && p.offset == q.offset && p.function == q.function;
             return equal == (i.op == Op::eq);
@@ -338,8 +380,14 @@ struct Machine {
                         name.compare(name.size() - 4, 4, ".ref") != 0)
                         continue;
                     auto selected = read(frames.front().cells.at(choice.a));
-                    if (selected && selected <= choice.args.size() && choice.args[selected - 1] == p.slot)
+                    if (selected && selected <= choice.args.size() && choice.args[selected - 1] == p.slot) {
                         r.candidates.insert(name.substr(0, name.size() - 4));
+                        // An optional input may legitimately be null. Retry
+                        // the whole call with that selector cleared, without
+                        // assigning ownership to the rejected address.
+                        if (r.guide && r.hints.size() < 64 && !r.goal.inputs[choice.a].lo)
+                            r.hints.emplace_back(choice.a, 0);
+                    }
                 }
             }
             require(transferred || dynamic.count(block.id), "allocation ownership not established");
@@ -680,7 +728,19 @@ struct Machine {
                         target = current ? 0 : 1;
                     add(target);
                 };
-                if (op.op >= Op::eq && op.op <= Op::ge) {
+                if (op.op == Op::band) {
+                    // A flag can guard a nullable link. Toggle the masked
+                    // test without destroying previously chosen flag bits.
+                    auto toggle = [&](Id value, Word bits) {
+                        if (!bits)
+                            return;
+                        Word current = get(value);
+                        suggest(value, (current & bits) ? current & ~bits
+                                                       : current | (bits & (Word(0) - bits)));
+                    };
+                    toggle(op.a, get(op.b));
+                    toggle(op.b, get(op.a));
+                } else if (op.op >= Op::eq && op.op <= Op::ge) {
                     suggest(op.a, get(op.b));
                     suggest(op.b, get(op.a));
                 } else if (op.op == Op::branch || op.op == Op::lnot)
@@ -752,8 +812,31 @@ struct Machine {
             }
             case Op::field: {
                 auto p = pointers.at(get(op.a));
-                auto &block = deref(p);
+                auto &block = deref(p, true);
                 require(!p.offset, "field outside object");
+                if (op.name.rfind("@sub:", 0) == 0) {
+                    require(!dynamic.count(p.object) && (globalOwners.count(p.object) ||
+                            frames.at(p.frame).fn->records.count(p.slot)), "unknown nested owner");
+                    p.fieldPath += op.name.substr(5);
+                    require(p.fieldPath.size() <= 4096, "nested path budget");
+                    put(ptr(std::move(p)));
+                    break;
+                }
+                auto key = p.fieldPath + op.name;
+                if (auto g = globalOwners.find(p.object); g != globalOwners.end()) {
+                    auto &layout = r.s.program.stateFields.at(g->second);
+                    auto &field = layout.at(key);
+                    auto &token = members[p.object][key];
+                    if (!token)
+                        token = stateStorage(stateMember(g->second, field), field);
+                    if (p.readOnly) {
+                        auto view = pointers.at(token);
+                        view.readOnly = true;
+                        put(ptr(view));
+                    } else
+                        put(token);
+                    break;
+                }
                 if (dynamic.count(p.object)) {
                     // Promote a byte-filled block only when every byte has a
                     // known zero value. Partial initialization stays opaque.
@@ -787,7 +870,7 @@ struct Machine {
                 auto &owner = frames.at(p.frame);
                 require(owner.fn->records.count(p.slot), "unmodeled record owner");
                 auto &members = owner.fn->records.at(p.slot);
-                auto member = members.find(op.name);
+                auto member = members.find(key);
                 require(member != members.end(), "incompatible record layout");
                 auto &field = owner.cells.at(member->second);
                 require(field.live, "expired field");
@@ -846,30 +929,23 @@ struct Machine {
                 if (op.op == Op::indirect)
                     require(!name.empty() && name != r.s.fn.name, "unresolved or recursive callback");
                 if (op.op == Op::call && !name.empty() && name.front() == '@') {
-                    if (name.rfind("@opaque:", 0) == 0 || name.rfind("@state:", 0) == 0 ||
+                    if (name.rfind("@array-state:", 0) == 0 || name.rfind("@opaque:", 0) == 0 ||
+                        name.rfind("@state:", 0) == 0 ||
                         name.rfind("@pointer-state:", 0) == 0) {
                         auto &token = constants[name];
                         if (!token) {
                             bool pointerInput = name.rfind("@pointer-state:", 0) == 0;
-                            bool input = pointerInput || name.rfind("@state:", 0) == 0;
-                            token = storage({"", pointerInput ? 64u : input ? unsigned(op.imm) : 8u,
-                                             false, 1, pointerInput, false,
-                                             fn.slots.at(op.dst).type},
-                                            input);
-                            auto &cell = deref(pointers.at(token));
-                            if (input) {
-                                auto &entry = r.s.fn;
-                                Id j = 0;
-                                while (j < entry.params && entry.slots[j].name != name)
-                                    ++j;
-                                require(j < entry.params, "missing global input");
-                                auto initial = read(frames.front().cells.at(j));
-                                require(!pointerInput || !initial, "unbound nonnull global pointer");
-                                write(cell, initial);
-                                if (r.goal.effect != Effect::none)
-                                    watched.insert(pointers.at(token).slot);
-                            } else
-                                opaque.insert(cell.id);
+                            auto &type = fn.slots.at(op.dst).type;
+                            if (name.rfind("@opaque:", 0) == 0) {
+                                token = storage({"", 8, false, 1, false, false, type}, false);
+                                opaque.insert(pointers.at(token).object);
+                                globalOwners.emplace(pointers.at(token).object, name);
+                            } else {
+                                bool array = name.rfind("@array-state:", 0) == 0;
+                                token = stateStorage(name, {"", pointerInput ? 64u : unsigned(op.imm & 255),
+                                    false, array ? Id(op.imm >> 8) : 1, pointerInput,
+                                    type == "float" || type == "double", type});
+                            }
                         }
                         put(token);
                         break;
@@ -912,6 +988,10 @@ struct Machine {
                     std::vector<Word> actual;
                     for (auto id : op.args)
                         actual.push_back(get(id));
+                    if (name.rfind("@format:", 0) == 0) {
+                        put(formatOutput(*this, op, fn, actual));
+                        break;
+                    }
                     if (name.rfind("@observer:", 0) == 0) {
                         require(op.dst == none, "invalid observer");
                         break;
@@ -929,24 +1009,44 @@ struct Machine {
                     }
                     if (name.rfind("@record-fill:", 0) == 0) {
                         auto token = actual.at(0);
-                        auto &p = pointers.at(token);
-                        auto &block = deref(p);
+                        auto p = pointers.at(token);
+                        auto &block = deref(p, true);
                         if (dynamic.count(block.id)) {
                             put(builtin("@memset", actual));
                             break;
                         }
-                        const auto &records = frames.at(p.frame).fn->records;
                         require(!p.offset && !p.readOnly && !readonly.count(block.id) &&
-                                    records.count(p.slot) && block.type->type == name.substr(13),
+                                    (!p.fieldPath.empty() || block.type->type == name.substr(13)),
                                 "record fill layout");
-                        // A byte pattern need not denote a valid pointer or scalar.
-                        // Forget every member until another store defines it.
-                        require(r.goal.effect != Effect::changed, "opaque record contents");
-                        for (auto &[key, id] : records.at(p.slot)) {
+                        bool zero = !(actual.at(1) & 255);
+                        require(zero || r.goal.effect != Effect::changed, "opaque record contents");
+                        auto fill = [&](Id id) {
                             auto &field = frames.at(p.frame).cells.at(id);
+                            require(field.live, "expired record member");
                             if (!p.frame && watched.count(id))
                                 before.try_emplace(id, field.elements);
-                            std::fill(field.defined.begin(), field.defined.end(), 0);
+                            // As with calloc, the target ABI uses all-zero
+                            // representations for scalar zero and null.
+                            std::fill(field.defined.begin(), field.defined.end(),
+                                      zero ? mask(field.type->bits) : 0);
+                            if (zero)
+                                std::fill(field.elements.begin(), field.elements.end(), 0);
+                        };
+                        if (auto owner = globalOwners.find(p.object); owner != globalOwners.end()) {
+                            auto &layout = r.s.program.stateFields.at(owner->second);
+                            for (auto &[key, field] : layout) {
+                                if (key.rfind(p.fieldPath, 0))
+                                    continue;
+                                auto &cell = members[p.object][key];
+                                if (!cell)
+                                    cell = stateStorage(stateMember(owner->second, field), field);
+                                fill(pointers.at(cell).slot);
+                            }
+                        } else {
+                            const auto &fields = frames.at(p.frame).fn->records.at(p.slot);
+                            for (auto &[key, id] : fields)
+                                if (!key.rfind(p.fieldPath, 0))
+                                    fill(id);
                         }
                         put(token);
                         break;

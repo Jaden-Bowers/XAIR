@@ -26,6 +26,7 @@ struct Expand {
     Function out;
     std::multiset<const Function *> active;
     std::map<std::string, Id> dataSlots{};
+    std::map<std::string, Id> stateInputs{};
     bool entryOnly = false;
     std::map<const Function *, std::optional<Procedure>> summaries{};
     std::map<const Function *, Id> scratch{};
@@ -181,7 +182,8 @@ struct Expand {
             auto &src = f.code[pc];
             Inst i;
             i.op = src.op;
-            if (i.op == Op::field || i.op == Op::view)
+            if (i.op == Op::field || i.op == Op::view ||
+                (i.op == Op::store && resume == none && pc >= f.entry && src.name == "@input-table"))
                 i.name = src.name;
             i.imm = src.imm;
             i.a = slot(src.a);
@@ -214,7 +216,30 @@ struct Expand {
                     match(out.slots.at(i.a), out.slots.at(i.dst));
                 }
             }
-            if (i.op == Op::call && constantData(src.name)) {
+            if (i.op == Op::call && (src.name.rfind("@state:", 0) == 0 ||
+                                     src.name.rfind("@array-state:", 0) == 0)) {
+                auto bits = unsigned(src.imm & 255);
+                auto count = src.name.rfind("@state:", 0) == 0 ? 1u : Id(src.imm >> 8);
+                auto type = out.slots.at(i.dst).type;
+                check(count && count <= 64 && bits >= 8 && bits <= 64 &&
+                      type != "float" && type != "double");
+                auto [it, added] = dataSlots.emplace(src.name, Id(out.slots.size()));
+                if (added) {
+                    check(out.slots.size() < 4096);
+                    out.slots.push_back({"", bits, false, count, false, false, type});
+                }
+                const auto &cell = out.slots.at(it->second);
+                check(cell.type == type && cell.bits == bits && cell.count == count);
+                i.op = Op::address;
+                i.a = it->second;
+                i.name = src.name;
+                for (Id k = 0; k < count; ++k) {
+                    Id input = stateInputs.at(stateElement(src.name, count, k));
+                    auto &value = out.slots.at(input);
+                    check(value.bits == bits && !value.sign && !value.pointer && !value.fp);
+                    i.args.push_back(input);
+                }
+            } else if (i.op == Op::call && constantData(src.name)) {
                 auto [it, added] = dataSlots.emplace(src.name, Id(out.slots.size()));
                 if (added) {
                     auto words = constantWords(src);
@@ -325,6 +350,11 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
         check(goal.pc < f.code.size() && goal.test.slot < f.slots.size() && goal.inputs.size() <= 1024);
         Expand e{program, goal, Clock::now() + std::chrono::milliseconds(timeout_ms), {}, {}};
         e.out.params = f.params;
+        for (Id j = 0; j < f.params; ++j) {
+            const auto &name = f.slots.at(j).name;
+            if (name.rfind("@state:", 0) == 0 || name.rfind("@array-state:", 0) == 0)
+                check(e.stateInputs.emplace(name, j).second);
+        }
         try {
             e.out.entry = e.body(f);
         } catch (const std::runtime_error &) {

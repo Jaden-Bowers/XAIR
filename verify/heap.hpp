@@ -132,12 +132,20 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
     // A cast immediately following a field load provides a candidate
     // backing type for a void pointer. Keep conflicting uses opaque.
     std::map<std::string, std::set<std::string>> fieldViews;
+    std::map<std::pair<std::string, Id>, std::string> indexedTypes;
     if (partial)
         for (const auto &[name, body] : p.functions) {
             std::map<Id, std::string> addresses, loads;
+            std::map<Id, Word> constants;
             for (const auto &op : body.code) {
-                if (op.op == Op::field)
+                if (op.op == Op::constant)
+                    constants.emplace(op.dst, op.imm);
+                else if (op.op == Op::field)
                     addresses.emplace(op.dst, op.name);
+                else if (op.op == Op::offset && op.imm == 8 && addresses.count(op.a) &&
+                         constants.count(op.b) && constants.at(op.b) < 64)
+                    addresses.emplace(op.dst, addresses.at(op.a) + "[" +
+                                              std::to_string(constants.at(op.b)) + "]");
                 else if (op.op == Op::load && addresses.count(op.a))
                     loads.emplace(op.dst, addresses.at(op.a));
                 else if (op.op == Op::view && loads.count(op.a))
@@ -150,6 +158,22 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
         require(!fields.count("") || fields.size() == 1, "mixed heap type");
         for (auto &[key, s] : fields)
             if (s.pointer) {
+                // Each constant index in a heterogeneous pointer table can
+                // select a different pool. Leave the array storage void*.
+                if (partial && s.type == "void" && s.count > 1)
+                    for (Id k = 0; k < s.count; ++k) {
+                        auto index = key + "[" + std::to_string(k) + "]";
+                        auto use = fieldViews.find(index);
+                        if (use == fieldViews.end() || use->second.size() != 1)
+                            continue;
+                        const auto &target = *use->second.begin();
+                        if (target == "void" || !models.count(target) || models.at(target).empty())
+                            continue;
+                        indexedTypes[{key, k}] = target;
+                        p.abi += ":field-view(" + index + "=" + target + ")";
+                        if (types.emplace(target, "$pool" + std::to_string(work.size())).second)
+                            work.push_back(target);
+                    }
                 auto views = fieldViews.find(key);
                 if (s.type == "void" && s.count == 1 && views != fieldViews.end() &&
                     views->second.size() == 1) {
@@ -206,7 +230,9 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                 for (unsigned k = 0; k < length; ++k) {
                     s.name = name + "[" + std::to_string(k) + "]";
                     obj.pointerArrays[key].push_back(Id(pending.size()));
-                    pending.push_back({input({s.name + ".ref", 8}), none, s.type, s});
+                    auto found = indexedTypes.find({key, k});
+                    const auto &pool = found == indexedTypes.end() ? s.type : found->second;
+                    pending.push_back({input({s.name + ".ref", 8}), none, pool, s});
                 }
             };
             auto &fields = models.at(type);
