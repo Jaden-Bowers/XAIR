@@ -110,6 +110,13 @@ void *_cmsMalloc(void *context, unsigned size) {
 void *allocate_sample(unsigned n) {
     return _cmsMalloc((void *)0, n);
 }
+void _cmsFree(void *context, void *p) {
+    (void)context;
+    *(int *)p = 0;
+}
+void dispose_sample(int *p) {
+    _cmsFree((void *)0, p);
+}
 
 #ifdef __CPROVER
 extern unsigned nondet_unsigned(void);

@@ -408,7 +408,9 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
                 pending.pop_back();
                 Id frontier = none;
                 auto impossible = [&]() {
-                    if (frontier == none || path.empty())
+                    // Prefix refutation can only rescue an exclusion. Keep
+                    // searching for witnesses when proof is already blocked.
+                    if (frontier == none || path.empty() || incomplete || e.entryOnly)
                         return false;
                     try {
                         auto prefix = e.out;

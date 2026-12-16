@@ -128,12 +128,8 @@ Program bindObjects(Program p, const xv_config &cfg) {
     }
     require(!cfg.buffer_elements || cfg.heap_objects, "buffers require heap mode");
     require(!cfg.owned_parameter || cfg.heap_objects, "ownership requires heap mode");
-    if (cfg.heap_objects) {
+    if (cfg.heap_objects)
         require(!cfg.distinct_objects && !cfg.alias_count, "use one pointer input model");
-        Id owner = cfg.owned_parameter ? slot(f, cfg.owned_parameter) : none;
-        require(owner == none || (owner < f.params && f.slots.at(owner).pointer), "invalid owner");
-        bind_heap(p, f, cfg.heap_objects, cfg.buffer_elements ? cfg.buffer_elements : 1, owner);
-    }
     require(!cfg.alias_count || (cfg.distinct_objects && cfg.aliases && cfg.alias_count <= f.params),
             "invalid alias configuration");
     std::map<Id, Id> aliases;
@@ -295,6 +291,14 @@ Program bindObjects(Program p, const xv_config &cfg) {
             if (i.op == Op::call && (i.name == "@malloc" || i.name == "@zero" || i.name == "@dup" ||
                                      i.name == "@calloc" || i.name == "@realloc"))
                 allocation = true;
+    // Reserve the exact number of trailing state words before choosing
+    // the heap encoding. Keep those state inputs in their original order.
+    if (cfg.heap_objects) {
+        Id owner = cfg.owned_parameter ? slot(f, cfg.owned_parameter) : none;
+        require(owner == none || (owner < f.params && f.slots.at(owner).pointer), "invalid owner");
+        bind_heap(p, f, cfg.heap_objects, cfg.buffer_elements ? cfg.buffer_elements : 1, owner,
+                  globals.size() + size_t(allocation));
+    }
     if (allocation || !globals.empty()) {
         // Allocation choices are witness inputs, including calls in helpers.
         auto at = f.params;
@@ -435,7 +439,8 @@ void Run::check() {
     }
     for (auto &op : f.code)
         if (op.op == Op::choose)
-            goal.inputs.at(op.a).hi = op.args.size();
+            goal.inputs.at(op.a).hi = (op.imm >> 2) ? (op.imm >> 2) * (op.args.size() + 1) - 1
+                                                     : op.args.size();
     std::unordered_set<Id> seen;
     for (size_t j = 0; j < q.range_count; ++j) {
         auto &a = q.ranges[j];
@@ -467,6 +472,8 @@ void Run::check() {
     auto key = problem.str();
     auto accept = [&](std::string reason) {
         result.verdict = XV_REACHABLE;
+        if (callbackWrite)
+            reason += "; caller callback #2 stored a zero byte";
         s.reason = std::move(reason);
         std::ostringstream w;
         w << "trace " << s.cache.scope << " " << s.witness.size();
@@ -758,6 +765,55 @@ void Run::check() {
         for (auto &i : f.code)
             if (i.op == Op::choose)
                 selectors.push_back(i.a);
+        if (effect && limit >= 48 &&
+            s.program.abi.find(":callback-output-byte-v1") != std::string::npos &&
+            std::any_of(f.code.begin(), f.code.end(), [](const Inst &op) {
+                return op.op == Op::choose && !op.name.empty() && op.args.size() >= 2;
+            })) {
+            for (Word seed : {1u, 0u}) {
+                auto probe = args;
+                for (auto &r : goal.inputs)
+                    probe[r.slot] = std::clamp(seed, r.lo, r.hi);
+                for (auto &op : f.code)
+                    if (op.op == Op::choose) {
+                        auto &r = goal.inputs.at(op.a);
+                        probe[op.a] = std::clamp(Word(op.name.empty() ? 1 : 2), r.lo, r.hi);
+                    }
+                if (explore(probe, "replayed callback selection"))
+                    return;
+            }
+        }
+        if (s.program.abi.find(":packed-links-v1") != std::string::npos && limit >= 48) {
+            // Exercise every digit, including the last partial word. Bounds
+            // constrain the whole encoded word, never an individual link.
+            for (unsigned shape = 0; shape < 16; ++shape) {
+                auto probe = args;
+                for (auto &r : goal.inputs)
+                    probe[r.slot] = std::clamp(Word(f.slots[r.slot].name == "$alloc_fail"
+                                                       ? (shape >> 1) & 1
+                                                       : shape & 1), r.lo, r.hi);
+                for (auto id : selectors)
+                    probe[id] = 0;
+                for (const auto &op : f.code) {
+                    if (op.op != Op::choose)
+                        continue;
+                    Word factor = op.imm >> 2;
+                    auto &name = f.slots[op.dst].name;
+                    bool nested = name.find('[') != std::string::npos;
+                    Word digit = 1;
+                    if (nested && (shape & 4) &&
+                        (f.slots[op.dst].type == "void" || !op.name.empty()))
+                        digit = 0;
+                    if (nested && (shape & 8) && name.find("[1]") == std::string::npos)
+                        digit = 0;
+                    probe[op.a] += (factor ? factor : 1) * digit;
+                }
+                for (auto id : selectors)
+                    probe[id] = std::clamp(probe[id], goal.inputs[id].lo, goal.inputs[id].hi);
+                if (explore(probe, "replayed packed heap"))
+                    return;
+            }
+        }
         // A live pointer table can contain null entries. In particular a
         // counted stack can pop a null item and still update its length.
         if (limit >= 48 && std::any_of(f.code.begin(), f.code.end(), [](const Inst &op) {
@@ -1120,6 +1176,23 @@ void Run::check() {
                     return;
             }
         }
+        std::map<Id, const Inst *> digits;
+        for (auto &op : f.code)
+            if (op.op == Op::choose && (op.imm >> 2))
+                digits.emplace(op.dst, &op);
+        auto setDigit = [&](std::vector<Word> &probe, const Inst &op, Word value) {
+            auto &range = goal.inputs.at(op.a);
+            Word factor = op.imm >> 2;
+            Word raw = probe[op.a];
+            Word old = (raw / factor) % (op.args.size() + 1);
+            if (value > op.args.size() || value == old)
+                return false;
+            Word next = raw - old * factor + value * factor;
+            if (next < range.lo || next > range.hi)
+                return false;
+            probe[op.a] = next;
+            return true;
+        };
         // Follow the provenance of a failed null read back to its input.
         // Each retry starts from scratch. Never alter a fixed-null input.
         if (!selectors.empty() && limit >= 32) {
@@ -1133,6 +1206,11 @@ void Run::check() {
                     if (explore(probe, "replayed demand-driven nonnull inputs"))
                         return;
                     Id id = missing;
+                    if (auto it = digits.find(id); it != digits.end()) {
+                        if (!setDigit(probe, *it->second, 1))
+                            break;
+                        continue;
+                    }
                     if (id == none || probe.at(id) || !goal.inputs.at(id).hi)
                         break;
                     probe[id] = std::min<Word>(goal.inputs.at(id).hi, depth + 1);
@@ -1170,6 +1248,9 @@ void Run::check() {
                     bool root = f.slots[id].name.find('[') == std::string::npos;
                     candidate[id] = std::clamp(Word(root || (shape & 2)), r.lo, r.hi);
                 }
+                if (shape & 2)
+                    for (const auto &[id, op] : digits)
+                        setDigit(candidate, *op, 1);
                 enqueue(std::move(candidate), false);
             }
             guide = true;
@@ -1178,6 +1259,13 @@ void Run::check() {
                 queue.pop_front();
                 if (explore(probe, "replayed comparison-guided heap"))
                     return;
+                if (auto it = digits.find(missing); it != digits.end()) {
+                    auto next = probe;
+                    if (setDigit(next, *it->second, 2))
+                        enqueue(next, false);
+                    if (setDigit(next, *it->second, 1))
+                        enqueue(std::move(next), true);
+                }
                 if (links.count(missing) && !probe[missing] &&
                     goal.inputs[missing].hi) {
                     auto next = probe;
@@ -1190,7 +1278,11 @@ void Run::check() {
                 }
                 for (auto it = hints.rbegin(); it != hints.rend() && seen.size() < 128; ++it) {
                     auto next = probe;
-                    next[it->first] = it->second;
+                    if (auto digit = digits.find(it->first); digit != digits.end()) {
+                        if (!setDigit(next, *digit->second, it->second))
+                            continue;
+                    } else
+                        next.at(it->first) = it->second;
                     enqueue(std::move(next), false);
                 }
                 // A null flip cannot satisfy a comparison requiring distinct
@@ -1470,7 +1562,8 @@ extern "C" const char *xair_verify_listing(xair_verify_session *handle) {
         std::map<xv::Id, size_t> choices;
         for (auto &op : f.code)
             if (op.op == xv::Op::choose)
-                choices[op.a] = op.args.size();
+                choices[op.a] = (op.imm >> 2) ? (op.imm >> 2) * (op.args.size() + 1) - 1
+                                              : op.args.size();
         for (xv::Id i = 0; i < f.slots.size(); ++i) {
             auto &v = f.slots[i];
             text << (i < f.params ? "parameter" : "slot") << " #" << i << " " << v.name << " "
@@ -1487,6 +1580,8 @@ extern "C" const char *xair_verify_listing(xair_verify_session *handle) {
             auto &op = f.code[j];
             text << "#" << j << " " << op.label << " " << xv::operation(op.op) << " " << op.name;
             if (op.op == xv::Op::choose) {
+                if (op.imm >> 2)
+                    text << " digit=(input/" << (op.imm >> 2) << ")%" << op.args.size() + 1;
                 text << " objects";
                 for (auto obj : op.args)
                     text << " " << (obj + 1) << "=" << f.slots.at(obj).name;

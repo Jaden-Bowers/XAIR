@@ -108,7 +108,7 @@ struct Machine {
         if (r.goal.effect == Effect::none)
             return;
         for (auto j : choice.args) {
-            if (r.goal.effect == Effect::released && !choice.imm)
+            if (r.goal.effect == Effect::released && !(choice.imm & 3))
                 owned.insert(j);
             auto record = fn.records.find(j);
             if (record == fn.records.end())
@@ -373,8 +373,18 @@ struct Machine {
             transferred = p.frame == 0 && owned.count(p.slot);
             if (!transferred && !p.frame && !dynamic.count(block.id)) {
                 for (const auto &choice : r.s.fn.code) {
-                    if (choice.op != Op::choose || choice.imm || choice.a >= r.goal.inputs.size())
+                    if (choice.op != Op::choose || (choice.imm & 3) || choice.a >= r.goal.inputs.size())
                         continue;
+                    if (Word factor = choice.imm >> 2) {
+                        // A packed member cannot be an owned root. Suggest
+                        // clearing this digit while retaining all its peers.
+                        Word raw = read(frames.front().cells.at(choice.a));
+                        Word selected = (raw / factor) % (choice.args.size() + 1);
+                        if (r.guide && selected && choice.args[selected - 1] == p.slot &&
+                            r.hints.size() < 64)
+                            r.hints.emplace_back(choice.dst, 0);
+                        continue;
+                    }
                     const auto &name = r.s.fn.slots.at(choice.a).name;
                     if (name.size() <= 4 ||
                         name.compare(name.size() - 4, 4, ".ref") != 0)
@@ -674,7 +684,9 @@ struct Machine {
                 if (cell.type->pointer || r.guide) {
                     Id source = none;
                     if (op.op == Op::choose)
-                        source = op.a;
+                        // The destination identifies the exact packed digit.
+                        // These slots follow all ordinary input parameters.
+                        source = (op.imm >> 2) ? op.dst : op.a;
                     else if (op.op == Op::copy || op.op == Op::view || op.op == Op::cast)
                         source = origin(op.a);
                     else if (op.op == Op::load) {
@@ -706,6 +718,10 @@ struct Machine {
             if (r.guide && r.hints.size() < 64) {
                 auto suggest = [&](Id id, Word target) {
                     auto input = origin(id);
+                    if (input != none && input >= r.goal.inputs.size() && r.hints.size() < 64) {
+                        r.hints.emplace_back(input, get(id) ? 0 : 1);
+                        return;
+                    }
                     if (input == none || input >= r.goal.inputs.size())
                         return;
                     auto &range = r.goal.inputs[input];
@@ -794,6 +810,8 @@ struct Machine {
                 if (root)
                     watch(fn, op);
                 auto selected = get(op.a);
+                if (op.imm >> 2)
+                    selected = (selected / (op.imm >> 2)) % (op.args.size() + 1);
                 if (!selected) {
                     put(0);
                     break;
@@ -918,10 +936,20 @@ struct Machine {
                 auto name = op.op == Op::call ? op.name : pointers.at(get(op.a)).function;
                 if (op.op == Op::indirect && name.rfind("@callback-zero:", 0) == 0) {
                     require(name.substr(0, name.rfind('#')) == op.name &&
-                                (op.dst == none || (!fn.slots.at(op.dst).pointer && !fn.slots.at(op.dst).fp)),
+                                (op.dst == none || !fn.slots.at(op.dst).fp),
                             "callback input signature mismatch");
                     for (auto id : op.args)
                         (void)get(id);
+                    if (op.imm && name.substr(name.rfind('#')) == "#2") {
+                        require(r.s.program.abi.find(":callback-output-byte-v1") != std::string::npos,
+                                "missing callback contract");
+                        auto arg = op.args.at(op.imm - 1);
+                        require(fn.slots.at(arg).pointer, "invalid callback output type");
+                        if (auto token = get(arg)) {
+                            access(token, Slot{"", 8}, true, 0);
+                            r.callbackWrite = true;
+                        }
+                    }
                     if (op.dst != none)
                         put(0);
                     break;
@@ -952,6 +980,8 @@ struct Machine {
                     }
                     if (name == "@distance") {
                         auto a = pointers.at(get(op.args.at(0))), b = pointers.at(get(op.args.at(1)));
+                        if (!a.object || !b.object)
+                            r.missing = origin(op.args.at(a.object ? 1 : 0));
                         deref(a);
                         deref(b);
                         auto delta = __int128(a.offset) - b.offset;
@@ -1051,7 +1081,16 @@ struct Machine {
                         put(token);
                         break;
                     }
+                    // Surface null accesses inside string and memory
+                    // operations to the same retry loop as ordinary loads.
+                    if (name != "@free" && name != "@realloc")
+                        for (size_t j = 0; j < actual.size(); ++j)
+                            if (!actual[j] && f.cells.at(op.args[j]).type->pointer) {
+                                r.missing = origin(op.args[j]);
+                                break;
+                            }
                     auto val = builtin(name, actual);
+                    r.missing = none;
                     if (op.dst != none)
                         put(val);
                     break;
@@ -1137,6 +1176,7 @@ bool replay(Run &r, const std::vector<Word> &args, Word slice) {
     Timer timer{r.result.replay_us};
     r.timeout();
     ++r.result.cases;
+    r.callbackWrite = false;
     r.missing = none;
     r.hints.clear();
     Machine m(r);

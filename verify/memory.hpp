@@ -165,6 +165,9 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             points.at(j) = {};
         };
         if (i.op == Op::choose) {
+            // A packed word can represent several independent selectors.
+            // Do not specialize it as a single object index.
+            guard(!(i.imm >> 2));
             if (!i.imm && goal.effect == Effect::released)
                 owned.insert(i.args.begin(), i.args.end());
             if (goal.effect != Effect::none)

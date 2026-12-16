@@ -92,6 +92,7 @@ struct Run {
     Id missing = none;
     // Optional replay feedback. Only used to order new witness attempts.
     bool guide = false;
+    bool callbackWrite = false;
     std::vector<std::pair<Id, Word>> hints{};
     xv_result result{};
     Clock::time_point start = Clock::now();

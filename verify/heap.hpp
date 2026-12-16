@@ -5,7 +5,8 @@ namespace xv {
 // Materialize a finite family of typed objects. Selectors are immutable
 // input words. A selector of zero denotes null. A positive selector names
 // one of the objects of the declared type. All links are independent.
-inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, Id owner = none) {
+inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, Id owner = none,
+                      size_t trailing = 0) {
     require(extent && extent <= 64, "buffer extent must be 1..64");
     bool partial = p.abi.find(":partial") != std::string::npos;
     require(count && count <= 255, "heap size must be 1..255 per type");
@@ -194,6 +195,7 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
         Id selector, old;
         std::string type;
         Slot link;
+        Word factor = 0;
     };
     std::vector<Binding> pending;
     std::vector<Slot> inputs;
@@ -219,6 +221,34 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
         std::vector<Id> elements;
     };
     std::vector<Object> objects;
+    // Preserve the original interface whenever it fits. For large closures
+    // retain every object and field, packing independent nested links as
+    // digits in base (count+1). Entry selectors remain separate for ranges
+    // and ownership. Seven digits fit even at 255 objects per type.
+    size_t words = inputs.size() + trailing;
+    for (const auto &[type, prefix] : types)
+        for (const auto &[key, field] : models.at(type))
+            words += size_t(count) * (key.empty() ? extent : field.count);
+    const bool compact = words > 512;
+    Id group = none;
+    Word factor = 1;
+    unsigned digits = 0;
+    auto link = [&](const Slot &s, const std::string &pool) {
+        if (!compact || pool.rfind("@callback-zero:", 0) == 0) {
+            pending.push_back({input({s.name + ".ref", 8}), none, pool, s});
+            return;
+        }
+        if (group == none || digits == 7) {
+            group = input({"$links[" + std::to_string(inputs.size()) + "]", 64});
+            factor = 1;
+            digits = 0;
+        }
+        pending.push_back({group, none, pool, s, factor});
+        factor *= count + 1;
+        ++digits;
+    };
+    if (compact)
+        p.abi += ":packed-links-v1";
     for (auto &[type, prefix] : types)
         for (unsigned i = 1; i <= count; ++i) {
             Object obj;
@@ -232,7 +262,7 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                     obj.pointerArrays[key].push_back(Id(pending.size()));
                     auto found = indexedTypes.find({key, k});
                     const auto &pool = found == indexedTypes.end() ? s.type : found->second;
-                    pending.push_back({input({s.name + ".ref", 8}), none, pool, s});
+                    link(s, pool);
                 }
             };
             auto &fields = models.at(type);
@@ -257,7 +287,7 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                     } else if (s.pointer) {
                         require(types.count(s.type), "missing heap pool for " + s.type);
                         obj.links[key] = pending.size();
-                        pending.push_back({input({s.name + ".ref", 8}), none, s.type, s});
+                        link(s, s.type);
                     } else if (s.count > 1) {
                         auto name = s.name;
                         auto length = s.count;
@@ -367,6 +397,7 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
             op.name = binding.type;
         if (owner != none)
             op.imm = binding.old == map.at(owner) ? 1 : 2;
+        op.imm |= binding.factor << 2;
         op.a = binding.selector;
         op.dst = binding.old;
         op.args = pools.at(binding.type);

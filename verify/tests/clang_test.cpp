@@ -38,6 +38,10 @@ int main(int argc, char **argv) {
     assert(defined.functions.count("_cmsMalloc"));
     auto modeled = from_clang(dir + "contracts.c", "allocate_sample", {"--allocator-contracts"});
     assert(!modeled.functions.count("_cmsMalloc") && modeled.abi != defined.abi);
+    assert(from_clang(dir + "contracts.c", "dispose_sample", {"--allocators"}).writeProof.empty());
+    auto disposed = from_clang(dir + "contracts.c", "dispose_sample", {"--allocator-contracts"});
+    assert(!disposed.writeProof.empty() && disposed.releaseProof.empty());
+    assert(from_clang(dir + "contracts.c", "_cmsFree", {"--allocator-contracts"}).writeProof.empty());
     auto &calls = modeled.functions.at("allocate_sample").code;
     assert(std::any_of(calls.begin(), calls.end(), [](auto &op) { return op.name == "@malloc"; }));
     const auto c = dir + "clang_input.c", cpp = dir + "clang_cpp.cpp";

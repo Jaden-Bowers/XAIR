@@ -195,6 +195,8 @@ void test_parse_reuse(const std::filesystem::path &);
 void test_ordered(const std::filesystem::path &);
 void test_partition(const std::filesystem::path &);
 void test_nullable(const std::filesystem::path &);
+void test_control_paths(const std::filesystem::path &);
+void test_packed(const std::filesystem::path &);
 static void test_state(const std::string &path, bool indexed) {
     const char *file = path.c_str();
     const char *flags[] = {"--partial", "--global-inputs"};
@@ -311,6 +313,8 @@ int main(int argc, char **argv) {
     test_ordered(fs::path(argv[1]).parent_path());
     test_partition(fs::path(argv[1]).parent_path());
     test_nullable(fs::path(argv[1]).parent_path());
+    test_control_paths(fs::path(argv[1]).parent_path());
+    test_packed(fs::path(argv[1]).parent_path());
     auto states = (fs::path(argv[1]).parent_path() / "state_cells.c").string();
     auto stateIndex = (dir / "states.xvi").string();
     test_state(states, false);

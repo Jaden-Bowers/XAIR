@@ -38,3 +38,23 @@ void release_optional(unsigned *result, unsigned *other, unsigned key) {
         *result = 7;
     }
 }
+extern int snprintf(char *, __SIZE_TYPE__, const char *, ...);
+int direct_format(char *out) {
+    __SIZE_TYPE__ capacity = 1;
+    return snprintf(out, capacity, "%s:%d", "v", 17);
+}
+int pointer_callback(int *(*fn)(void), int *out) {
+    if (fn && fn() == 0) {
+        *out = 9;
+        return 1;
+    }
+    return 0;
+}
+void callback_buffer(void (*fn)(const unsigned *, unsigned *), unsigned *out) {
+    if (fn)
+        fn(0, out);
+}
+void callback_const(void (*fn)(const unsigned *), unsigned *out) {
+    if (fn)
+        fn(out);
+}

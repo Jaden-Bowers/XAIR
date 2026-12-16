@@ -24,7 +24,7 @@ target_link_libraries(xair_check PRIVATE xair_verify)
 if(BUILD_TESTING)
     add_executable(xair_verify_qualification tests/qualification.cpp tests/oracle.cpp tests/client.c
                    tests/ordered_test.cpp tests/parse_reuse.cpp tests/partition_test.cpp
-                   tests/nullable_test.cpp)
+                   tests/nullable_test.cpp tests/control_paths_test.cpp tests/packed_test.cpp)
     target_compile_features(xair_verify_qualification PRIVATE cxx_std_17)
     target_link_libraries(xair_verify_qualification PRIVATE xair_verify SQLite::SQLite3 xair)
     xair_keep_asserts(xair_verify_qualification)
