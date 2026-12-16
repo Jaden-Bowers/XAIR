@@ -1492,6 +1492,54 @@ static void test_cmpxchg_value_and_flags(void) {
 #endif
 }
 
+static void test_movbe_memory(void) {
+#if XAIR_HAVE_ZYDIS
+    unsigned mode, width, store;
+    for (mode = 32; mode <= 64; mode += 32)
+    for (width = 16; width <= mode; width *= 2)
+    for (store = 0; store <= 1; ++store) {
+        /* ecx = address, eax = initial low word. Use an unaligned address. */
+        uint8_t code[20] = {0xb9,1,0x10,0,0, 0xb8,0x78,0x56,0x34,0x12};
+        uint8_t data[] = {1,2,3,4,5,6,7,8}, got[8];
+        uint64_t expected = width == 16 ? UINT64_C(0x12340000) : 0;
+        size_t n = 10, i;
+        xair_module *module = NULL;
+        xair_exec_state *state = NULL;
+        xair_exec_result exec;
+        xair_image image;
+        xair_lift_options opts;
+        xair_lift_result lift;
+        if (width == 16) code[n++] = 0x66;
+        if (width == 64) code[n++] = 0x48;
+        code[n++] = 0x0f; code[n++] = 0x38; code[n++] = store ? 0xf1 : 0xf0;
+        code[n++] = 0x01; code[n++] = 0xc3;
+        require_ok(xair_image_init(&image, code, n, 0x7200));
+        memset(&opts, 0, sizeof(opts));
+        opts.arch = mode == 32 ? XAIR_ARCH_X86_32 : XAIR_ARCH_X86_64;
+        opts.address = image.base;
+        require_ok(xair_module_create(&module));
+        require_ok(xair_lift_basic_block(module, &image, &opts, &lift));
+        assert(lift.end_kind == XAIR_LIFT_END_RETURN);
+        require_ok(xair_verify_module(module, NULL));
+        require_ok(xair_exec_state_create(module, &state));
+        require_ok(xair_exec_set_param(state, lift.memory_in, xair_exec_mem(0, mode)));
+        require_ok(xair_exec_store_bytes(state, 0, 0x1001, data, sizeof(data)));
+        require_ok(xair_exec_run(module, lift.block, state, 64, &exec));
+        require_ok(xair_exec_load_bytes(state, 0, 0x1001, got, sizeof(got)));
+        for (i = 0; i < width / 8; ++i) {
+            unsigned shift = (unsigned)(width - 8 * (i + 1));
+            expected |= (uint64_t)data[i] << shift;
+            if (store) data[i] = (uint8_t)(UINT64_C(0x12345678) >> shift);
+        }
+        assert(memcmp(got, data, sizeof(data)) == 0);
+        assert(exec.returns[return_index_for_value(&lift, output_reg_value(&lift, XAIR_X86_RAX))].lo ==
+               (store ? UINT64_C(0x12345678) : expected));
+        xair_exec_state_destroy(state);
+        xair_module_destroy(module);
+    }
+#endif
+}
+
 static void test_memory_bit_address_crosses_units(void) {
 #if XAIR_HAVE_ZYDIS
     static const uint8_t bytes[] = {
@@ -1708,6 +1756,7 @@ int main(void) {
     test_multiply_forms_execute();
     test_cmpxchg_value_and_flags();
     test_memory_bit_address_crosses_units();
+    test_movbe_memory();
     test_divide_intrinsics_capture_fault_and_outputs();
     test_rep_string_intrinsic_contract();
     test_sse_value_contract();

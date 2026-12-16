@@ -1,4 +1,5 @@
 #include "xair/xair.h"
+#include "xair/xair_bits.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -2739,10 +2740,7 @@ xair_status xair_ops_per_instruction(
 }
 
 static uint64_t mask_for_bits(uint16_t bits) {
-    if (bits >= 64) {
-        return UINT64_MAX;
-    }
-    return (UINT64_C(1) << bits) - UINT64_C(1);
+    return xair_low_mask(bits);
 }
 
 static uint64_t sign_bit_for_bits(uint16_t bits) {

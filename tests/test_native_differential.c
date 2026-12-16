@@ -15,7 +15,7 @@
 #include <unistd.h>
 #endif
 
-enum { CASES_PER_FAMILY = 10000, FAMILY_COUNT = 9 };
+enum { CASES_PER_FAMILY = 10000 };
 enum { FLAG_CF = 0, FLAG_PF, FLAG_AF, FLAG_ZF, FLAG_SF, FLAG_OF };
 
 typedef struct {
@@ -32,7 +32,7 @@ typedef struct {
     uint8_t uses_count;
 } family;
 
-static const family families[FAMILY_COUNT] = {
+static const family families[] = {
     {"add",  {0x48,0x01,0xd0,0}, 3, 0x8d5u, 0},
     {"sub",  {0x48,0x29,0xd0,0}, 3, 0x8d5u, 0},
     {"adc",  {0x48,0x11,0xd0,0}, 3, 0x8d5u, 0},
@@ -42,7 +42,15 @@ static const family families[FAMILY_COUNT] = {
     {"xor",  {0x48,0x31,0xd0,0}, 3, 0x8c5u, 0},
     {"shl",  {0x48,0xd3,0xe0,0}, 3, 0x8c5u, 1},
     {"imul", {0x48,0x0f,0xaf,0xc2}, 4, 0x801u, 0},
+    {"shr",  {0x48,0xd3,0xe8,0}, 3, 0x8c5u, 1},
+    {"sar",  {0x48,0xd3,0xf8,0}, 3, 0x8c5u, 1},
+    {"rol",  {0x48,0xd3,0xc0,0}, 3, 0x801u, 1},
+    {"ror",  {0x48,0xd3,0xc8,0}, 3, 0x801u, 1},
+    {"neg",  {0x48,0xf7,0xd8,0}, 3, 0x8d5u, 0},
+    {"bswap32", {0x0f,0xc8,0,0}, 2, 0, 0},
+    {"bswap64", {0x48,0x0f,0xc8,0}, 3, 0, 0},
 };
+enum { FAMILY_COUNT = sizeof(families) / sizeof(families[0]) };
 
 static uint64_t next_random(uint64_t *state) {
     uint64_t value = *state;

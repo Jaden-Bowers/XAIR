@@ -506,7 +506,7 @@ MONTMUL,3,opaque,unsupported,,
 MOV,0,exact,exact,tests/test_frontend.c::test_partial_register_aliases_execute_exactly,"register, memory, immediate and partial-alias forms"
 MOVAPD,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,XMM state and memory/value effects are explicit; full-width moves lower directly
 MOVAPS,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,XMM state and memory/value effects are explicit; full-width moves lower directly
-MOVBE,3,opaque,unsupported,,
+MOVBE,3,opaque,exact,tests/test_frontend.c::test_movbe_memory,16/32/64-bit memory load and store with Zydis
 MOVD,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,XMM state and memory/value effects are explicit; full-width moves lower directly
 MOVDDUP,3,opaque,unsupported,,
 MOVDIR64B,3,opaque,unsupported,,

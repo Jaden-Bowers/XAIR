@@ -95,6 +95,7 @@ IMPLEMENTED = {
     "LZCNT": ("exact", "tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute", "count and CF/ZF semantics"),
     "POPCNT": ("exact", "tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute", "count and flag semantics"),
     "BSWAP": ("exact", "tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute", "32- and 64-bit forms"),
+    "MOVBE": ("exact", "tests/test_frontend.c::test_movbe_memory", "16/32/64-bit memory load and store with Zydis"),
     "BT": ("exact", "tests/test_frontend.c::test_memory_bit_address_crosses_units", "register and signed cross-unit memory bit addressing"),
     "BTS": ("exact", "tests/test_frontend.c::test_memory_bit_address_crosses_units", "register and signed cross-unit memory bit addressing"),
     "BTR": ("exact", "tests/test_frontend.c::test_memory_bit_address_crosses_units", "register and signed cross-unit memory bit addressing"),
