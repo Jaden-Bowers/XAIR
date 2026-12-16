@@ -32,6 +32,8 @@ Cache::Cache(const Program &p, const char *directory) : dir(directory ? director
     put("xair-verify-9:sequential:twos-complement:signed-overflow-unknown:ieee-rne:byte-contract-"
         "2");
     put(p.abi);
+    put(p.releaseProof);
+    put(p.writeProof);
     std::map<std::string, std::vector<std::string>> callers;
     std::deque<std::string> impure;
     for (const auto &[key, f] : p.functions) {

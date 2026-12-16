@@ -187,6 +187,10 @@ std::string encodeProgram(const Program &p) {
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << "XVI2 " << std::quoted(p.abi) << '\n';
+    if (!p.releaseProof.empty())
+        out << "N " << std::quoted(p.releaseProof) << '\n';
+    if (!p.writeProof.empty())
+        out << "W " << std::quoted(p.writeProof) << '\n';
     auto slot = [&](const Slot &s) {
         out << std::quoted(s.name) << ' ' << s.bits << ' ' << s.sign << ' ' << s.count << ' '
             << s.pointer << ' ' << s.fp << ' ' << std::quoted(s.type) << '\n';
@@ -244,6 +248,16 @@ Program decodeProgram(const std::string &row) {
     };
     char tag;
     while (in >> tag) {
+        if (tag == 'W') {
+            check(!f && p.writeProof.empty() && bool(in >> std::quoted(p.writeProof)) &&
+                      p.writeProof.size() <= 4096, "bad write certificate");
+            continue;
+        }
+        if (tag == 'N') {
+            check(!f && p.releaseProof.empty() && bool(in >> std::quoted(p.releaseProof)) &&
+                      p.releaseProof.size() <= 4096, "bad release certificate");
+            continue;
+        }
         if (tag == 'E') {
             in >> std::ws;
             check(in.eof(), "trailing snapshot data");

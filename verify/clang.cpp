@@ -8,6 +8,7 @@
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/DeclTemplate.h>
 #include <clang/AST/ExprCXX.h>
+#include <clang/AST/StmtCXX.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Basic/TargetInfo.h>
 #include <clang/Basic/Version.h>
@@ -118,6 +119,143 @@ struct Units {
         return name;
     }
 };
+
+static bool privatePlace(const Expr *e) {
+    e = e->IgnoreParens();
+    if (auto *r = dyn_cast<DeclRefExpr>(e)) {
+        auto *v = dyn_cast<VarDecl>(r->getDecl());
+        return v && v->hasLocalStorage();
+    }
+    if (auto *field = dyn_cast<MemberExpr>(e))
+        return !field->isArrow() && privatePlace(field->getBase());
+    if (auto *sub = dyn_cast<ArraySubscriptExpr>(e)) {
+        auto *array = sub->getBase()->IgnoreParenImpCasts();
+        return array->getType()->isArrayType() && privatePlace(array);
+    }
+    return false;
+}
+
+// Project the original AST onto one effect flag independently of partial
+// lowering. Inspect every arm and close recursive edges by induction.
+static std::string effectProof(const Units &units, const FunctionDecl *entry, bool writes) {
+    std::vector<const FunctionDecl *> work{entry};
+    std::set<const FunctionDecl *> seen;
+    size_t inspected = 0, calls = 0;
+    while (!work.empty()) {
+        auto *fd = work.back();
+        work.pop_back();
+        if (!seen.insert(fd).second)
+            continue;
+        const auto &lang = fd->getASTContext().getLangOpts();
+        if (lang.CPlusPlus || lang.ObjC || lang.OpenMP || lang.Blocks)
+            return {};
+        for (auto *param : fd->parameters())
+            if (param->getOriginalType()->isVariablyModifiedType())
+                return {};
+        if (seen.size() > 1024 || !fd->getBody() || fd->isWeak() || fd->isInvalidDecl() ||
+            fd->hasAttr<AliasAttr>() || fd->hasAttr<IFuncAttr>() || fd->hasAttr<NakedAttr>() ||
+            fd->hasAttr<AsmLabelAttr>() || fd->hasAttr<TargetClonesAttr>())
+            return {};
+        std::vector<const Stmt *> pending{fd->getBody()};
+        while (!pending.empty()) {
+            auto *s = pending.back();
+            pending.pop_back();
+            if (++inspected > 100000 || isa<AsmStmt, IndirectGotoStmt, BlockExpr, AtomicExpr>(s))
+                return {};
+            if (auto *trait = dyn_cast<UnaryExprOrTypeTraitExpr>(s);
+                trait && trait->getTypeOfArgument()->isVariablyModifiedType())
+                return {};
+            if (writes) {
+                if (auto *b = dyn_cast<BinaryOperator>(s);
+                    b && b->isAssignmentOp() && !privatePlace(b->getLHS()))
+                    return {};
+                if (auto *u = dyn_cast<UnaryOperator>(s);
+                    u && u->isIncrementDecrementOp() && !privatePlace(u->getSubExpr()))
+                    return {};
+                if (isa<VAArgExpr>(s))
+                    return {};
+            }
+            if (auto *e = dyn_cast<Expr>(s); e && (e->containsErrors() ||
+                    e->getType()->isVariablyModifiedType()))
+                return {};
+            if (auto *decls = dyn_cast<DeclStmt>(s))
+                for (auto *d : decls->decls()) {
+                    if (isa<TagDecl, StaticAssertDecl>(d))
+                        continue;
+                    if (auto *td = dyn_cast<TypedefNameDecl>(d);
+                        td && !td->getUnderlyingType()->isVariablyModifiedType())
+                        continue;
+                    auto *v = dyn_cast<VarDecl>(d);
+                    if (!v || v->getType()->isVariablyModifiedType() || v->hasAttr<CleanupAttr>())
+                        return {};
+                }
+            if (auto *call = dyn_cast<CallExpr>(s)) {
+                ++calls;
+                auto *decl = call->getDirectCallee();
+                if (!decl && units.allocators) {
+                    auto *r = dyn_cast<DeclRefExpr>(call->getCallee()->IgnoreParenImpCasts());
+                    auto *v = r ? dyn_cast<VarDecl>(r->getDecl()) : nullptr;
+                    if (v && v->hasExternalStorage() && v->getDeclContext()->isTranslationUnit() &&
+                        (v->getName() == "xmlMalloc" || v->getName() == "xmlMallocAtomic" ||
+                         (writes && (v->getName() == "xmlFree" || v->getName() == "xmlRealloc")))) {
+                        for (auto *arg : call->arguments())
+                            pending.push_back(arg);
+                        continue;
+                    }
+                }
+                if (!decl || decl->isWeak() || decl->hasAttr<AliasAttr>() ||
+                    decl->hasAttr<AsmLabelAttr>() || decl->hasAttr<IFuncAttr>())
+                    return {};
+                auto name = decl->getNameAsString();
+                if (!writes && (name == "free" || name == "realloc" || name == "__builtin_free" ||
+                    name == "__builtin_realloc" ||
+                    (units.allocators && (name == "_cmsFree" || name == "_cmsRealloc"))))
+                    return {};
+                const auto *body = decl->getDefinition();
+                auto found = units.definitions.find(name);
+                if (!body && found != units.definitions.end()) {
+                    if (found->second.size() != 1 || !decl->isExternallyVisible())
+                        return {};
+                    body = found->second.front();
+                    if (!body->isExternallyVisible() || signature(body) != signature(decl))
+                        return {};
+                }
+                if (body) {
+                    work.push_back(body);
+                } else {
+                    static const std::set<std::string> safe{
+                        "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strcpy",
+                        "strcat", "strncpy", "strcmp", "strncmp", "strchr", "strrchr", "malloc",
+                        "calloc", "abs", "labs", "floor", "floorf", "ceil", "ceilf", "fabs",
+                        "fabsf", "sqrt", "sqrtf", "pow", "powf", "exp", "log", "sin", "cos",
+                        "atan2", "atan", "acos", "asin", "fmod", "log10", "cbrt", "tan", "hypot",
+                        "__builtin_isnan", "__builtin_isinf_sign", "__builtin_expect"};
+                    if (writes && (transferContract("@" + name) || name == "strcpy" ||
+                                   name == "strcat" || name == "strncpy"))
+                        return {};
+                    bool allocator = units.allocators && decl->hasExternalFormalLinkage() &&
+                                     (name == "_cmsMalloc" || name == "_cmsMallocZero" ||
+                                      name == "_cmsCalloc" || name == "_cmsDupMem" ||
+                                      (writes && (name == "_cmsFree" || name == "_cmsRealloc")));
+                    bool builtin = decl->getBuiltinID() &&
+                                   (safe.count(name) || (writes && (name == "free" || name == "realloc")) ||
+                                    (!writes && (name == "__builtin_va_start" || name == "__builtin_va_end" ||
+                                                 name == "__builtin_va_copy")));
+                    if (!builtin && !allocator &&
+                        !(decl->isNoReturn() && (name == "__assert_fail" || name == "abort")))
+                        return {};
+                }
+            }
+            for (auto *child : s->children())
+                if (child)
+                    pending.push_back(child);
+        }
+    }
+    return std::string(writes ? "C caller-write" : "C release") +
+           " flag starts false and is preserved across " + std::to_string(inspected) +
+           " AST nodes and " + std::to_string(calls) + " calls in " +
+           std::to_string(seen.size()) + " functions rooted at " + entry->getNameAsString();
+}
 
 class Lower {
     const FunctionDecl *sourceFunction = nullptr;
@@ -277,6 +415,7 @@ class Lower {
                 key = fieldKey(field) + key;
                 path = "." + field->getNameAsString() + path;
                 auto *base = m->getBase()->IgnoreParens();
+                const Expr *index = nullptr;
                 if (!m->isArrow()) {
                     if (auto *parent = dyn_cast<MemberExpr>(base)) {
                         m = parent;
@@ -289,10 +428,15 @@ class Lower {
                             reject("unknown field layout");
                         return {members.at(key), none};
                     }
-                    auto *u = dyn_cast<UnaryOperator>(base);
-                    if (!u || u->getOpcode() != UO_Deref)
+                    if (auto *sub = dyn_cast<ArraySubscriptExpr>(base)) {
+                        if (sub->HasSideEffects(ctx) || !recordOf(sub->getType()))
+                            reject("effectful or unsupported record subscript");
+                        index = sub->getIdx();
+                        base = sub->getBase();
+                    } else if (auto *u = dyn_cast<UnaryOperator>(base); u && u->getOpcode() == UO_Deref)
+                        base = u->getSubExpr();
+                    else
                         reject("unmodeled record owner");
-                    base = u->getSubExpr();
                 }
                 auto t = e->getType();
                 auto *array = ctx.getAsConstantArrayType(t);
@@ -326,10 +470,13 @@ class Lower {
                         }
                     }
                 }
-                Id addr = result({"", 64, false, 1, true}, Op::field, eval(base));
+                Id owner = eval(base);
+                auto size = ctx.getTypeSizeInChars(base->getType()->getPointeeType()).getQuantity();
+                if (index)
+                    owner = result({"", 64, false, 1, true}, Op::offset, owner, eval(index, true), size);
+                Id addr = result({"", 64, false, 1, true}, Op::field, owner);
                 f.code.back().name = key;
-                f.code.back().imm =
-                    ctx.getTypeSizeInChars(base->getType()->getPointeeType()).getQuantity();
+                f.code.back().imm = size;
                 return {none, addr};
             }
         }
@@ -726,6 +873,18 @@ class Lower {
             (direct->getNameAsString() == "memmove" || direct->getNameAsString() == "memset")) {
             Expr::EvalResult length;
             if (!e->getArg(2)->HasSideEffects(ctx) && e->getArg(2)->EvaluateAsInt(length, ctx)) {
+                auto dest = e->getArg(0)->IgnoreParenImpCasts()->getType();
+                if (direct->getNameAsString() == "memset" && dest->isPointerType()) {
+                    auto type = dest->getPointeeType();
+                    if (!type.isConstQualified() && recordOf(type) &&
+                        length.Val.getInt().getLimitedValue() ==
+                            uint64_t(ctx.getTypeSizeInChars(type).getQuantity())) {
+                        auto &op = f.code.at(emit(Op::call, dst));
+                        op.name = "@record-fill:" + storageType(type);
+                        op.args = std::move(args);
+                        return dst;
+                    }
+                }
                 auto n = length.Val.getInt().getLimitedValue(65);
                 if (n && n <= 64) {
                     auto ptrAt = [&](Id base, unsigned j) {
@@ -1089,8 +1248,16 @@ class Lower {
                     f.code[branch].alt = pc();
                 else
                     f.code[branch].next = pc();
-                Id neg = result({"", 1}, Op::lnot, eval(rhs, true));
-                emit(Op::lnot, dst, neg);
+                Id right = pc();
+                try {
+                    Id neg = result({"", 1}, Op::lnot, eval(rhs, true));
+                    emit(Op::lnot, dst, neg);
+                } catch (const std::runtime_error &error) {
+                    if (!units.partial)
+                        throw;
+                    f.code.resize(right);
+                    f.code[emit(Op::unsupported)].name = error.what();
+                }
                 f.code[jump].next = pc();
                 return dst;
             }
@@ -1511,10 +1678,53 @@ class Lower {
                 annotateReturn(f.code[id], ret);
             return;
         }
+        if (auto *attempt = dyn_cast<CXXTryStmt>(s)) {
+            // Direct integer throws have no intermediate frames or objects
+            // to unwind. Do not approximate a potentially throwing call.
+            auto *body = attempt->getTryBlock();
+            auto *raised = body->size() == 1 ? dyn_cast<CXXThrowExpr>(*body->body_begin()) : nullptr;
+            auto *value = raised ? raised->getSubExpr() : nullptr;
+            if (!value || !value->getType()->isIntegerType() || value->HasSideEffects(ctx))
+                reject("unsupported exception path");
+            for (unsigned i = 0; i < attempt->getNumHandlers(); ++i) {
+                auto *handler = attempt->getHandler(i);
+                auto *var = handler->getExceptionDecl();
+                if (var && !ctx.hasSameUnqualifiedType(var->getType().getNonReferenceType(),
+                                                       value->getType()))
+                    continue;
+                auto result = eval(value);
+                auto mark = live.size();
+                if (var) {
+                    if (var->getType()->isReferenceType() || var->hasInit())
+                        reject("unsupported exception binding");
+                    declare(var, false);
+                    emit(Op::copy, locals.at(var), result);
+                }
+                scope(handler->getHandlerBlock());
+                close(mark);
+                live.resize(mark);
+                return;
+            }
+            reject("uncaught exception");
+        }
         if (auto *test = dyn_cast<IfStmt>(s)) {
-            if (test->getInit() || test->getConditionVariable() || test->isConsteval() ||
-                test->isConstexpr())
+            if (test->isConsteval())
                 reject("unsupported if statement");
+            size_t mark = live.size();
+            if (auto *init = test->getInit())
+                statement(init);
+            if (auto *v = test->getConditionVariable())
+                declare(v, false);
+            if (test->isConstexpr()) {
+                auto chosen = test->getNondiscardedCase(ctx);
+                if (!chosen)
+                    reject("dependent constexpr selection");
+                if (*chosen)
+                    scope(*chosen);
+                close(mark);
+                live.resize(mark);
+                return;
+            }
             Id b = emit(Op::branch, none, eval(test->getCond(), true));
             scope(test->getThen());
             Id j = emit(Op::nop);
@@ -1522,6 +1732,8 @@ class Lower {
             if (test->getElse())
                 scope(test->getElse());
             f.code[j].next = pc();
+            close(mark);
+            live.resize(mark);
             return;
         }
         if (auto *sw = dyn_cast<SwitchStmt>(s)) {
@@ -1939,7 +2151,10 @@ static Program lower_entry(Units &units, const std::string &entry) {
         p.abi += ":callback(" + symbol + "=" + target + ")";
     for (auto &symbol : units.observers)
         p.abi += ":observer(" + symbol + ")";
-    units.request(units.unique(entry));
+    auto *root = units.unique(entry);
+    units.request(root);
+    p.releaseProof = effectProof(units, root, false);
+    p.writeProof = effectProof(units, root, true);
     std::map<std::string, const FunctionDecl *> lowered;
     size_t inst = 0;
     while (!units.pending.empty()) {

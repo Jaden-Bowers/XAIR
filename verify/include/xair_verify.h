@@ -56,6 +56,8 @@ typedef struct {
     int replay_only;                           /* disable automatic theorem solvers */
     const xv_predicate *conditions; /* conjunction with target at the same location and phase */
     size_t condition_count;
+    const xv_predicate *waypoints; /* ordered earlier entry-frame visits, before each instruction */
+    size_t waypoint_count;
 } xv_request;
 typedef struct {
     xv_verdict verdict;

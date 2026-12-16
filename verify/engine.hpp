@@ -80,6 +80,7 @@ struct Run {
     const xv_request &request;
     Goal goal;
     std::vector<Predicate> conditions{};
+    std::vector<Invariant> waypoints{};
     std::unordered_set<std::string> candidates{};
     Id missing = none;
     xv_result result{};

@@ -4,7 +4,18 @@ This optional C++17 library accepts a fixed problem from a client and checks can
 
 ## Verification strategy
 
-See the [candidate-state benchmark](domains.md) for the latest results, the [recursive heap benchmark](heap-recursion.md) for the preceding run and [heap and return coverage](prefix-coverage.md) for the original single-file and linked controls.
+See the [memory-effect results](memory-effects.md), [previous candidate-state benchmark](domains.md) and [original single-file and linked controls](prefix-coverage.md).
+
+### Ordered candidate states
+
+Use `--via` repeatedly or pass up to 256 ordered predicates in `xv_request.waypoints` with `waypoint_count`. Rebuild C clients and zero-initialize requests. Each predicate consumes a separate visit in the entry frame before its instruction executes. The target must occur on a later visit in that same execution. For example, this loop must first visit `point` with `n == 3`, later visit it with `total == 5`, then return 6.
+
+```sh
+build/verify/xair_check verify/tests/domains.c visit_states '$return' '$result' eq 6 \
+  --via point n eq 3 --via point total eq 5 --witness 3
+```
+
+Replay checks the whole sequence. A proof excluding the target also excludes every sequence ending there. A failed proposal leaves the query open unless other evidence decides it. Waypoints do not compare two stored values across visits. Use `--and` for predicates on a single visit.
 
 ### Joint candidate states
 
@@ -88,7 +99,11 @@ Use `$exit` as the C API location and `$written`, `$changed` or `$released` as i
 
 `$written` asks whether a store to modeled caller storage occurred during the execution, including stores in callees. `$changed` compares final contents with their original bit patterns or pointer identities. Writing the same value or restoring the original counts only for `$written`. Input construction, by-value arguments, scratch variables and new private allocations are excluded. The model does not track arbitrary global mutations or I/O. Pointer and floating field changes can require concrete replay. Unresolved paths do not establish exclusion.
 
-By default `$released` assumes input pool roots are individually freeable allocations. Other queries leave caller ownership unspecified. A successful free or realloc of a caller allocation counts as release. Null and private allocations do not count. Release invalidates the object and its modeled fields. Repeated and interior frees stop replay.
+By default `$released` assumes input pool roots are individually freeable allocations. Other queries leave caller ownership unspecified. A successful free or realloc of a caller allocation counts as release. Null and private allocations do not count. Release invalidates the object and its modeled fields. Repeated and interior frees stop replay. An ownership candidate such as `p[1].next` names a pool field that selected the same allocation. Only entry parameters can be passed to `--owned`.
+
+For C, the source lifter independently checks whether all syntactic paths preserve the initial false release or caller-write flag. It follows direct definitions, checks both sides of branches and uses a visited set to close recursive calls. Stores through unknown aliases block the write proof. Unresolved calls outside recognized contracts block both proofs. This check includes source statements that partial value lowering could not translate. If successful it can exclude a positive effect query without proving termination or constructing a heap. Trusted native snapshots retain the check result and include it in the cache identity. Rebuild existing snapshots to enable the checks.
+
+Replay supports the first element of indexed records where the layout and offset can be verified. A full-size `memset` of a modeled record invalidates its field values. Subsequent reads require defining stores and a change query can remain unknown. Dynamic byte allocations retain byte semantics. Replay also tries circular sentinel lists, terminated byte arrays and cursor/capacity pairs. These inputs can only produce witnesses.
 
 `--owned p` selects just the allocation passed through entry parameter `p` under every query, including `$released`. A null selection grants no ownership. Aliases of that root share its lifetime. The verifier can resize scalar input buffers, preserving the defined prefix on success and the original object on failure. Other caller roots cannot be freed under this contract. Rebuild C clients with the updated header and zero-initialize `xv_config` before setting the optional `owned_parameter` field.
 

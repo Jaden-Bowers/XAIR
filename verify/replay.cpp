@@ -30,6 +30,7 @@ struct Machine {
     std::vector<Frame> frames;
     std::vector<Pointer> pointers{{0, 0, 0, 0, {}}};
     std::vector<Id> trace;
+    size_t progress = 0;
     Word serial = 0, allocated = 0;
     std::deque<Slot> backing;
     std::map<std::string, Word> constants;
@@ -329,7 +330,7 @@ struct Machine {
                     if (choice.op != Op::choose || choice.imm || choice.a >= r.goal.inputs.size())
                         continue;
                     const auto &name = r.s.fn.slots.at(choice.a).name;
-                    if (name.size() <= 4 || name.find('[') != std::string::npos ||
+                    if (name.size() <= 4 ||
                         name.compare(name.size() - 4, 4, ".ref") != 0)
                         continue;
                     auto selected = read(frames.front().cells.at(choice.a));
@@ -583,8 +584,16 @@ struct Machine {
                     throw std::runtime_error("trace budget");
                 trace.push_back(pc);
             }
+            // Greedy subsequence matching is exact for independent tests.
+            // A visit cannot be both the last waypoint and the target.
+            const bool ready = progress == r.waypoints.size();
+            if (root && !ready) {
+                const auto &w = r.waypoints[progress];
+                if (w.pc == pc && holds(w.test, f.cells.at(w.test.slot)))
+                    ++progress;
+            }
             auto hit = [&](bool after) {
-                if (root && (r.goal.effect != Effect::none
+                if (root && ready && (r.goal.effect != Effect::none
                                  ? (op.op == Op::ret && after && effectHolds())
                                  : (r.goal.pc == pc && r.goal.after == after &&
                                     holds(r.goal.test, frames.back().cells.at(r.goal.test.slot)) &&
@@ -851,6 +860,30 @@ struct Machine {
                             auto &table = deref(pointers.at(token));
                             table.elements = std::move(actual);
                             readonly.insert(table.id);
+                        }
+                        put(token);
+                        break;
+                    }
+                    if (name.rfind("@record-fill:", 0) == 0) {
+                        auto token = actual.at(0);
+                        auto &p = pointers.at(token);
+                        auto &block = deref(p);
+                        if (dynamic.count(block.id)) {
+                            put(builtin("@memset", actual));
+                            break;
+                        }
+                        const auto &records = frames.at(p.frame).fn->records;
+                        require(!p.offset && !p.readOnly && !readonly.count(block.id) &&
+                                    records.count(p.slot) && block.type->type == name.substr(13),
+                                "record fill layout");
+                        // A byte pattern need not denote a valid pointer or scalar.
+                        // Forget every member until another store defines it.
+                        require(r.goal.effect != Effect::changed, "opaque record contents");
+                        for (auto &[key, id] : records.at(p.slot)) {
+                            auto &field = frames.at(p.frame).cells.at(id);
+                            if (!p.frame && watched.count(id))
+                                before.try_emplace(id, field.elements);
+                            std::fill(field.defined.begin(), field.defined.end(), 0);
                         }
                         put(token);
                         break;

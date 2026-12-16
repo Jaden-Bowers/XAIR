@@ -110,6 +110,9 @@ struct Function {
 struct Program {
     std::map<std::string, Function> functions;
     std::string abi;
+    // Native entry-specific source proof. Empty for unexamined closures.
+    std::string releaseProof{};
+    std::string writeProof{};
 };
 Program from_clang(const std::string &path, const std::string &entry,
                    const std::vector<std::string> &flags);

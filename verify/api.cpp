@@ -296,6 +296,13 @@ void Run::check() {
         conditions.push_back(predicate(f, pc, condition));
     }
     bool summary = s.program.abi.find(":return-summary") != std::string::npos;
+    require(!q.waypoint_count || (!summary && q.waypoints && q.waypoint_count <= 256),
+            "invalid waypoint sequence");
+    for (size_t j = 0; j < q.waypoint_count; ++j) {
+        auto &test = q.waypoints[j];
+        auto at = location(f, test.location);
+        waypoints.push_back({at, predicate(f, at, test)});
+    }
     if (summary && str(q.target.location) == "$return")
         require(s.program.abi.find(":unique-return") != std::string::npos,
                 "return summary requires an explicit return site");
@@ -368,6 +375,9 @@ void Run::check() {
     }
     for (auto &p : conditions)
         problem << " and " << p.slot << ' ' << int(p.cmp) << ' ' << p.value;
+    for (auto &w : waypoints)
+        problem << " via " << w.pc << ' ' << w.test.slot << ' ' << int(w.test.cmp) << ' '
+                << w.test.value;
     auto key = problem.str();
     auto accept = [&](std::string reason) {
         result.verdict = XV_REACHABLE;
@@ -440,6 +450,19 @@ void Run::check() {
     }
     if (!q.replay_only) {
         auto &site = f.code.at(pc);
+        if ((goal.effect == Effect::written || goal.effect == Effect::changed) &&
+            !s.program.writeProof.empty() &&
+            ((goal.test.cmp == Cmp::eq && goal.test.value == 1) ||
+             (goal.test.cmp == Cmp::ne && goal.test.value == 0))) {
+            exclude({Answer::excluded, "source caller-write invariant", {}, s.program.writeProof});
+            return;
+        }
+        if (goal.effect == Effect::released && !s.program.releaseProof.empty() &&
+            ((goal.test.cmp == Cmp::eq && goal.test.value == 1) ||
+             (goal.test.cmp == Cmp::ne && goal.test.value == 0))) {
+            exclude({Answer::excluded, "source release invariant", {}, s.program.releaseProof});
+            return;
+        }
         if (!effect && site.op == Op::ret && site.name == "@string-result" &&
             str(q.target.slot) == "$result" && site.a == goal.test.slot && f.slots.at(site.a).pointer &&
             goal.test.cmp == Cmp::eq && !goal.test.value) {
@@ -635,6 +658,35 @@ void Run::check() {
                     f.slots.at(root.a).name.find('[') != std::string::npos ||
                     !f.records.count(root.args.front()))
                     continue;
+                // A container may point to a circular sentinel. Connect the
+                // forward and backward fields to a single distinct element.
+                for (auto &[headKey, head] : f.records.at(root.args.front())) {
+                    if (attempts >= 8 || !bySlot.count(head))
+                        continue;
+                    auto &link = *bySlot.at(head);
+                    if (link.args.size() < 2 || !f.records.count(link.args[0]) ||
+                        !f.records.count(link.args[1]))
+                        continue;
+                    auto probe = args;
+                    auto set = [&](Id id, Word value) {
+                        auto &range = goal.inputs.at(id);
+                        probe[id] = std::clamp(value, range.lo, range.hi);
+                    };
+                    set(root.a, 1);
+                    set(link.a, 1);
+                    unsigned edges = 0;
+                    for (unsigned j = 0; j < 2; ++j)
+                        for (auto &[key, field] : f.records.at(link.args[j]))
+                            if (bySlot.count(field) && bySlot.at(field)->args == link.args) {
+                                set(bySlot.at(field)->a, 2 - j);
+                                ++edges;
+                            }
+                    if (edges >= 2) {
+                        ++attempts;
+                        if (explore(probe, "replayed circular list"))
+                            return;
+                    }
+                }
                 for (auto &[key, field] : f.records.at(root.args.front())) {
                     if (!bySlot.count(field) || bySlot.at(field)->args != root.args)
                         continue;
@@ -668,6 +720,55 @@ void Run::check() {
                     }
                 }
             }
+        }
+        // Exercise parsers on short terminated strings, leaving unrelated
+        // counters at zero. Every candidate still needs exact replay.
+        if (effect && !selectors.empty() && limit >= 48) {
+            std::vector<Id> heads;
+            for (auto &range : goal.inputs) {
+                auto &s = f.slots[range.slot];
+                if (s.bits == 8 && !s.pointer && s.name.size() >= 3 &&
+                    s.name.compare(s.name.size() - 3, 3, "[0]") == 0)
+                    heads.push_back(range.slot);
+            }
+            // For comparisons of two fields try a one-element capacity
+            // with a zero cursor, including bounds inside helpers.
+            std::set<std::string> upper;
+            if (!heads.empty())
+                for (auto &[name, fn] : s.program.functions) {
+                    std::map<Id, std::string> origin;
+                    for (auto &op : fn.code) {
+                        if (op.op == Op::field)
+                            origin[op.dst] = op.name;
+                        else if (op.op == Op::load && origin.count(op.a))
+                            origin[op.dst] = origin.at(op.a);
+                        else if ((op.op == Op::ge || op.op == Op::lt) &&
+                                 origin.count(op.a) && origin.count(op.b))
+                            upper.insert(origin.at(op.b));
+                    }
+                }
+            if (!heads.empty())
+                for (Word ch : {'1', 'a', ' ', '*', '/', '<', '\n'}) {
+                    auto probe = args;
+                    for (auto &range : goal.inputs)
+                        probe[range.slot] = range.lo;
+                    for (auto id : selectors)
+                        probe[id] = std::clamp(Word(1), goal.inputs[id].lo, goal.inputs[id].hi);
+                    for (auto &op : f.code)
+                        if (op.op == Op::choose && !op.args.empty() &&
+                            f.slots.at(op.a).name.find('[') != std::string::npos &&
+                            (f.slots.at(op.dst).type == "void" ||
+                             (f.records.count(op.args.front()) && f.records.at(op.args.front()).empty())))
+                            probe[op.a] = goal.inputs[op.a].lo;
+                    for (auto &[owner, fields] : f.records)
+                        for (auto &[key, id] : fields)
+                            if (id < f.params && upper.count(key))
+                                probe[id] = std::clamp(Word(1), goal.inputs[id].lo, goal.inputs[id].hi);
+                    for (auto id : heads)
+                        probe[id] = std::clamp(ch, goal.inputs[id].lo, goal.inputs[id].hi);
+                    if (explore(probe, "replayed terminated byte sequence"))
+                        return;
+                }
         }
         // Raw integer probes near zero produce subnormals, not 1.0.
         // Try ordinary denominators and zero numerators before asking
