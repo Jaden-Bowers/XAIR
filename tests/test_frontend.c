@@ -1492,6 +1492,112 @@ static void test_cmpxchg_value_and_flags(void) {
 #endif
 }
 
+#if XAIR_HAVE_ZYDIS
+static uint64_t run_flagless(const uint8_t *code, size_t n, unsigned mode, xair_x86_reg output,
+                             uint64_t a, uint64_t c, uint64_t d, unsigned memory_bits) {
+    xair_image image;
+    xair_lift_options opts;
+    xair_lift_result lift;
+    xair_module *module = NULL;
+    xair_exec_state *state = NULL;
+    xair_exec_result exec;
+    uint64_t result;
+    size_t i;
+    memset(&opts, 0, sizeof(opts));
+    opts.arch = mode == 64 ? XAIR_ARCH_X86_64 : XAIR_ARCH_X86_32;
+    opts.address = 0x4000;
+    require_ok(xair_image_init(&image, code, n, opts.address));
+    require_ok(xair_module_create(&module));
+    require_ok(xair_lift_basic_block(module, &image, &opts, &lift));
+    require_ok(xair_verify_module(module, NULL));
+    assert(lift.end_kind == XAIR_LIFT_END_RETURN && lift.output_flag_count == 0);
+    require_ok(xair_exec_state_create(module, &state));
+    if (memory_bits) {
+        uint8_t bytes[8];
+        for (i = 0; i < memory_bits / 8; ++i) bytes[i] = (uint8_t)(d >> (8 * i));
+        d = 0x2103;
+        require_ok(xair_exec_set_param(state, lift.memory_in, xair_exec_mem(0, (uint16_t)mode)));
+        require_ok(xair_exec_store_bytes(state, 0, d, bytes, memory_bits / 8));
+    }
+    for (i = 0; i < lift.input_reg_count; ++i) {
+        xair_x86_reg reg = lift.input_regs[i].reg;
+        uint64_t value = reg == XAIR_X86_RAX ? a : reg == XAIR_X86_RCX ? c : d;
+        assert(reg == XAIR_X86_RAX || reg == XAIR_X86_RCX || reg == XAIR_X86_RDX);
+        require_ok(xair_exec_set_param(state, lift.input_regs[i].value, xair_exec_i((uint16_t)mode, value)));
+    }
+    require_ok(xair_exec_run(module, lift.block, state, 64, &exec));
+    assert(exec.kind == XAIR_EXEC_HALTED_RETURN);
+    result = exec.returns[return_index_for_value(&lift, output_reg_value(&lift, output))].lo;
+    for (i = 0; i < lift.output_reg_count; ++i) {
+        xair_x86_reg reg = lift.output_regs[i].reg;
+        if (reg != output) {
+            uint64_t expected = reg == XAIR_X86_RAX ? a : reg == XAIR_X86_RCX ? c : d;
+            assert(exec.returns[return_index_for_value(&lift, lift.output_regs[i].value)].lo == expected);
+        }
+    }
+    xair_exec_state_destroy(state);
+    xair_module_destroy(module);
+    return result;
+}
+#endif
+
+static void test_accumulator_extensions(void) {
+#if XAIR_HAVE_ZYDIS
+    unsigned mode, bits, pair, negative;
+    for (mode = 32; mode <= 64; mode *= 2)
+    for (bits = 16; bits <= mode; bits *= 2)
+    for (pair = 0; pair <= 1; ++pair)
+    for (negative = 0; negative <= 1; ++negative) {
+        uint8_t code[3];
+        size_t n = 0;
+        unsigned input = pair ? bits : bits / 2;
+        uint64_t mask = UINT64_MAX >> (64 - bits);
+        uint64_t sign = UINT64_C(1) << (input - 1);
+        uint64_t a = negative ? sign : sign - 1;
+        uint64_t d = UINT64_C(0xfedcba9876543210) >> (64 - mode);
+        uint64_t expected = pair ? (negative ? mask : 0) : (negative ? mask ^ (sign - 1) : a);
+        if (bits == 16) {
+            code[n++] = 0x66;
+            a |= UINT64_C(0xaabb0000);
+            expected |= (pair ? d : a) & ~mask;
+        }
+        if (bits == 64) code[n++] = 0x48;
+        code[n++] = pair ? 0x99 : 0x98;
+        code[n++] = 0xc3;
+        assert(run_flagless(code, n, mode, pair ? XAIR_X86_RDX : XAIR_X86_RAX, a, 0, d, 0) == expected);
+    }
+#endif
+}
+
+static void test_flagless_shifts(void) {
+#if XAIR_HAVE_ZYDIS
+    unsigned mode, bits, kind, count, variant;
+    for (mode = 32; mode <= 64; mode *= 2)
+    for (bits = 32; bits <= mode; bits *= 2)
+    for (kind = 0; kind < 4; ++kind)
+    for (variant = 0; variant < 4; ++variant)
+    for (count = 0; count < 130; ++count) {
+        uint8_t code[] = {0xc4,0xe2,0x71,0xf7,0xc2,0xc3,0xc3};
+        uint64_t mask = UINT64_MAX >> (64 - bits);
+        uint64_t d = ((variant & 1) ? UINT64_C(0x81919191c1234567) : UINT64_C(0x1234567876543210)) & mask;
+        unsigned shift = count % bits;
+        uint64_t expected;
+        if (kind == 3) {
+            code[1] = 0xe3; code[2] = 0x7b; code[3] = 0xf0; code[5] = (uint8_t)count;
+            expected = shift ? (d >> shift) | (d << (bits - shift)) : d;
+        } else {
+            code[2] += (uint8_t)kind;
+            expected = kind == 0 ? d << shift : d >> shift;
+            if (kind == 1 && (variant & 1)) expected |= mask ^ (mask >> shift);
+        }
+        if (bits == 64) code[2] |= 0x80;
+        if (variant & 2) code[4] = 0x02;
+        assert(run_flagless(code, kind == 3 ? 7 : 6, mode, XAIR_X86_RAX, 0, count, d,
+                            (variant & 2) ? bits : 0) == (expected & mask));
+    }
+#endif
+}
+
 static void test_movbe_memory(void) {
 #if XAIR_HAVE_ZYDIS
     unsigned mode, width, store;
@@ -1757,6 +1863,8 @@ int main(void) {
     test_cmpxchg_value_and_flags();
     test_memory_bit_address_crosses_units();
     test_movbe_memory();
+    test_accumulator_extensions();
+    test_flagless_shifts();
     test_divide_intrinsics_capture_fault_and_outputs();
     test_rep_string_intrinsic_contract();
     test_sse_value_contract();

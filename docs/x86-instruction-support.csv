@@ -70,7 +70,7 @@ BTR,1,exact,exact,tests/test_frontend.c::test_memory_bit_address_crosses_units,r
 BTS,1,exact,exact,tests/test_frontend.c::test_memory_bit_address_crosses_units,register and signed cross-unit memory bit addressing
 BZHI,3,opaque,unsupported,,
 CALL,0,exact,exact,tests/test_frontend.c::test_lift_win64_call_is_first_class_and_provenanced,direct and indirect Win64 calls are first-class; indirect target is an explicit input
-CBW,3,opaque,unsupported,,
+CBW,3,opaque,exact,tests/test_frontend.c::test_accumulator_extensions,implicit accumulator sign extension
 CCMPB,3,opaque,unsupported,,
 CCMPBE,3,opaque,unsupported,,
 CCMPF,3,opaque,unsupported,,
@@ -87,8 +87,8 @@ CCMPO,3,opaque,unsupported,,
 CCMPS,3,opaque,unsupported,,
 CCMPT,3,opaque,unsupported,,
 CCMPZ,3,opaque,unsupported,,
-CDQ,3,opaque,unsupported,,
-CDQE,3,opaque,unsupported,,
+CDQ,3,opaque,exact,tests/test_frontend.c::test_accumulator_extensions,implicit accumulator sign extension
+CDQE,3,opaque,exact,tests/test_frontend.c::test_accumulator_extensions,implicit accumulator sign extension
 CFCMOVB,3,opaque,unsupported,,
 CFCMOVBE,3,opaque,unsupported,,
 CFCMOVL,3,opaque,unsupported,,
@@ -167,7 +167,7 @@ CMPZXADD,3,opaque,unsupported,,
 COMISD,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,comparison is a versioned semantic intrinsic with explicit XMM and flag effects
 COMISS,1,exact,exact,tests/test_frontend.c::test_sse_value_contract,comparison is a versioned semantic intrinsic with explicit XMM and flag effects
 CPUID,1,exact,exact,tests/test_frontend.c::test_lift_cpuid_is_modeled_intrinsic,versioned modeled intrinsic with explicit unknown outputs
-CQO,3,opaque,unsupported,,
+CQO,3,opaque,exact,tests/test_frontend.c::test_accumulator_extensions,implicit accumulator sign extension
 CRC32,3,opaque,unsupported,,
 CTESTB,3,opaque,unsupported,,
 CTESTBE,3,opaque,unsupported,,
@@ -207,8 +207,8 @@ CVTTPS2DQ,3,opaque,unsupported,,
 CVTTPS2PI,3,opaque,unsupported,,
 CVTTSD2SI,3,opaque,unsupported,,
 CVTTSS2SI,3,opaque,unsupported,,
-CWD,3,opaque,unsupported,,
-CWDE,3,opaque,unsupported,,
+CWD,3,opaque,exact,tests/test_frontend.c::test_accumulator_extensions,implicit accumulator sign extension
+CWDE,3,opaque,exact,tests/test_frontend.c::test_accumulator_extensions,implicit accumulator sign extension
 DAA,3,opaque,unsupported,,
 DAS,3,opaque,unsupported,,
 DEC,0,exact,exact,tests/test_frontend.c::test_canonical_decoder_all_conditions,preserves CF
@@ -769,7 +769,7 @@ RMPADJUST,3,opaque,unsupported,,
 RMPUPDATE,3,opaque,unsupported,,
 ROL,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,x86 count masking and conditional flag definition
 ROR,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,x86 count masking and conditional flag definition
-RORX,3,opaque,unsupported,,
+RORX,3,opaque,exact,tests/test_frontend.c::test_flagless_shifts,32- and 64-bit BMI2 shifts
 ROUNDPD,3,opaque,unsupported,,
 ROUNDPS,3,opaque,unsupported,,
 ROUNDSD,3,opaque,unsupported,,
@@ -781,7 +781,7 @@ RSTORSSP,3,opaque,unsupported,,
 SAHF,3,opaque,unsupported,,
 SALC,3,opaque,unsupported,,
 SAR,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,x86 count masking and conditional flag definition
-SARX,3,opaque,unsupported,,
+SARX,3,opaque,exact,tests/test_frontend.c::test_flagless_shifts,32- and 64-bit BMI2 shifts
 SAVEPREVSSP,3,opaque,unsupported,,
 SBB,0,exact,exact,tests/test_native_differential.c::run_arithmetic_family,two-stage borrow formula preserves wraparound CF/OF/AF edges
 SCASB,1,exact,exact,tests/test_frontend.c::test_rep_string_intrinsic_contract,REP state transition is a versioned semantic intrinsic with explicit operands and memory
@@ -837,10 +837,10 @@ SHA256MSG2,2,opaque,unsupported,,
 SHA256RNDS2,2,opaque,unsupported,,
 SHL,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,x86 count masking and conditional flag definition
 SHLD,3,opaque,unsupported,,
-SHLX,3,opaque,unsupported,,
+SHLX,3,opaque,exact,tests/test_frontend.c::test_flagless_shifts,32- and 64-bit BMI2 shifts
 SHR,0,exact,exact,tests/test_frontend.c::test_shift_mask_flags_setcc_and_bit_count_execute,x86 count masking and conditional flag definition
 SHRD,3,opaque,unsupported,,
-SHRX,3,opaque,unsupported,,
+SHRX,3,opaque,exact,tests/test_frontend.c::test_flagless_shifts,32- and 64-bit BMI2 shifts
 SHUFPD,3,opaque,unsupported,,
 SHUFPS,3,opaque,unsupported,,
 SIDT,3,opaque,unsupported,,
