@@ -11,6 +11,7 @@
 
 extern "C" void test_c_client(const char *);
 unsigned transform(unsigned);
+unsigned condition_loop(unsigned);
 unsigned mix(unsigned, unsigned);
 namespace fs = std::filesystem;
 using xair::verify::Session;
@@ -80,6 +81,7 @@ static void compare(const char *file, bool indexed) {
     crossFrontend(file, indexed, XAIR_ARCH_X86_64);
 #endif
     auto program = openEntry(file, "transform", indexed);
+    auto loops = openEntry(file, "condition_loop", indexed);
     xv_request q{};
     q.target = {"$return", "$result", XV_EQ, 0};
     std::set<unsigned> observed;
@@ -88,6 +90,8 @@ static void compare(const char *file, bool indexed) {
         observed.insert(native);
         q.witness = &x;
         q.witness_count = q.replay_only = 1;
+        q.target.value = condition_loop(unsigned(x));
+        assert(loops.check(q).proposal == XV_ACCEPTED);
         q.target.value = native;
         auto answer = program.check(q);
         assert(answer.proposal == XV_ACCEPTED && answer.verdict == XV_REACHABLE);
@@ -187,6 +191,58 @@ static void incremental(const fs::path &dir) {
     assert(db.refresh(source, {}).unchanged == 4);
     assert(db.rows("SELECT id FROM last_delta").empty());
 }
+void test_parse_reuse(const std::filesystem::path &);
+void test_ordered(const std::filesystem::path &);
+static void tables(const std::string &name, bool indexed) {
+    const char *file = name.c_str();
+    const char *flag = "--partial";
+    xv_config cfg{};
+    cfg.files = &file;
+    cfg.file_count = 1;
+    cfg.heap_objects = 1;
+    cfg.buffer_elements = 2;
+    cfg.flags = &flag;
+    cfg.flag_count = indexed ? 0 : 1;
+    cfg.graph_json = indexed;
+    auto test = [&](const char *entry, std::initializer_list<uint64_t> inputs, const char *slot,
+                    uint64_t value, xv_proposal proposal = XV_ACCEPTED) {
+        cfg.entry = entry;
+        Session session(cfg);
+        xv_request q{};
+        q.target = {std::string(slot) == "$result" ? "$return" : "$exit", slot, XV_EQ, value};
+        q.witness = inputs.begin();
+        q.witness_count = inputs.size();
+        q.replay_only = 1;
+        auto answer = session.check(q);
+        if (answer.proposal != proposal)
+            std::cerr << entry << " " << slot << " " << answer.reason << "\n";
+        assert(answer.proposal == proposal);
+    };
+    test("peek", {1, 42, 0, 1, 1, 2}, "$result", 42);
+    test("peek", {1, 42, 0, 1, 1, 2}, "$written", 0);
+    test("peek", {1, 42, 0, 1, 1, 3}, "$result", 42, XV_INCOMPLETE);
+    test("peek", {1, 42, 0, 1, 1, 1}, "$result", 42, XV_INCOMPLETE);
+    test("table_alias", {1, 42, 1, 0}, "$result", 42);
+    test("table_alias", {1, 42, 1, 0}, "$changed", 1);
+    test("table_alias", {1, 42, 1, 1}, "$changed", 0);
+    test("swap_pair", {1, 1, 0}, "$changed", 1);
+    test("swap_pair", {1, 1, 1}, "$written", 1);
+    test("swap_pair", {1, 1, 1}, "$changed", 0);
+    cfg.entry = "clear_top";
+    xv_request q{};
+    q.target = {"$exit", "$changed", XV_EQ, 1};
+    assert(Session(cfg).check(q).verdict == XV_REACHABLE);
+    test("update_handle", {1, 1, 0}, "$changed", 1);
+    test("update_handle", {1, 1, 6}, "$changed", 0);
+    cfg.entry = "mark_if";
+    Session guided(cfg);
+    auto result = guided.check(q);
+    assert(result.verdict == XV_REACHABLE);
+    q.witness = result.witness.data();
+    q.witness_count = result.witness.size();
+    q.replay_only = 1;
+    assert(guided.check(q).proposal == XV_ACCEPTED);
+}
 int main(int argc, char **argv) {
     assert(argc == 2);
     auto dir = fs::temp_directory_path() / ("xair-oracle-" +
@@ -198,6 +254,13 @@ int main(int argc, char **argv) {
     { xv::Store db(index, true); db.lift(argv[1], {}); }
     compare(index.c_str(), true);
     incremental(dir);
+    test_parse_reuse(dir);
+    test_ordered(fs::path(argv[1]).parent_path());
+    auto source = (fs::path(argv[1]).parent_path() / "tables.c").string();
+    auto tableIndex = (dir / "tables.xvi").string();
+    tables(source, false);
+    { xv::Store db(tableIndex, true); db.lift(source, {"--partial"}); }
+    tables(tableIndex, true);
     fs::remove_all(dir);
     std::cout << "Native oracle, replay, exclusions, snapshots, C and C++ clients passed\n";
 }

@@ -18,7 +18,8 @@ int main(int argc, char **argv) try {
         for (auto &s : delta.added) cout << "added\t" << s << '\n';
         for (auto &s : delta.modified) cout << "modified\t" << s << '\n';
         for (auto &s : delta.removed) cout << "removed\t" << s << '\n';
-        cerr << delta.unchanged << " unchanged\n";
+        cerr << delta.unchanged << " unchanged\t"
+             << (delta.reused_parse ? "reused parse" : "reparsed") << '\n';
         return 0;
     }
     if (argc >= 4 && string(argv[1]) == "lift") {

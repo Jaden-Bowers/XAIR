@@ -1,5 +1,6 @@
 #include "store.hpp"
 #include "engine.hpp"
+#include "source_key.hpp"
 #include <fstream>
 #include <filesystem>
 #include <iomanip>
@@ -182,7 +183,7 @@ std::vector<std::string> Store::rows(const char *sql, std::string_view key) cons
     }
 }
 namespace {
-// Trusted, immutable typed snapshots. Each independently checksummed row
+// Trusted typed snapshot revisions. Each independently checksummed row
 // holds exactly one entry closure, including the original PC and slot IDs.
 std::string encodeProgram(const Program &p) {
     std::ostringstream out;
@@ -324,8 +325,43 @@ Program decodeProgram(const std::string &row) {
     }
     throw std::runtime_error("incomplete snapshot");
 }
+// Check the persisted rows too. A missing or damaged closure must be
+// regenerated even if the compilation inputs are unchanged.
+std::string rowKey(sqlite3 *db, size_t &count) {
+    Statement rows(db, "SELECT id,body,checksum,error FROM f ORDER BY id");
+    incremental::Fingerprint key;
+    count = 0;
+    while (true) {
+        auto rc = sqlite3_step(rows.s);
+        if (rc == SQLITE_DONE)
+            return key.finish();
+        check(rc == SQLITE_ROW, "cannot read snapshot rows");
+        ++count;
+        for (int i = 0; i < 4; ++i) {
+            auto p = sqlite3_column_text(rows.s, i);
+            if (!p || sqlite3_column_type(rows.s, i) != SQLITE_TEXT)
+                return {};
+            key.add(llvm::StringRef(reinterpret_cast<const char *>(p), sqlite3_column_bytes(rows.s, i)));
+        }
+    }
+}
+void saveKey(sqlite3 *db, const std::string &key, const std::string &path,
+             const std::vector<std::string> &flags) {
+    exec(db, "CREATE TABLE IF NOT EXISTS parse_key(inputs TEXT NOT NULL,entries TEXT NOT NULL);"
+             "DELETE FROM parse_key");
+    if (key.empty())
+        return;
+    // Build inputs should be stable during a refresh. Reject detectable
+    // changes across the full parse before publishing its manifest.
+    check(incremental::sourceKey(path, flags) == key, "source changed during snapshot build");
+    size_t count;
+    auto entries = rowKey(db, count);
+    check(!entries.empty(), "invalid snapshot rows");
+    Statement(db, "INSERT INTO parse_key VALUES(?,?)").insert({key, entries});
+}
 } // namespace
 void Store::lift(const std::string &path, const std::vector<std::string> &flags) {
+    auto inputs = incremental::sourceKey(path, flags);
     exec(db, "BEGIN; CREATE TABLE f(id TEXT PRIMARY KEY,body TEXT,checksum TEXT,error TEXT);"
              "CREATE TABLE source_identity(path TEXT NOT NULL);");
     Statement(db, "INSERT INTO source_identity VALUES(?)").insert({std::filesystem::canonical(path).string()});
@@ -339,12 +375,12 @@ void Store::lift(const std::string &path, const std::vector<std::string> &flags)
         }
         insert.insert({id, data, digest(id + "\n" + data), error});
     });
+    saveKey(db, inputs, path, flags);
     exec(db, "PRAGMA user_version=2; COMMIT;");
 }
 Changes Store::refresh(const std::string &path, const std::vector<std::string> &flags) {
-    // Reparse the full build context so headers, flags and indirect changes
-    // participate in invalidation. Compare one complete entry closure at a
-    // time. Readers see either the previous revision or the committed one.
+    // Rescan includes before reusing a parse. On a miss compare complete
+    // entry closures. Publish the revision and its dependencies atomically.
     Changes changes;
     exec(db, "BEGIN IMMEDIATE");
     try {
@@ -352,6 +388,21 @@ Changes Store::refresh(const std::string &path, const std::vector<std::string> &
                   rows("SELECT path FROM source_identity") ==
                       std::vector<std::string>{std::filesystem::canonical(path).string()},
               "snapshot source mismatch");
+        auto inputs = incremental::sourceKey(path, flags);
+        exec(db, "CREATE TABLE IF NOT EXISTS parse_key(inputs TEXT NOT NULL,entries TEXT NOT NULL);"
+                 "CREATE TABLE IF NOT EXISTS last_delta(id TEXT PRIMARY KEY, kind TEXT NOT NULL);"
+                 "DELETE FROM last_delta;");
+        if (!inputs.empty()) {
+            auto expected = rows("SELECT entries FROM parse_key WHERE inputs=?", inputs);
+            size_t count;
+            if (expected.size() == 1 && !expected.front().empty() &&
+                rowKey(db, count) == expected.front()) {
+                changes.unchanged = count;
+                changes.reused_parse = true;
+                exec(db, "COMMIT");
+                return changes;
+            }
+        }
         exec(db, "CREATE TEMP TABLE current_ids(id TEXT PRIMARY KEY)");
         Statement seen(db, "INSERT INTO current_ids VALUES(?)");
         Statement write(db, "INSERT OR REPLACE INTO f(id,body,checksum,error) VALUES(?,?,?,?)");
@@ -375,8 +426,6 @@ Changes Store::refresh(const std::string &path, const std::vector<std::string> &
             write.insert({id, data, sum, error});
         });
         changes.removed = rows("SELECT id FROM f EXCEPT SELECT id FROM current_ids ORDER BY id");
-        exec(db, "CREATE TABLE IF NOT EXISTS last_delta(id TEXT PRIMARY KEY, kind TEXT NOT NULL);"
-                 "DELETE FROM last_delta;");
         Statement delta(db, "INSERT INTO last_delta VALUES(?,?)");
         for (const auto &id : changes.added)
             delta.insert({id, "added"});
@@ -385,7 +434,9 @@ Changes Store::refresh(const std::string &path, const std::vector<std::string> &
         for (const auto &id : changes.removed)
             delta.insert({id, "removed"});
         exec(db, "DELETE FROM f WHERE id NOT IN (SELECT id FROM current_ids);"
-                 "DROP TABLE current_ids; COMMIT");
+                 "DROP TABLE current_ids;");
+        saveKey(db, inputs, path, flags);
+        exec(db, "COMMIT");
     } catch (...) {
         sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
         throw;

@@ -143,6 +143,10 @@ Use `--callback=visit_value=set_value` to bind a stable external function-pointe
 
 Heap and allocated records support fixed numeric array fields up to 64 elements. These fields consume one input per element per caller object. The 512-input budget still applies. A fully defined zero-filled allocation can acquire a record layout. Partial byte fills and byte access after fields materialize remain unsupported. In partial mode a character pointer can recover a compatible typed view. An immediate read through a cast may discard const qualification without granting write access.
 
+Heap pointer tables and fixed arrays of pointers use independent selectors per element. Entries can be null or share a pointee. Building the initial table does not count as a caller write. In partial mode a single consistent cast after loading a `void *` field can select a backing type, recorded as `:field-view` in the ABI. Results depend on that layout. A conflicting cast leaves the field opaque.
+
+With `--partial --global-inputs`, supported mutable pointer globals have an extra selector. Zero supplies a null initial pointer. An unbound nonzero address stops that path. Explicit callback bindings and allocator hooks retain their own contracts. A failed probe, including a comparison-guided retry, never establishes an exclusion.
+
 The verifier recognizes Clang builtins for bounded byte operations, strlen, strcpy, memchr and comparisons against zero using memcmp, strcmp and strncmp. The comparison models supply only the specified sign. Dynamic library operations generally require concrete replay.
 
 The standard allocation model covers malloc, calloc, realloc and free. In a closure with an allocation, the last input is `$alloc_fail`. Bit zero requests failure of the first allocation, bit one the second and so on. Set the mask to zero to test successful allocations within the model. The 32 decisions are shared across calls in execution order. Failure of realloc leaves its input live. Replay tracks defined bytes, bounds and lifetime. Successful allocations are bounded to 4,096 bytes each. A successful record resize retires the old fields. Their byte offsets are unavailable, so reads of preserved contents remain unresolved until overwritten. Zero-sized requests, releasing arbitrary caller storage and mixing allocated record fields with byte access remain outside the model.
@@ -227,7 +231,11 @@ g=build/verify/xair_graph
 "$g" bench-delta project.xvi
 ```
 
-Refresh requires a typed snapshot created with source identity metadata. Rebuild older snapshots once. The canonical primary file must match. Pass the entire helper list and all flags on every refresh. The lifter reparses these inputs and compares each serialized entry with its previous closure, including referenced helpers and import diagnostics. It rewrites only changed entries, adds new ones and deletes removed ones in one SQLite transaction. Parse or transaction failure preserves the previous revision. Individual lowering failures become diagnostic rows.
+Refresh requires a typed snapshot created with source identity metadata. Rebuild older snapshots once. The canonical primary file must match. Pass the entire helper list and all flags on every refresh.
+
+Clang preprocesses the primary file and helpers to resolve the current include tree. A SHA-256 fingerprint covers source and header contents, include resolution, flags, working directory and tool identity. When the fingerprint and stored rows still match, refresh skips AST construction and lowering. Time-dependent macros, embedded resources and oversized inputs disable reuse. Use a stable source checkout during refresh.
+
+On a miss the lifter reparses the group and compares each serialized entry with its previous closure, including referenced helpers and import diagnostics. It rewrites only changed entries, adds new ones and deletes removed ones in one SQLite transaction. Parse or transaction failure preserves the previous revision. Individual lowering failures become diagnostic rows.
 
 Refresh prints tab-separated change kinds and names. Delete results for removed names. `bench-delta` reruns the first-return heap query on added and modified names from the last successful refresh. Consume the delta before refreshing again. Recheck everything if the verifier, query, contract or resource policy changes. A delta tracks the lifted representation and does not identify every textual change. Use separate snapshots for separate configurations. Existing sessions keep their previous program until reopened.
 

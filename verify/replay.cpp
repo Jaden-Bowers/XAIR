@@ -74,6 +74,7 @@ struct Machine {
     std::unordered_set<Id> watched;
     std::unordered_set<Id> owned;
     std::unordered_map<Word, Id> nullSource;
+    std::map<std::pair<Word, Word>, Id> elementSources;
     bool released = false;
     std::map<Id, std::vector<Word>> before;
     void watch(const Function &fn, const Inst &choice) {
@@ -102,13 +103,16 @@ struct Machine {
                     hit |= cell.elements != old;
                     continue;
                 }
-                auto a = old.at(0), b = read(cell);
-                auto &p = pointers.at(a), &q = pointers.at(b);
-                if (a && p.function.empty())
-                    deref(p);
-                if (b && q.function.empty())
-                    deref(q);
-                hit |= p.object != q.object || p.offset != q.offset || p.function != q.function;
+                for (size_t i = 0; i < old.size(); ++i) {
+                    require(cell.defined.at(i) == mask(cell.type->bits), "undefined pointer element");
+                    auto a = old[i], b = cell.elements.at(i);
+                    auto &p = pointers.at(a), &q = pointers.at(b);
+                    if (a && p.function.empty())
+                        deref(p);
+                    if (b && q.function.empty())
+                        deref(q);
+                    hit |= p.object != q.object || p.offset != q.offset || p.function != q.function;
+                }
             }
         return (hit == r.goal.test.value) == (r.goal.test.cmp == Cmp::eq);
     }
@@ -564,6 +568,9 @@ struct Machine {
         for (Id i = 0; i < args.size(); ++i)
             write(frame.cells[i], args[i]);
         frames.push_back(std::move(frame));
+        if (root && r.guide)
+            for (Id j = 0; j < args.size(); ++j)
+                nullSource[frames.back().cells.at(j).id] = j;
         for (Id j = 0; j < origins.size(); ++j)
             if (origins[j] != none)
                 nullSource[frames.back().cells.at(j).id] = origins[j];
@@ -616,17 +623,24 @@ struct Machine {
             };
             auto put = [&](Word x) {
                 auto &cell = f.cells.at(op.dst);
-                if (cell.type->pointer) {
+                if (cell.type->pointer || r.guide) {
                     Id source = none;
-                    if (!x && op.op == Op::choose)
+                    if (op.op == Op::choose)
                         source = op.a;
-                    else if (!x && (op.op == Op::copy || op.op == Op::view))
+                    else if (op.op == Op::copy || op.op == Op::view || op.op == Op::cast)
                         source = origin(op.a);
-                    else if (!x && op.op == Op::load) {
-                        auto &src = deref(pointers.at(get(op.a)));
-                        auto it = nullSource.find(src.id);
-                        if (it != nullSource.end())
-                            source = it->second;
+                    else if (op.op == Op::load) {
+                        auto &ptr = pointers.at(get(op.a));
+                        auto &src = deref(ptr);
+                        if (src.type->count > 1) {
+                            auto it = elementSources.find({src.id, ptr.offset});
+                            if (it != elementSources.end())
+                                source = it->second;
+                        } else {
+                            auto it = nullSource.find(src.id);
+                            if (it != nullSource.end())
+                                source = it->second;
+                        }
                     }
                     if (source != none)
                         nullSource[cell.id] = source;
@@ -638,6 +652,40 @@ struct Machine {
             if ((op.op == Op::load || op.op == Op::store || op.op == Op::field ||
                  op.op == Op::offset) && !get(op.a))
                 r.missing = origin(op.a);
+            // Propose flips at comparisons reached in this execution. A
+            // proposal may be imprecise after truncation or aliasing and is
+            // always rechecked from the original entry state.
+            if (r.guide && r.hints.size() < 64) {
+                auto suggest = [&](Id id, Word target) {
+                    auto input = origin(id);
+                    if (input == none || input >= r.goal.inputs.size())
+                        return;
+                    auto &range = r.goal.inputs[input];
+                    auto &type = *f.cells.at(id).type;
+                    if (type.fp)
+                        return;
+                    Word current = get(id);
+                    auto add = [&](Word value) {
+                        value &= mask(r.s.fn.slots[input].bits);
+                        if (value >= range.lo && value <= range.hi && r.hints.size() < 64)
+                            r.hints.emplace_back(input, value);
+                    };
+                    if (!type.pointer && op.op >= Op::lt && op.op <= Op::ge) {
+                        add(target - 1);
+                        add(target + 1);
+                    }
+                    if (type.pointer)
+                        target = current ? 0 : 1;
+                    else if (target == current)
+                        target = current ? 0 : 1;
+                    add(target);
+                };
+                if (op.op >= Op::eq && op.op <= Op::ge) {
+                    suggest(op.a, get(op.b));
+                    suggest(op.b, get(op.a));
+                } else if (op.op == Op::branch || op.op == Op::lnot)
+                    suggest(op.a, 0);
+            }
             Id next = op.next == none ? pc + 1 : op.next;
             switch (op.op) {
             case Op::nop:
@@ -768,6 +816,16 @@ struct Machine {
                 break;
             case Op::store:
                 access(get(op.a), *f.cells.at(op.b).type, true, get(op.b));
+                if (r.guide || f.cells.at(op.b).type->pointer) {
+                    auto &p = pointers.at(get(op.a));
+                    auto &target = deref(p);
+                    if (target.type->count > 1)
+                        elementSources[{target.id, p.offset}] = origin(op.b);
+                    else
+                        nullSource[target.id] = origin(op.b);
+                }
+                if (root && pc >= fn.entry && op.name == "@input-table")
+                    before.erase(pointers.at(get(op.a)).slot);
                 break;
             case Op::function:
                 put(ptr({0, 0, 0, 0, op.name}));
@@ -788,11 +846,14 @@ struct Machine {
                 if (op.op == Op::indirect)
                     require(!name.empty() && name != r.s.fn.name, "unresolved or recursive callback");
                 if (op.op == Op::call && !name.empty() && name.front() == '@') {
-                    if (name.rfind("@opaque:", 0) == 0 || name.rfind("@state:", 0) == 0) {
+                    if (name.rfind("@opaque:", 0) == 0 || name.rfind("@state:", 0) == 0 ||
+                        name.rfind("@pointer-state:", 0) == 0) {
                         auto &token = constants[name];
                         if (!token) {
-                            bool input = name.rfind("@state:", 0) == 0;
-                            token = storage({"", input ? unsigned(op.imm) : 8u, false, 1, false, false,
+                            bool pointerInput = name.rfind("@pointer-state:", 0) == 0;
+                            bool input = pointerInput || name.rfind("@state:", 0) == 0;
+                            token = storage({"", pointerInput ? 64u : input ? unsigned(op.imm) : 8u,
+                                             false, 1, pointerInput, false,
                                              fn.slots.at(op.dst).type},
                                             input);
                             auto &cell = deref(pointers.at(token));
@@ -802,7 +863,9 @@ struct Machine {
                                 while (j < entry.params && entry.slots[j].name != name)
                                     ++j;
                                 require(j < entry.params, "missing global input");
-                                write(cell, read(frames.front().cells.at(j)));
+                                auto initial = read(frames.front().cells.at(j));
+                                require(!pointerInput || !initial, "unbound nonnull global pointer");
+                                write(cell, initial);
                                 if (r.goal.effect != Effect::none)
                                     watched.insert(pointers.at(token).slot);
                             } else
@@ -975,6 +1038,7 @@ bool replay(Run &r, const std::vector<Word> &args, Word slice) {
     r.timeout();
     ++r.result.cases;
     r.missing = none;
+    r.hints.clear();
     Machine m(r);
     if (slice)
         m.stopAt = r.result.steps + slice;

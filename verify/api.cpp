@@ -198,7 +198,8 @@ Program bindObjects(Program p, const xv_config &cfg) {
     std::map<std::string, Slot> globals;
     for (auto &[name, fn] : p.functions)
         for (auto &op : fn.code)
-            if (op.op == Op::call && op.name.rfind("@state:", 0) == 0) {
+            if (op.op == Op::call && (op.name.rfind("@state:", 0) == 0 ||
+                                      op.name.rfind("@pointer-state:", 0) == 0)) {
                 auto &type = fn.slots.at(op.dst).type;
                 auto [it, added] = globals.emplace(
                     op.name, Slot{op.name, unsigned(op.imm), false, 1, false, false, type});
@@ -325,7 +326,8 @@ void Run::check() {
                                                         entry.second.code.end(), [](auto &i) {
                                                             return i.op == Op::call &&
                                                                    (i.name.rfind("@global:", 0) == 0 ||
-                                                                    i.name.rfind("@state:", 0) == 0);
+                                                                    i.name.rfind("@state:", 0) == 0 ||
+                                                                    i.name.rfind("@pointer-state:", 0) == 0);
                                                         });
                                  })),
                 "no modeled caller storage");
@@ -564,6 +566,26 @@ void Run::check() {
     bool cyclic = false;
     for (Id i = 0; i < f.code.size(); ++i)
         cyclic |= f.code[i].next <= i || f.code[i].alt <= i;
+    // Pointer-returning routines commonly reject a negative length or
+    // descriptor before accessing any state. Probe that path directly.
+    if (!small && !effect && !q.replay_only && limit >= 32 &&
+        str(q.target.slot) == "$result" && f.slots.at(goal.test.slot).pointer) {
+        auto probe = args;
+        for (const auto &r : goal.inputs) {
+            const auto &s = f.slots[r.slot];
+            if (s.sign && !s.fp && s.name.find('[') == std::string::npos)
+                probe[r.slot] = std::clamp(mask(s.bits), r.lo, r.hi);
+        }
+        if (probe != args) {
+            --limit;
+            try {
+                if (replay(*this, probe, 512)) {
+                    accept("replayed signed input boundary");
+                    return;
+                }
+            } catch (const std::exception &) { /* Fall through to full verification. */ }
+        }
+    }
     // Try the first enumeration case before building a solver for a
     // branching integer routine. Keep the original order and total case
     // budget, and retry a truncated probe in the ordinary fallback.
@@ -597,6 +619,8 @@ void Run::check() {
                 Word v = k & 4 ? 1 : 0;
                 if (slot.name.rfind("@state:", 0) == 0)
                     v = 1;
+                if (slot.name.rfind("@pointer-state:", 0) == 0)
+                    v = 0;
                 if (slot.name == "$alloc_fail")
                     v = (k & 1) ? 1 : 0;
                 probe[range.slot] = std::clamp(v, range.lo, range.hi);
@@ -628,7 +652,13 @@ void Run::check() {
         // Retried inputs start from a fresh machine and pay both budgets again.
         std::vector<std::vector<Word>> deferred;
         Word slice = std::min<Word>(16384, (q.max_steps ? q.max_steps : 1000000u) / 32);
-        auto explore = [&](const std::vector<Word> &probe, const char *reason) {
+        std::vector<Id> pointerStates;
+        for (auto &r : goal.inputs)
+            if (f.slots[r.slot].name.rfind("@pointer-state:", 0) == 0)
+                pointerStates.push_back(r.slot);
+        auto explore = [&](std::vector<Word> probe, const char *reason) {
+            for (auto id : pointerStates)
+                probe[id] = goal.inputs[id].lo;
             --limit;
             try {
                 if (replay(*this, probe, slice)) {
@@ -644,6 +674,37 @@ void Run::check() {
         for (auto &i : f.code)
             if (i.op == Op::choose)
                 selectors.push_back(i.a);
+        // A live pointer table can contain null entries. In particular a
+        // counted stack can pop a null item and still update its length.
+        if (limit >= 48 && std::any_of(f.code.begin(), f.code.end(), [](const Inst &op) {
+                return op.op == Op::store && op.name == "@input-table";
+            })) {
+            for (Word count = 1; count <= 4; ++count) {
+                for (Word mode = 0; mode < 4; ++mode) {
+                    auto probe = args;
+                    for (const auto &r : goal.inputs) {
+                        auto &name = f.slots[r.slot].name;
+                        Word v = name == "$alloc_fail" ? 0 : count;
+                        if (mode & 1)
+                            v = name.find('[') == std::string::npos ? 0 : count;
+                        probe[r.slot] = std::clamp(v, r.lo, r.hi);
+                    }
+                    for (auto &i : f.code) {
+                        if (i.op != Op::choose)
+                            continue;
+                        auto &r = goal.inputs[i.a];
+                        auto &name = f.slots[i.a].name;
+                        bool element = name.find("][") != std::string::npos;
+                        bool nested = name.find('[') != std::string::npos;
+                        bool table = !i.args.empty() && f.slots.at(i.args.front()).pointer;
+                        Word v = !nested || table || (!(mode & 2) && !element);
+                        probe[i.a] = std::clamp(v, r.lo, r.hi);
+                    }
+                    if (explore(probe, "replayed nullable pointer table"))
+                        return;
+                }
+            }
+        }
         // Construct terminating chains from recursive field layouts.
         // These are input proposals only. Replay verifies every step,
         // including any update of a link or alias in the caller.
@@ -993,6 +1054,56 @@ void Run::check() {
                     probe[id] = std::min<Word>(goal.inputs.at(id).hi, depth + 1);
                 }
             }
+        }
+        // Mutate only the input involved in a comparison or null access.
+        // Carry successful earlier choices into nested calls and replay
+        // each new vector independently. Exhausting the queue proves nothing.
+        if (!selectors.empty() && limit >= 64 && !f.records.empty()) {
+            std::deque<std::vector<Word>> queue;
+            std::set<std::vector<Word>> seen;
+            auto enqueue = [&](std::vector<Word> candidate, bool urgent) {
+                if (seen.size() >= 128 || !seen.insert(candidate).second)
+                    return;
+                if (urgent)
+                    queue.push_front(std::move(candidate));
+                else
+                    queue.push_back(std::move(candidate));
+            };
+            for (unsigned shape = 0; shape < 6; ++shape) {
+                auto candidate = args;
+                for (auto &r : goal.inputs) {
+                    candidate[r.slot] = std::clamp(Word((shape & 1) &&
+                        f.slots[r.slot].name != "$alloc_fail"), r.lo, r.hi);
+                    auto &slot = f.slots[r.slot];
+                    if (shape >= 4 && slot.sign && !slot.fp && slot.name.find('[') == std::string::npos)
+                        candidate[r.slot] = std::clamp(Word(1) << (slot.bits - 1), r.lo, r.hi);
+                }
+                for (auto id : selectors) {
+                    auto &r = goal.inputs[id];
+                    bool root = f.slots[id].name.find('[') == std::string::npos;
+                    candidate[id] = std::clamp(Word(root || (shape & 2)), r.lo, r.hi);
+                }
+                enqueue(std::move(candidate), false);
+            }
+            guide = true;
+            for (unsigned j = 0; j < 36 && limit > 32 && !queue.empty(); ++j) {
+                auto probe = std::move(queue.front());
+                queue.pop_front();
+                if (explore(probe, "replayed comparison-guided heap"))
+                    return;
+                if (missing != none && missing < probe.size() && !probe[missing] &&
+                    goal.inputs[missing].hi) {
+                    auto next = probe;
+                    next[missing] = 1;
+                    enqueue(std::move(next), true);
+                }
+                for (auto it = hints.rbegin(); it != hints.rend() && seen.size() < 128; ++it) {
+                    auto next = probe;
+                    next[it->first] = it->second;
+                    enqueue(std::move(next), false);
+                }
+            }
+            guide = false;
         }
         for (auto &probe : deferred) {
             if (!limit)

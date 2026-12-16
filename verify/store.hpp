@@ -8,6 +8,7 @@ namespace xv {
 struct Changes {
     std::vector<std::string> added, modified, removed;
     size_t unchanged = 0;
+    bool reused_parse = false;
 };
 struct Store {
     sqlite3 *db = nullptr;

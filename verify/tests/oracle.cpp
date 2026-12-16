@@ -1,3 +1,17 @@
+unsigned condition_loop(unsigned x) {
+    unsigned total = 0;
+    for (unsigned i = x & 15u; unsigned left = i; i = left - 1u) {
+        if (left == 9) break;
+        if (left == 4) continue;
+        total += left;
+    }
+    while (unsigned low = x & 7u) {
+        --x;
+        if (low == 5) continue;
+        total += low;
+    }
+    return total;
+}
 unsigned mix(unsigned x, unsigned y) {
     return __builtin_bswap32(((x + y) ^ y) * 7u);
 }

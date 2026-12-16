@@ -17,7 +17,7 @@ All 36 CTest tests passed. The qualification executable also passed with its nat
 * Recursive unsigned XOR, AND and OR updates through a fixed pointer are checked at zero, near the summary threshold and up to 4,294,967,295 iterations. The test distinguishes a write from a changed value on an even XOR count. Unrecognized recursion retains normal resource limits.
 * The refresh test changes an included header, inserts and removes entries, verifies transitive caller invalidation, and injects a database failure partway through the update. The C client checks ABI and size mismatch handling. The C++ test retains an owned answer across a subsequent request.
 
-## Large source benchmark
+## Earlier large source benchmark
 
 The original 70 libxml2 and Little CMS translation units used the same flags, helpers, budgets and denominators as the [preceding run](memory-effects.md). All recorded site and status columns agreed with that run. The results measure how often the selected questions were decided. The real projects lack labels for independent accuracy measurement.
 
@@ -31,6 +31,32 @@ The original 70 libxml2 and Little CMS translation units used the same flags, he
 
 At least one effect was decided for 349 of 684 functions (51.02%). Of these, 243 had positive witnesses and 106 had exclusions only. The return decision rate was 52.01%. Refreshing copies of the 70 unchanged snapshots retained all 2,711 entries and reported no changes. Refresh took 100.24 summed process seconds and peaked at 159.6 MiB per process. It still parses and lowers each unit. The downstream query pass skips unchanged closures. Raw measurements are under `D:\Datasets\XAIR-verify-phases16`.
 
+## Incremental parsing and heap benchmark
+
+The matched rerun in `D:\Datasets\XAIR-verify-r75e` kept the original sources, helpers, budgets and function IDs. Each function counts once when at least one of the three effect queries is decided. The three effect rows overlap. Peak memory is the largest process RSS for each pass.
+
+| Query | Reachable | Excluded | Decided | Peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Direct return | 928 | 526 | 1,454 / 2,711 | 197.9 |
+| Snapshot return | 928 | 526 | 1,454 / 2,711 | 139.0 |
+| Changed | 175 | 83 | 258 / 684 | 231.7 |
+| Written | 193 | 83 | 276 / 684 | 203.0 |
+| Released | 134 | 171 | 305 / 684 | 201.2 |
+
+At least one effect was decided for 397 of 684 functions (58.04%). Of these, 313 had a positive witness and 84 had exclusions only. No previously decided query lost its verdict. The direct and snapshot return sites and verdicts agreed. A separate check replayed all 928 positive return results with their traces. The effect harness replays every positive effect.
+
+A Clang signature audit matched all 2,711 names. The 735 void functions have no scalar return site, so the original return metric has a ceiling of 1,976 / 2,711 (72.89%). The measured return rate was 53.63% across all functions and 73.58% among value-returning functions. The original denominator includes import failures and unknowns.
+
+All 70 unchanged groups reused their parses, preserving 2,711 entries with zero changes. Refresh took 124.84 summed process seconds and peaked at 90.0 MiB. The earlier and later runs had different concurrent loads. Reuse still pays for preprocessing and checking the database. Changes to helper bodies, include resolution, same-timestamp headers and flags force a new parse. The tests also check recovery after removing a row.
+
+The C++ oracle now checks loop condition declarations over 256 inputs through direct and saved source queries, including continue and break paths. The C corpus measurements preceded this C++ loop extension. The x86 tests cover six accumulator sign extensions and four flag-preserving BMI2 shifts and rotates.
+
+### Additional helper definitions
+
+The supplemental run in `D:\Datasets\XAIR-verify-r75linked3` added `error tree xmlmemory parser` for libxml2 and `cmshalf cmsalpha cmscnvrt` for Little CMS. It retained the same query IDs and limits. It reused the libxml2 results from `r75linked2` and reran Little CMS without `cmserr`, which had introduced unresolved locking and error handling calls in allocator paths.
+
+This configuration decided 454 of 684 functions (66.37%), including 360 with witnesses and 94 with exclusions only. Peak effect RSS was 232.5 MiB. The return count fell to 1,434 of 2,711. Larger closures exceeded the heap input limit in some entries. Among the 230 functions with no decided effect, the release query reported 53 null accesses, 25 entries without modeled caller storage, 18 incomplete heap partitions and 21 variadic storage failures including helper failures. These diagnostics describe verification limits. They do not establish defects in the libraries.
+
 ## Remaining qualification gaps
 
-The oracle covers focused scalar and memory examples. It does not validate all compiler optimizations, Windows builds, arbitrary object graphs, external effects, C++ unwinding or dynamic dispatch. The mnemonic inventory records 160 of 1,885 exact entries for accepted forms. A representative instruction-frequency measurement is still needed. The v1 verifier interface has build-tree consumer tests. Compatibility across multiple independently packaged releases remains untested.
+The oracle covers focused scalar and memory examples. It does not validate all compiler optimizations, Windows builds, arbitrary object graphs, external effects, C++ unwinding or dynamic dispatch. The mnemonic inventory records 170 of 1,885 exact entries for accepted forms. A representative instruction-frequency measurement is still needed. The v1 verifier interface has build-tree consumer tests. Compatibility across multiple independently packaged releases remains untested.

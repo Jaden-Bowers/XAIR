@@ -73,6 +73,14 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                     for (const auto &op : body->code) {
                         if (op.op == Op::view && op.a == id) {
                             if (!target.empty() && target != op.name) {
+                                // Both views may inspect the same byte object.
+                                // Preserve signed-char distinctions and never
+                                // infer a wider object from a byte access.
+                                if ((target == "char" || target == "unsigned char") &&
+                                    (op.name == "char" || op.name == "unsigned char")) {
+                                    target = "unsigned char";
+                                    continue;
+                                }
                                 conflict = true;
                                 break;
                             }
@@ -121,12 +129,36 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
         }
     if (types.empty())
         return;
+    // A cast immediately following a field load provides a candidate
+    // backing type for a void pointer. Keep conflicting uses opaque.
+    std::map<std::string, std::set<std::string>> fieldViews;
+    if (partial)
+        for (const auto &[name, body] : p.functions) {
+            std::map<Id, std::string> addresses, loads;
+            for (const auto &op : body.code) {
+                if (op.op == Op::field)
+                    addresses.emplace(op.dst, op.name);
+                else if (op.op == Op::load && addresses.count(op.a))
+                    loads.emplace(op.dst, addresses.at(op.a));
+                else if (op.op == Op::view && loads.count(op.a))
+                    fieldViews[loads.at(op.a)].insert(op.name);
+            }
+        }
     // Follow only accessed fields. Intern each type once, including cycles.
     for (size_t i = 0; i < work.size(); ++i) {
         auto &fields = models.at(work[i]);
         require(!fields.count("") || fields.size() == 1, "mixed heap type");
         for (auto &[key, s] : fields)
             if (s.pointer) {
+                auto views = fieldViews.find(key);
+                if (s.type == "void" && s.count == 1 && views != fieldViews.end() &&
+                    views->second.size() == 1) {
+                    const auto &target = *views->second.begin();
+                    if (target != "void" && models.count(target) && !models.at(target).empty()) {
+                        s.type = target;
+                        p.abi += ":field-view(" + key + "=" + target + ")";
+                    }
+                }
                 if (partial)
                     models.try_emplace(s.type);
                 require(models.count(s.type), "missing heap pool for " + s.type);
@@ -158,6 +190,7 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
         std::string name, type;
         std::map<std::string, Id> members, links;
         std::map<std::string, std::vector<Id>> arrays;
+        std::map<std::string, std::vector<Id>> pointerArrays;
         Id scalar = none;
         std::vector<Id> elements;
     };
@@ -167,11 +200,22 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
             Object obj;
             obj.type = type;
             obj.name = prefix + "[" + std::to_string(i) + "]";
+            auto pointerArray = [&](const std::string &key, Slot s, unsigned length) {
+                auto name = s.name;
+                s.count = 1;
+                for (unsigned k = 0; k < length; ++k) {
+                    s.name = name + "[" + std::to_string(k) + "]";
+                    obj.pointerArrays[key].push_back(Id(pending.size()));
+                    pending.push_back({input({s.name + ".ref", 8}), none, s.type, s});
+                }
+            };
             auto &fields = models.at(type);
             if (fields.count("")) {
                 auto cell = fields.at("");
                 cell.name = obj.name;
-                if (extent == 1)
+                if (cell.pointer)
+                    pointerArray("", cell, extent);
+                else if (extent == 1)
                     obj.scalar = input(cell);
                 else
                     for (unsigned j = 0; j < extent; ++j) {
@@ -182,7 +226,9 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                 for (auto &[key, original] : fields) {
                     auto s = original;
                     s.name = obj.name + original.name;
-                    if (s.pointer) {
+                    if (s.pointer && s.count > 1) {
+                        pointerArray(key, s, s.count);
+                    } else if (s.pointer) {
                         require(types.count(s.type), "missing heap pool for " + s.type);
                         obj.links[key] = pending.size();
                         pending.push_back({input({s.name + ".ref", 8}), none, s.type, s});
@@ -230,6 +276,7 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
     }
     auto entry = f.entry;
     f.entry = f.code.size();
+    std::vector<Inst> initPointers;
     for (auto &obj : objects) {
         Id root = obj.scalar;
         auto array = [&](const std::vector<Id> &elements) {
@@ -246,7 +293,9 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                 return j;
             };
             auto emit = [&](Op op, Id dst, Id a, Id b, Word imm = 0) {
-                auto &x = f.code.emplace_back();
+                auto &x = (cell.pointer ? initPointers : f.code).emplace_back();
+                if (op == Op::store && cell.pointer)
+                    x.name = "@input-table";
                 x.op = op;
                 x.dst = dst;
                 x.a = a;
@@ -263,6 +312,15 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
             }
             return root;
         };
+        for (auto &[key, indices] : obj.pointerArrays) {
+            std::vector<Id> elements;
+            for (auto i : indices)
+                elements.push_back(pending.at(i).old);
+            if (key.empty())
+                root = array(elements);
+            else
+                obj.members[key] = array(elements);
+        }
         if (!obj.elements.empty()) {
             root = array(obj.elements);
         } else if (root == none) {
@@ -287,6 +345,9 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
         op.dst = binding.old;
         op.args = pools.at(binding.type);
     }
+    // Build the arrays only after all selectors have been resolved. This
+    // permits cycles, shared pointees and independently null elements.
+    f.code.insert(f.code.end(), initPointers.begin(), initPointers.end());
     f.code.back().next = entry;
     p.abi += ":typed-heap-" + std::to_string(count);
     if (extent > 1)

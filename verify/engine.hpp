@@ -84,6 +84,9 @@ struct Run {
     std::vector<Invariant> waypoints{};
     std::unordered_set<std::string> candidates{};
     Id missing = none;
+    // Optional replay feedback. Only used to order new witness attempts.
+    bool guide = false;
+    std::vector<std::pair<Id, Word>> hints{};
     xv_result result{};
     Clock::time_point start = Clock::now();
     unsigned timeout() const {
