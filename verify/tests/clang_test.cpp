@@ -34,6 +34,12 @@ void rejects(const std::string &path, const std::string &name,
 int main(int argc, char **argv) {
     assert(argc == 2);
     const auto dir = std::string(argv[1]) + "/";
+    auto defined = from_clang(dir + "contracts.c", "allocate_sample", {"--allocators"});
+    assert(defined.functions.count("_cmsMalloc"));
+    auto modeled = from_clang(dir + "contracts.c", "allocate_sample", {"--allocator-contracts"});
+    assert(!modeled.functions.count("_cmsMalloc") && modeled.abi != defined.abi);
+    auto &calls = modeled.functions.at("allocate_sample").code;
+    assert(std::any_of(calls.begin(), calls.end(), [](auto &op) { return op.name == "@malloc"; }));
     const auto c = dir + "clang_input.c", cpp = dir + "clang_cpp.cpp";
     auto p = from_clang(c, "cycle", {"-std=c11"});
     const auto &cycle = p.functions.at("cycle");

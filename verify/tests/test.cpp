@@ -13,6 +13,8 @@ extern "C" unsigned char reference_loop(unsigned char);
 extern "C" uint32_t reference_adjust(uint32_t);
 extern "C" unsigned reference_switch(unsigned, unsigned);
 extern "C" unsigned reference_alias(unsigned, unsigned);
+extern "C" unsigned alias_result(unsigned *, unsigned *);
+extern "C" unsigned odd_offset(unsigned);
 extern "C" xv_result check_c(xair_verify_session *, const xv_request *);
 int main(int argc, char **argv) {
     assert(argc == 2);
@@ -64,6 +66,60 @@ int main(int argc, char **argv) {
         assert(r.verdict == verdict && r.proposal == status && r.functions && r.ir_bytes);
         return r;
     };
+    auto contracts = dir / "contracts.c";
+    open("alias_result", false, false, contracts, false, 2);
+    xv_range inputs[] = {{"a.ref", 1, 2}, {"b.ref", 1, 2}};
+    q.ranges = inputs;
+    q.range_count = 2;
+    q.target.value = 8;
+    check(XV_UNREACHABLE);
+    q.target.value = 10;
+    check(XV_REACHABLE);
+    q.target.value = 7;
+    check(XV_REACHABLE);
+    for (unsigned a = 1; a <= 2; ++a)
+        for (unsigned b = 1; b <= 2; ++b) {
+            unsigned cells[] = {23, 29};
+            auto answer = alias_result(&cells[a - 1], &cells[b - 1]);
+            uint64_t args[] = {a, b, 23, 29};
+            q.target.value = answer;
+            q.witness = args;
+            q.witness_count = 4;
+            q.replay_only = 1;
+            check(XV_REACHABLE, XV_ACCEPTED);
+        }
+    open("round_trip", false, false, contracts, false, 2);
+    q.ranges = inputs;
+    q.range_count = 1;
+    q.target = {"$exit", "$changed", XV_EQ, 1};
+    check(XV_UNREACHABLE);
+    q.target.slot = "$written";
+    check(XV_REACHABLE);
+    open("odd_offset", false, false, contracts);
+    q.target.value = 4;
+    check(XV_UNREACHABLE);
+    for (uint64_t value = 0; value < 256; ++value) {
+        q.target.value = odd_offset(unsigned(value));
+        q.witness = &value;
+        q.witness_count = 1;
+        q.replay_only = 1;
+        check(XV_REACHABLE, XV_ACCEPTED);
+    }
+    open("drop", false, false, contracts, false, 2);
+    q.target = {"$exit", "$released", XV_EQ, 0};
+    xv_range nonnull{"p.ref", 1, 2};
+    q.ranges = &nonnull;
+    q.range_count = 1;
+    check(XV_UNREACHABLE);
+    open("copy_pair", false, false, contracts, false, 2, 2);
+    inputs[0].hi = 1;
+    inputs[1].lo = 2;
+    q.ranges = inputs;
+    q.range_count = 2;
+    q.target = {"$exit", "$written", XV_EQ, 0};
+    check(XV_UNREACHABLE);
+    inputs[1].lo = inputs[1].hi = 1;
+    check(XV_UNKNOWN);
     open("loop");
     q.target = {"done", "x", XV_EQ, 42};
     auto first = check(XV_REACHABLE);

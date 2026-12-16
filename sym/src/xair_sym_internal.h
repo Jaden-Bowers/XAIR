@@ -152,7 +152,10 @@ struct xair_sym_context {
 int xair_sym_parallel_memory_reserve(xair_sym_context *context, size_t bytes);
 void xair_sym_parallel_memory_release(xair_sym_context *context, size_t bytes);
 
+int xair_sym_detach_values(xair_sym_state *state);
+
 struct xair_sym_state {
+    size_t *value_owners;
     xair_sym_context *context;
     const xair_module *module;
     xair_block_id block;

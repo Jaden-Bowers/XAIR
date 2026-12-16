@@ -6,6 +6,37 @@
 
 #define XAIR_SYM_VERSION_TEXT "0.6.0"
 
+/* Like memory, a value bank is shared only within one execution context.
+ * Worker snapshots create fresh banks. Keep the full logical reservation
+ * per clone so detaching never bypasses the parallel memory budget. */
+int xair_sym_detach_values(xair_sym_state *state) {
+    const size_t count = state->value_count ? state->value_count : 1u;
+    size_t *owners;
+    xair_sym_expr_id *values;
+    uint8_t *defined;
+    xair_sym_taint_id *taints;
+    /* A borrowed bank has no reference counter and is already exclusive. */
+    if (!state->value_owners || *state->value_owners == 1) return 1;
+    owners = (size_t *)malloc(sizeof(*owners));
+    values = (xair_sym_expr_id *)malloc(count * sizeof(*values));
+    defined = (uint8_t *)malloc(count);
+    taints = (xair_sym_taint_id *)malloc(count * sizeof(*taints));
+    if (!owners || !values || !defined || !taints) {
+        free(owners); free(values); free(defined); free(taints);
+        return 0;
+    }
+    memcpy(values, state->values, count * sizeof(*values));
+    memcpy(defined, state->defined, count);
+    memcpy(taints, state->value_taints, count * sizeof(*taints));
+    --*state->value_owners;
+    *owners = 1;
+    state->value_owners = owners;
+    state->values = values;
+    state->defined = defined;
+    state->value_taints = taints;
+    return 1;
+}
+
 const char *xair_sym_version_string(void) { return XAIR_SYM_VERSION_TEXT; }
 uint32_t xair_sym_version_u32(void) {
     return (XAIR_SYM_VERSION_MAJOR << 16u) | (XAIR_SYM_VERSION_MINOR << 8u) | XAIR_SYM_VERSION_PATCH;

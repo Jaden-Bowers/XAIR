@@ -274,6 +274,7 @@ xair_sym_status xair_sym_state_set_taint(
     xair_value_id value,
     xair_sym_taint_id taint) {
     if (state == NULL || value >= state->value_count || taint > state->context->taint_count) return XAIR_SYM_ERR_BAD_ARG;
+    if (!xair_sym_detach_values(state)) return XAIR_SYM_ERR_OOM;
     state->value_taints[value] = taint;
     return XAIR_SYM_OK;
 }

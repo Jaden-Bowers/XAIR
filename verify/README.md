@@ -2,9 +2,23 @@
 
 This optional C++17 library accepts a fixed problem from a client and checks candidate evidence separately. Its public interface is [C](include/xair_verify.h). It links the existing XAIR Symbolic library and Z3. The source path uses Clang or a normalized v1 source export. The other representations and binary lifter are unchanged.
 
-## Build and try it
+## Verification strategy
 
-See [heap and return coverage](prefix-coverage.md) for matched single-file results, linked source results and the assumptions behind each query.
+See the [integration benchmark](integrated-coverage.md) for the latest results and [heap and return coverage](prefix-coverage.md) for the original single-file and linked controls.
+
+### How verification uses summaries
+
+The solver compiles straight-line integer helpers into reusable result and validity expressions. It substitutes actual inputs at each call, including nested scalar calls. Straight-line memory helpers use an ordered sequence of reads, writes and supported calls. The verifier recycles private scratch slots after checking that all reads follow definitions. Replaying a witness still executes the source IR. Branching callees retain the bounded expansion path. General recursive summaries remain unsupported.
+
+For small non-null object sets the verifier can guard each scalar access by its selector. Other cases retain explicit partitions. Unsigned strided intervals narrow array choices. A worklist with widening proposes scalar loop bounds, which must pass induction checks. Within one heap query, contradictory sets of SMT assertions may be reused after a separate solver recheck. An incomplete set of partitions cannot establish exclusion.
+
+The byte transfer contracts require live, sufficiently large ranges. `memcpy` requires disjoint ranges. `memmove` snapshots the source before writing. Proof support for unexpanded transfers currently requires a known length up to 64 bytes and byte storage. Caller release requires a live, owned allocation base. Unsupported operations can still yield a replayed witness on another path.
+
+Use `--allocators` to supply default library allocator models for unresolved calls. Use `--allocator-contracts` only when the six recognized Little CMS allocation functions follow the default contracts even if linked definitions exist. This deliberately bypasses custom allocator implementations and their side effects. The option implies `--allocators`. The listing shows the ABI, selected models and callees. The ABI and model version contribute to the cache scope. Rebuild snapshots to change the selection.
+
+With tests enabled, CMake looks for a standalone `cbmc` executable. Set `XAIR_CBMC_EXECUTABLE` to its path if needed. The optional `xair_verify_cbmc_contracts` test checks the same alias, restored-write and offset properties as the native tests with unwinding assertions enabled. An incomplete unwind is a failed comparison. The regular suite also compares replay with compiled C on the finite test inputs.
+
+## Build and try it
 
 Install SQLite 3 development files alongside the dependencies below. The verifier uses SQLite for indexed source snapshots. See the [full benchmark](benchmark.md) for the population, failures and memory costs.
 

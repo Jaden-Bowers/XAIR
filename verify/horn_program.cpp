@@ -1,6 +1,9 @@
 #include "horn_program.hpp"
 #include "memory.hpp"
 #include "recurrence.hpp"
+#include "summary.hpp"
+#include "cores.hpp"
+#include "fixpoint.hpp"
 
 #include <chrono>
 #include <set>
@@ -23,6 +26,90 @@ struct Expand {
     std::set<const Function *> active;
     std::map<std::string, Id> dataSlots{};
     bool entryOnly = false;
+    std::map<const Function *, std::optional<Procedure>> summaries{};
+    std::map<const Function *, Id> scratch{};
+
+    const Procedure *summary(const Function &callee, unsigned depth = 0) {
+        if (depth >= 64)
+            return nullptr;
+        auto [it, fresh] = summaries.try_emplace(&callee);
+        if (fresh) {
+            Procedure proc;
+            auto resolve = [&](const Inst &op) {
+                auto found = program.functions.find(op.name);
+                if (found == program.functions.end() || op.dst == none)
+                    return false;
+                auto &child = found->second;
+                auto *rel = summary(child, depth + 1);
+                if (!rel || !rel->scalar || rel->result == none || op.args.size() != child.params)
+                    return false;
+                match(callee.slots.at(op.dst), child.slots.at(rel->result));
+                for (Id j = 0; j < child.params; ++j)
+                    match(callee.slots.at(op.args[j]), child.slots[j]);
+                return true;
+            };
+            if (summarize(callee, proc, resolve))
+                it->second = std::move(proc);
+        }
+        return it->second ? &*it->second : nullptr;
+    }
+    bool apply(const Function &callee, const Inst &call, Inst &site, Id base, bool root, Id pc) {
+        auto *transformer = summary(callee);
+        if (!transformer)
+            return false;
+        auto &proc = *transformer;
+        check(call.args.size() == callee.params);
+        for (Id j = 0; j < callee.params; ++j)
+            match(out.slots.at(base + call.args.at(j)), callee.slots[j]);
+        if (site.dst != none)
+            match(out.slots.at(site.dst), callee.slots.at(proc.result));
+        if (proc.scalar && site.dst != none) {
+            site.name = call.name;
+            for (auto id : call.args)
+                site.args.push_back(base + id);
+            return true;
+        }
+        // A leaf cannot take the address of a private slot. Reuse its
+        // scratch frame across independent applications, including loops.
+        auto [frame, added] = scratch.try_emplace(&callee, Id(out.slots.size()));
+        if (added) {
+            check(callee.slots.size() <= 4096 - out.slots.size());
+            out.slots.insert(out.slots.end(), callee.slots.begin(), callee.slots.end());
+        }
+        const Id first = frame->second;
+        auto map = [first](Id v) { return v == none ? none : first + v; };
+        Id at = reserve(callee.params + proc.steps.size() + 1);
+        auto dest = site.dst, resume = site.next;
+        site = Inst{};
+        site.next = at;
+        for (Id j = 0; j < callee.params; ++j) {
+            auto &arg = out.code[at++];
+            arg.op = Op::copy;
+            arg.dst = map(j);
+            arg.a = base + call.args[j];
+        }
+        for (auto &step : proc.steps) {
+            auto &op = out.code[at++];
+            op.op = step.op;
+            op.name = step.name;
+            op.imm = step.imm;
+            op.a = map(step.a);
+            op.b = map(step.b);
+            op.dst = map(step.dst);
+            for (auto arg : step.args)
+                op.args.push_back(map(arg));
+        }
+        auto &last = out.code[at];
+        last.next = resume;
+        if (proc.result != none) {
+            last.op = Op::copy;
+            last.a = map(proc.result);
+            last.dst = dest == none ? last.a : dest;
+        }
+        if (root && goal.after && goal.pc == pc)
+            goal.pc = at;
+        return true;
+    }
 
     unsigned remaining() const {
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
@@ -73,9 +160,11 @@ struct Expand {
             i.a = slot(src.a);
             i.b = slot(src.b);
             i.dst = slot(src.dst);
-            if (src.op == Op::choose)
+            if (src.op == Op::choose) {
+                i.name = src.name;
                 for (auto obj : src.args)
                     i.args.push_back(slot(obj));
+            }
             if (i.op == Op::unsupported) {
                 i.next = start + pc;
             } else if (i.op != Op::ret) {
@@ -109,11 +198,19 @@ struct Expand {
                 i.op = Op::address;
                 i.a = it->second;
                 i.name = src.name;
+            } else if (i.op == Op::call && (transferContract(src.name) || src.name == "@free")) {
+                i.name = src.name;
+                for (auto a : src.args)
+                    i.args.push_back(slot(a));
             } else if (i.op == Op::call &&
                        (entryOnly || (!src.name.empty() && src.name.front() == '@'))) {
                 i.op = Op::unsupported;
             } else if (i.op == Op::call) {
                 auto &original = program.functions.at(src.name);
+                if (apply(original, src, i, base, resume == none, pc)) {
+                    out.code[start + pc] = std::move(i);
+                    continue;
+                }
                 Function reduced;
                 if (auto relation = recurrence(original)) {
                     reduced.params = 1;
@@ -204,6 +301,7 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
             e.out = {};
             e.active.clear();
             e.dataSlots.clear();
+            e.scratch.clear();
             e.goal = goal;
             e.entryOnly = true;
             e.out.params = f.params;
@@ -220,6 +318,7 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
             std::vector<Work> pending{{e.goal, {}}};
             size_t visited = 0, proved = 0, pruned = 0;
             bool incomplete = false;
+            ProofBank bank;
             while (!pending.empty()) {
                 e.remaining();
                 check(++visited <= 4096);
@@ -235,7 +334,8 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
                         auto prefix = e.out;
                         auto reach = g;
                         specialize_memory(prefix, reach, &path, nullptr, frontier);
-                        if (horn(prefix, reach, {}, e.remaining()).kind == Answer::excluded) {
+                        if (horn(prefix, reach, {}, e.remaining(), &program, &bank).kind ==
+                            Answer::excluded) {
                             ++pruned;
                             return true;
                         }
@@ -249,7 +349,7 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
                     auto specialized = g;
                     specialize_memory(body, specialized, &path, &frontier);
                     frontier = none;
-                    auto ans = horn(body, specialized, {}, e.remaining());
+                    auto ans = horn(body, specialized, {}, e.remaining(), &program, &bank);
                     if (ans.kind == Answer::possible)
                         return ans;
                     if (ans.kind == Answer::excluded)
@@ -261,7 +361,7 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
                         continue;
                     auto &r = g.inputs.at(choice.selector);
                     check(r.lo < r.hi && r.hi <= 16);
-                    if (choice.nullOnly) {
+                    if (choice.nullOnly || (!r.lo && r.hi > 1 && r.hi <= 8)) {
                         check(!r.lo);
                         auto nullCase = g;
                         nullCase.inputs[choice.selector].hi = 0;
@@ -292,10 +392,20 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
                     "checked finite heap partitions",
                     {},
                     "excluded " + std::to_string(proved) + " disjoint cases, pruned " +
-                        std::to_string(pruned) + " infeasible prefixes"};
+                        std::to_string(pruned) + " infeasible prefixes, reused " +
+                        std::to_string(bank.hits) + " checked cores"};
         }
         specialize_memory(e.out, e.goal);
-        return horn(e.out, e.goal, {}, e.remaining());
+        auto hints = proposeBounds(e.out, e.goal);
+        if (!hints.empty() && e.remaining() > 20) {
+            auto validated =
+                horn(e.out, e.goal, hints, std::min(100u, e.remaining() / 4), &program);
+            if (validated.kind == Answer::excluded) {
+                validated.reason = "checked abstract loop bounds";
+                return validated;
+            }
+        }
+        return horn(e.out, e.goal, {}, e.remaining(), &program);
     } catch (const std::exception &ex) {
         return {Answer::unknown, ex.what(), {}, {}};
     }

@@ -1,5 +1,7 @@
 #pragma once
 #include "engine.hpp"
+#include "stride.hpp"
+#include "contracts.hpp"
 #include <optional>
 
 namespace xv {
@@ -23,17 +25,25 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
         bool null = false;
         Id selector = none;
         bool readOnly = false;
+        Id choices = none;
     };
     auto slots = f.slots;
     std::vector<Address> points(slots.size());
     std::vector<Id> generations(slots.size());
     std::vector<bool> live(slots.size(), true), seen(f.code.size());
     std::vector<std::vector<Id>> cells(slots.size());
-    std::vector<std::optional<Word>> constants(slots.size()), upper(slots.size());
+    std::vector<std::optional<Word>> constants(slots.size());
+    std::vector<std::optional<Stride>> bounds(slots.size());
+    std::map<Id, Stride> offsets;
+    struct Pool {
+        Id key;
+        std::vector<Id> roots;
+    };
+    std::vector<Pool> pools;
     for (auto &range : goal.inputs) {
         guard(range.slot < f.params);
         if (!slots.at(range.slot).sign)
-            upper[range.slot] = range.hi;
+            bounds[range.slot] = Stride{range.lo, range.hi, range.lo == range.hi ? 0u : 1u};
     }
     auto temp = [&](Slot s) {
         guard(f.slots.size() < 4096);
@@ -87,7 +97,8 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
     std::unordered_set<Id> watched;
     std::unordered_set<Id> initializedData, immutable, literals;
     std::map<Id, Id> originals;
-    bool wrote = false;
+    bool wrote = false, released = false;
+    std::unordered_set<Id> owned;
     std::vector<std::pair<Id, bool>> bypass;
     auto pointerTest = [&]() {
         auto p = address(goal.test.slot, true, goal.test.value == 0);
@@ -123,10 +134,12 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
         Id first = code.size();
         auto invalidate = [&](Id j) {
             constants.at(j).reset();
-            upper.at(j).reset();
+            bounds.at(j).reset();
             points.at(j) = {};
         };
         if (i.op == Op::choose) {
+            if (!i.imm && goal.effect == Effect::released)
+                owned.insert(i.args.begin(), i.args.end());
             if (goal.effect != Effect::none)
                 for (auto root : i.args) {
                     if (f.records.count(root))
@@ -139,14 +152,88 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             guard(range.slot == i.a && range.hi <= i.args.size());
             auto &p = points.at(i.dst);
             p = {};
-            if (range.lo != range.hi)
+            if (!i.name.empty() && range.hi) {
+                // Callable identities are replay-only. Do not reinterpret
+                // them as ordinary storage or reject an unused input.
+                p.object = none;
+            } else if (range.lo != range.hi) {
                 p.selector = i.a;
-            else if (range.lo == 0)
+                if (range.lo && range.hi - range.lo < 8 && i.name.empty()) {
+                    auto key = temp(slots.at(i.a));
+                    emit(Op::copy, key, i.a);
+                    p.choices = pools.size();
+                    pools.push_back({key, i.args});
+                }
+            } else if (range.lo == 0)
                 p.null = true;
             else {
                 p.object = i.args.at(range.lo - 1);
                 p.generation = generations.at(p.object);
+                if (i.imm == 1)
+                    owned.insert(p.object);
             }
+        } else if (i.op == Op::call && i.name == "@free") {
+            guard(i.args.size() == 1 && i.dst == none);
+            auto p = address(i.args[0], true);
+            if (!p.null) {
+                guard(owned.count(p.object) && !p.index && p.dynamic == none && !p.readOnly &&
+                      goal.effect != Effect::changed);
+                live[p.object] = false;
+                if (f.records.count(p.object))
+                    for (auto &[key, member] : f.records.at(p.object))
+                        live.at(member) = false;
+                released = true;
+            }
+        } else if (i.op == Op::call && transferContract(i.name)) {
+            auto &contract = *transferContract(i.name);
+            guard(i.args.size() == 3 && constants.at(i.args[2]).has_value());
+            Word n = *constants[i.args[2]];
+            auto dst = address(i.args[0]);
+            auto src = contract.fill ? dst : address(i.args[1]);
+            auto room = [&](Address a) {
+                auto &s = slots.at(a.object);
+                guard(!s.fp && !s.pointer && s.bits == 8 && !f.records.count(a.object) &&
+                      a.dynamic == none && a.index <= s.count);
+                return s.count - a.index;
+            };
+            guard(!dst.readOnly && !immutable.count(dst.object) && n <= 64 &&
+                  contract.allows(n, room(dst), room(src), dst.object == src.object, dst.index,
+                                  src.index));
+            auto &type = slots.at(dst.object);
+            std::vector<Id> bytes;
+            for (Id j = 0; j < n; ++j) {
+                auto saved = temp(type);
+                Id value = contract.fill ? i.args[1] : cell(src.object, src.index + j);
+                guard(!f.slots.at(value).pointer && !f.slots.at(value).fp);
+                emit(Op::cast, saved, value);
+                bytes.push_back(saved);
+            }
+            for (Id j = 0; j < n; ++j) {
+                auto current = cell(dst.object, dst.index + j);
+                if (watched.count(dst.object)) {
+                    wrote = true;
+                    if (goal.effect == Effect::changed && !originals.count(current)) {
+                        auto old = temp(type);
+                        emit(Op::copy, old, current);
+                        originals.emplace(current, old);
+                    }
+                }
+                emit(Op::copy, current, bytes[j]);
+            }
+            if (n)
+                invalidate(dst.object);
+            if (i.dst != none) {
+                guard(slots.at(i.dst).pointer && live.at(i.dst));
+                points.at(i.dst) = dst;
+            }
+        } else if (i.op == Op::call) {
+            guard(i.dst != none && !slots.at(i.dst).pointer && live.at(i.dst));
+            for (auto a : i.args)
+                guard(!slots.at(a).pointer && live.at(a));
+            invalidate(i.dst);
+            auto &op = code.at(emit(Op::call, i.dst));
+            op.name = i.name;
+            op.args = i.args;
         } else if (i.op == Op::branch) {
             guard(!slots.at(i.a).fp);
             if (slots.at(i.a).pointer) {
@@ -180,7 +267,8 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             guard(!i.imm && live.at(i.dst));
             points[i.dst] = {};
             points[i.dst].null = true;
-        } else if ((i.op == Op::eq || i.op == Op::ne || i.op == Op::lnot) && slots.at(i.a).pointer) {
+        } else if ((i.op == Op::eq || i.op == Op::ne || i.op == Op::lnot) &&
+                   slots.at(i.a).pointer) {
             auto a = address(i.a, true, i.op == Op::lnot || points.at(i.b).null);
             bool result = a.null;
             if (i.op != Op::lnot) {
@@ -205,6 +293,21 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
         } else if (i.op == Op::ret && i.a != none && slots.at(i.a).pointer) {
             address(i.a, true, true);
             emit(Op::ret);
+        } else if (i.op == Op::field && points.at(i.a).choices != none) {
+            auto p = points.at(i.a);
+            guard(live.at(i.a) && live.at(i.dst) && slots.at(i.dst).pointer);
+            auto pool = pools.at(p.choices);
+            auto range = goal.inputs.at(p.selector);
+            for (Word k = range.lo; k <= range.hi; ++k) {
+                auto &root = pool.roots.at(k - 1);
+                if (!live.at(root) || generations.at(root) || !f.records.count(root) ||
+                    !f.records.at(root).count(i.name))
+                    throw NeedChoice{p.selector};
+                root = f.records.at(root).at(i.name);
+            }
+            p.choices = pools.size();
+            pools.push_back(std::move(pool));
+            points.at(i.dst) = p;
         } else if (i.op == Op::field) {
             auto p = address(i.a);
             guard(!p.index && p.dynamic == none && slots.at(i.dst).pointer && live.at(i.dst));
@@ -239,14 +342,66 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
                 guard(index >= 0 && index <= s.count);
                 p.index = Id(index);
             } else {
-                guard(!p.index && upper.at(i.b) && *upper[i.b] < s.count && s.count <= 64);
+                guard(!p.index && bounds.at(i.b) && bounds[i.b]->hi < s.count && s.count <= 64);
                 p.dynamic = temp(slots.at(i.b));
+                offsets.emplace(p.dynamic, *bounds[i.b]);
                 emit(Op::copy, p.dynamic, i.b);
             }
             points.at(i.dst) = p;
         } else if (i.op == Op::copy && slots.at(i.dst).pointer) {
             guard(live.at(i.dst) && live.at(i.a));
             points.at(i.dst) = points.at(i.a).selector != none ? points.at(i.a) : address(i.a, true);
+        } else if ((i.op == Op::load || i.op == Op::store) && points.at(i.a).choices != none &&
+                   !slots.at(i.op == Op::load ? i.dst : i.b).pointer) {
+            // Emit a guarded read/write over the same cells used by every
+            // alias. A zero selector is partitioned separately before this.
+            auto p = points.at(i.a);
+            auto &pool = pools.at(p.choices);
+            auto range = goal.inputs.at(p.selector);
+            bool load = i.op == Op::load;
+            Id val = load ? i.dst : i.b;
+            auto &t = slots.at(val);
+            if (t.fp)
+                throw NeedChoice{p.selector};
+            guard(live.at(i.a) && live.at(val) && t.count == 1 && (load || !p.readOnly));
+            for (Word k = range.lo; k <= range.hi; ++k) {
+                Id root = pool.roots.at(k - 1);
+                auto &s = slots.at(root);
+                if (root >= f.params || generations.at(root) || !live.at(root) ||
+                    f.records.count(root) || s.count != 1 || s.fp || s.pointer ||
+                    s.bits != t.bits || immutable.count(root) ||
+                    (!load && goal.effect != Effect::none && !watched.count(root)))
+                    throw NeedChoice{p.selector};
+                if (!load) {
+                    invalidate(root);
+                    if (goal.effect == Effect::changed && !originals.count(root)) {
+                        Id old = temp(s);
+                        emit(Op::copy, old, root);
+                        originals.emplace(root, old);
+                    }
+                }
+            }
+            if (load)
+                invalidate(val);
+            else
+                wrote = true;
+            std::vector<Id> jumps;
+            for (Word k = range.lo; k <= range.hi; ++k) {
+                Id root = pool.roots.at(k - 1);
+                Id br = none;
+                if (k < range.hi) {
+                    Id key = temp(slots.at(p.selector)), flag = temp({"", 1});
+                    emit(Op::constant, key, none, none, k);
+                    emit(Op::eq, flag, pool.key, key);
+                    br = emit(Op::branch, none, flag);
+                }
+                jumps.push_back(emit(slots[root].sign == t.sign ? Op::copy : Op::cast,
+                                     load ? val : root, load ? root : val));
+                if (br != none)
+                    code[br].alt = code.size();
+            }
+            for (auto j : jumps)
+                code[j].next = code.size();
         } else if (i.op == Op::load || i.op == Op::store) {
             auto p = address(i.a);
             guard(!f.records.count(p.object));
@@ -288,7 +443,10 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
                 else {
                     // The offset's upper bound proves the last arm is exhaustive.
                     std::vector<Id> jumps;
-                    for (Id k = 0; k + 1 < s.count; ++k) {
+                    const auto range = offsets.at(p.dynamic);
+                    for (Id k = 0; k < range.hi; ++k) {
+                        if (!range.contains(k))
+                            continue;
                         auto key = temp(f.slots.at(p.dynamic)), cond = temp({"", 1});
                         emit(Op::constant, key, none, none, k);
                         emit(Op::eq, cond, p.dynamic, key);
@@ -296,7 +454,7 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
                         jumps.push_back(transfer(k));
                         code[br].alt = code.size();
                     }
-                    transfer(s.count - 1);
+                    transfer(Id(range.hi));
                     for (auto j : jumps)
                         code[j].next = code.size();
                 }
@@ -309,7 +467,8 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
                     guard(!slots.at(j).pointer && slots[j].count == 1 && live.at(j));
             if (i.dst != none) {
                 auto &s = slots.at(i.dst);
-                std::optional<Word> c, limit;
+                std::optional<Word> c;
+                std::optional<Stride> limit;
                 if (i.op == Op::constant)
                     c = i.imm & mask(s.bits);
                 if (i.op == Op::lnot && !slots.at(i.a).fp && constants.at(i.a))
@@ -319,14 +478,20 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
                                     : Word(number(*constants.at(i.a), slots.at(i.a))) & mask(s.bits);
                 if (i.op == Op::copy) {
                     c = constants.at(i.a);
-                    limit = upper.at(i.a);
+                    limit = bounds.at(i.a);
                 }
-                if (i.op == Op::band && !s.sign && s.bits == slots.at(i.a).bits &&
-                    s.bits == slots.at(i.b).bits)
-                    limit = constants.at(i.b) ? constants.at(i.b) : constants.at(i.a);
+                if (i.op >= Op::add && i.op <= Op::bxor && !s.sign && !s.fp &&
+                    !slots.at(i.a).sign && !slots.at(i.b).sign && s.bits == slots.at(i.a).bits &&
+                    s.bits == slots.at(i.b).bits) {
+                    auto top = Stride::full(s.bits);
+                    limit =
+                        bounds[i.a].value_or(top).apply(i.op, bounds[i.b].value_or(top), s.bits);
+                }
+                if (c && !s.sign && !s.fp)
+                    limit = Stride::point(*c);
                 invalidate(i.dst);
                 constants[i.dst] = c;
-                upper[i.dst] = limit;
+                bounds[i.dst] = limit;
             }
             emit(i.op, i.dst, i.a, i.b, i.imm);
         }
@@ -348,7 +513,9 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
         auto ret = code.back();
         code.pop_back();
         auto flag = temp({"", 1});
-        emit(Op::constant, flag, none, none, goal.effect == Effect::written && wrote);
+        emit(Op::constant, flag, none, none,
+             (goal.effect == Effect::written && wrote) ||
+                 (goal.effect == Effect::released && released));
         for (auto [cur, old] : originals) {
             auto neq = temp({"", 1});
             emit(Op::ne, neq, cur, old);

@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cstdio>
 #include <memory>
+#include <set>
 #include <sstream>
 namespace xv {
 namespace {
@@ -644,6 +645,51 @@ void Run::check() {
             if (explore(probe, "replayed heap with nullable links"))
                 return;
         }
+        // Instantiate record preconditions from comparisons such as
+        // node->kind == K. These are hints only. Loads through aliases,
+        // assignments and branches still have to pass ordinary replay.
+        if (!f.records.empty() && limit >= 32) {
+            std::map<Id, std::string> fields;
+            std::map<Id, Word> literals;
+            std::set<std::pair<std::string, Word>> tested;
+            for (const auto &op : f.code) {
+                if (limit <= 16 || tested.size() >= 12)
+                    break;
+                if (op.op == Op::field)
+                    fields[op.dst] = op.name;
+                else if (op.op == Op::constant)
+                    literals[op.dst] = op.imm;
+                else if (op.op == Op::load || op.op == Op::copy || op.op == Op::cast) {
+                    if (fields.count(op.a))
+                        fields[op.dst] = fields.at(op.a);
+                    if (literals.count(op.a))
+                        literals[op.dst] = literals.at(op.a);
+                } else if ((op.op == Op::eq || op.op == Op::ne) && fields.count(op.a) &&
+                           literals.count(op.b)) {
+                    const auto &field = fields.at(op.a);
+                    Word value = literals.at(op.b);
+                    if (!tested.emplace(field, value).second)
+                        continue;
+                    auto probe = args;
+                    for (auto &range : goal.inputs)
+                        probe[range.slot] = std::clamp(Word(f.slots[range.slot].name != "$alloc_fail"),
+                                                       range.lo, range.hi);
+                    bool matched = false;
+                    for (const auto &record : f.records) {
+                        auto found = record.second.find(field);
+                        if (found == record.second.end() || found->second >= f.params)
+                            continue;
+                        auto &range = goal.inputs.at(found->second);
+                        if (value >= range.lo && value <= range.hi) {
+                            probe[range.slot] = value;
+                            matched = true;
+                        }
+                    }
+                    if (matched && explore(probe, "replayed record comparison"))
+                        return;
+                }
+            }
+        }
         for (auto &probe : deferred) {
             if (!limit)
                 break;
@@ -733,8 +779,12 @@ void Run::check() {
             Timer timer{result.solver_us};
             if (!effect)
                 ans = scalar(f, goal, timeout());
-            if (ans.kind == Answer::unknown && (cyclic || !small))
-                ans = horn_program(s.program, f, goal, timeout());
+            if (ans.kind == Answer::unknown && (cyclic || !small)) {
+                // Leave bounded time for replay and the concrete fallback.
+                auto available = timeout();
+                auto reserve = effect ? std::min(available / 8, 80u) : 0u;
+                ans = horn_program(s.program, f, goal, available - reserve);
+            }
         }
         if (ans.kind == Answer::excluded) {
             exclude(ans);
@@ -822,6 +872,15 @@ extern "C" const char *xair_verify_listing(xair_verify_session *handle) {
         auto &f = s.fn;
         std::ostringstream text;
         text << "entry " << f.name << " ABI " << s.program.abi << " scope " << s.cache.scope << "\n";
+        std::set<std::string> bindings;
+        for (auto &[name, fn] : s.program.functions)
+            for (auto &op : fn.code)
+                if (op.op == xv::Op::call)
+                    bindings.insert(
+                        (!op.name.empty() && op.name.front() == '@' ? "model " : "callee ") +
+                        op.name);
+        for (auto &line : bindings)
+            text << line << "\n";
         std::map<xv::Id, size_t> choices;
         for (auto &op : f.code)
             if (op.op == xv::Op::choose)

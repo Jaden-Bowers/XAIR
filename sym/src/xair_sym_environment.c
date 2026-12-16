@@ -130,6 +130,7 @@ xair_sym_status xair_sym_model_call_result_set(xair_sym_state *state, xair_op_id
     value = results[index]; type = xair_value_type(state->module, value);
     if (type.kind == XAIR_TYPE_MEM) {
         if (expression != XAIR_SYM_INVALID_ID) return XAIR_SYM_ERR_BAD_ARG;
+        if (!xair_sym_detach_values(state)) return XAIR_SYM_ERR_OOM;
         state->defined[value] = 1; state->values[value] = XAIR_SYM_INVALID_ID; status = XAIR_SYM_OK;
     } else status = xair_sym_state_set_value(state, value, expression);
     if (status != XAIR_SYM_OK) return status;
@@ -211,6 +212,7 @@ static xair_sym_status set_call_results(xair_sym_state *state, xair_op_id op,
         xair_sym_expr_id expression;
         xair_sym_status status;
         if (type.kind == XAIR_TYPE_MEM) {
+            if (!xair_sym_detach_values(state)) return XAIR_SYM_ERR_OOM;
             state->defined[results[i]] = 1;
             state->values[results[i]] = XAIR_SYM_INVALID_ID;
             continue;
@@ -578,6 +580,7 @@ static xair_sym_status initialize_entry_parameters(
         type = xair_value_type(state->module, parameter);
         name = xair_value_name(state->module, parameter);
         if (type.kind == XAIR_TYPE_MEM) {
+            if (!xair_sym_detach_values(state)) return XAIR_SYM_ERR_OOM;
             state->defined[parameter] = 1;
             state->values[parameter] = XAIR_SYM_INVALID_ID;
             continue;

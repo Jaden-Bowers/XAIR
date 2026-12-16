@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "contracts.hpp"
 #include "numeric.hpp"
 #include "recurrence.hpp"
 #include <sstream>
@@ -432,16 +433,17 @@ struct Machine {
             throw std::runtime_error("unterminated string");
         }
         Word n = args.at(2);
+        auto contract = transferContract(name);
+        require(contract && args.size() == 3, "unknown memory contract");
         require(n <= room && n <= 4096, "memory builtin length");
         std::vector<Word> bytes;
-        if (name == "@memset")
+        if (contract->fill)
             bytes.assign(n, args.at(1) & 255);
         else {
-            require(name == "@memmove" || name == "@memcpy", "unknown builtin");
             auto from = pointers.at(args.at(1));
             require(n <= capacity(from), "memory source bounds");
-            require(name != "@memcpy" || from.object != p.object || from.offset + n <= p.offset ||
-                        p.offset + n <= from.offset,
+            require(contract->allows(n, room, capacity(from), from.object == p.object, p.offset,
+                                     from.offset),
                     "overlapping memcpy");
             for (Word j = 0; j < n; ++j, ++from.offset)
                 bytes.push_back(access(ptr(from), byte, false));

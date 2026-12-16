@@ -149,5 +149,7 @@ struct Answer {
     std::string proof;
 };
 // Invariant checking only if invariants nonempty. possible requires replay.
-Answer horn(const Function &, const Goal &, const std::vector<Invariant> &, unsigned timeout_ms);
+struct ProofBank;
+Answer horn(const Function &, const Goal &, const std::vector<Invariant> &, unsigned timeout_ms,
+            const Program *relations = nullptr, ProofBank *bank = nullptr);
 } // namespace xv

@@ -192,7 +192,31 @@ static void test_exact_equality(fixture *f) {
     uint32_t saved_u32;
     uint8_t saved_u8;
     static const uint8_t changed_backing[1] = {0xff};
+    {
+        xair_sym_state *siblings[32];
+        size_t i;
+        for (i = 0; i < 32; ++i) {
+            require_sym(xair_sym_state_clone(f->state, &siblings[i]));
+            assert(siblings[i]->values == f->state->values);
+        }
+        assert(*f->state->value_owners == 33);
+        require_sym(xair_sym_state_set_value(f->state, f->value, f->one));
+        for (i = 0; i < 32; ++i) {
+            assert(siblings[i]->values[f->value] == f->symbol);
+            xair_sym_state_destroy(siblings[i]);
+        }
+        assert(*f->state->value_owners == 1);
+        require_sym(xair_sym_state_set_value(f->state, f->value, f->symbol));
+    }
     require_sym(xair_sym_state_clone(f->state, &clone));
+    assert(clone->values == f->state->values && *clone->value_owners == 2);
+    require_sym(xair_sym_state_set_value(clone, f->value, f->one));
+    assert(clone->values != f->state->values && *clone->value_owners == 1);
+    assert(f->state->values[f->value] == f->symbol);
+    xair_sym_state_destroy(clone);
+    require_sym(xair_sym_state_clone(f->state, &clone));
+    require_sym(xair_sym_state_set_taint(clone, f->value, XAIR_SYM_TAINT_NONE));
+    assert(clone->value_taints != f->state->value_taints);
     require_sym(xair_sym_memory_store8(clone, 0x4001, f->one));
     require_sym(xair_sym_memory_store8(f->state, 0x4001, f->one));
     assert(exact_constraints_equal(f->state->constraints, clone->constraints));

@@ -27,12 +27,15 @@ int main(int argc, char **argv) try {
     }
     if (argc < 3)
         throw runtime_error(
-            "usage: xair_graph pack source.json snapshot.xvg | lift file out.xvi [flags...] | bench "
+            "usage: xair_graph pack source.json snapshot.xvg | lift file out.xvi [flags...] | "
+            "bench "
             "snapshot | bench-heap snapshot | bench-buffer snapshot | "
             "bench-changed|bench-written|bench-released "
             "snapshot baseline.tsv | "
-            "source file [flags...] | source-objects file [flags...] | source-heap file [--partial] "
-            "[--unit=helper.c] [--global-inputs] [flags...] | source-buffer file [--partial] [flags...] "
+            "source file [flags...] | source-objects file [flags...] | source-heap file "
+            "[--partial] "
+            "[--unit=helper.c] [--global-inputs] [--allocators|--allocator-contracts] [flags...] | "
+            "source-buffer file [--partial] [flags...] "
             "| source-nonnull file [flags...]");
     const char *path = argv[2];
     const bool nonnull = string(argv[1]) == "source-nonnull";

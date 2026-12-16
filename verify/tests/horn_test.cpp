@@ -1,5 +1,8 @@
 #include "../ir.hpp"
 #include "../horn_program.hpp"
+#include "../cores.hpp"
+#include "../fixpoint.hpp"
+#include "../summary.hpp"
 
 #include <cassert>
 #include <iostream>
@@ -25,6 +28,56 @@ void expect(const Answer &answer, Answer::Kind kind) {
         assert(!answer.proof.empty());
 }
 
+void integration() {
+    ProofBank bank;
+    auto &c = bank.context;
+    auto a = c.bool_const("a"), b = c.bool_const("b");
+    auto check = [&](z3::expr x) {
+        z3::solver s(c);
+        return bank.check(s, x, [] { return 5000u; });
+    };
+    assert(check(a && !a) == z3::unsat);
+    assert(check(b && a && !a) == z3::unsat && bank.hits == 1);
+    assert(check(a && b) == z3::sat && bank.hits == 1);
+    auto odd =
+        Stride{0, 3, 1}.apply(Op::mul, Stride::point(2), 8).apply(Op::add, Stride::point(1), 8);
+    for (unsigned i = 0; i < 256; ++i)
+        assert(odd.contains(i) == (i < 8 && (i & 1)));
+    auto wrapped = Stride{250, 255, 1}.apply(Op::add, Stride::point(5), 8);
+    assert(wrapped.contains(0) && wrapped.contains(255));
+    Function loop;
+    loop.slots = {{"i", 8}, {"mask", 8}};
+    loop.code = {op(Op::constant, 0), op(Op::constant, 1, none, none, 3), op(Op::band, 0, 0, 1)};
+    loop.code[2].next = 2;
+    Goal bound{2, false, {0, Cmp::eq, 4}, {}};
+    auto inv = proposeBounds(loop, bound);
+    assert(!inv.empty());
+    expect(horn(loop, bound, inv, 5000), Answer::excluded);
+
+    // The old expansion would require over 4096 slots across these calls.
+    Program program;
+    auto &leaf = program.functions["leaf"];
+    leaf.params = 1;
+    leaf.slots.resize(1024, {"", 8});
+    leaf.code = {op(Op::constant, 1, none, none, 1), op(Op::add, 2, 0, 1), op(Op::ret, none, 2)};
+    Function caller;
+    caller.slots = {{"x", 8}};
+    caller.params = 1;
+    Inst call = op(Op::call, 0);
+    call.name = "leaf";
+    call.args = {0};
+    caller.code.assign(8, call);
+    caller.code.push_back(op(Op::ret, none, 0));
+    Goal target{8, false, {0, Cmp::eq, 8}, {{0, 0, 0}}};
+    expect(horn_program(program, caller, target, 5000), Answer::possible);
+    target.test.value = 9;
+    expect(horn_program(program, caller, target, 5000), Answer::excluded);
+    for (auto &s : leaf.slots)
+        s.sign = true;
+    caller.slots.front().sign = true;
+    target.inputs[0] = {0, 127, 127};
+    assert(horn_program(program, caller, target, 5000).kind != Answer::excluded);
+}
 void finite_loop() {
     // Independently enumerate a 4-bit loop, checking all possible targets.
     Function f;
@@ -200,6 +253,7 @@ void call_frames() {
 } // namespace
 
 int main() {
+    integration();
     direct_calls();
     call_frames();
     finite_loop();

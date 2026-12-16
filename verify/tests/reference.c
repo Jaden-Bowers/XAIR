@@ -1,6 +1,7 @@
 #include "paths.c"
 #include "sample.c"
 #include "types.c"
+#include "contracts.c"
 #include "xair_verify.h"
 #include <string.h>
 int outside(unsigned n) {

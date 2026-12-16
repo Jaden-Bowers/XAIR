@@ -31,6 +31,23 @@ into XAIR operations, values, block parameters, and terminators. Frozen modules
 can be verified, formatted, executed concretely, or consumed by CFG and
 symbolic-analysis components.
 
+## Source verification and acknowledgments
+
+The [source verifier](verify/README.md) checks candidate states in C++17 and exposes a C API.
+The following projects informed XAIR's implementations. These are independent implementations
+against XAIR's own IR and existing Z3 interface. No upstream project is vendored or linked.
+
+| Reference and reviewed revision | Technique used in XAIR |
+|---|---|
+| [Infer Pulse](https://github.com/meta/infer/tree/2fb6404fb9/infer/src/pulse) | [Ordered procedure effects and argument substitution](verify/summary.hpp) |
+| [SeaHorn](https://github.com/seahorn/seahorn/tree/89278017/lib/seahorn) | [Integer procedure relations](verify/horn.cpp) and [checked unsatisfiable cores](verify/cores.hpp) |
+| [CBMC](https://github.com/diffblue/cbmc/tree/231236a902/src/pointer-analysis) | [Guarded memory alternatives](verify/memory.hpp) and optional standalone [test comparisons](verify/tests/contracts.c) |
+| [IKOS](https://github.com/NASA-SW-VnV/ikos/tree/ac7f7c1/core/include/ikos/core) | [Strided intervals](verify/stride.hpp) and [loop invariant proposals](verify/fixpoint.hpp) |
+| [VeriFast](https://github.com/verifast/verifast/blob/0a83dba4/bin/string.h) | [Byte-range preconditions and overlap rules](verify/contracts.hpp) |
+| [ESILSolve](https://github.com/radareorg/esilsolve/tree/b232e06/esilsolve) | [Copy-on-write symbolic value storage](sym/src/xair_sym_core.c) |
+
+## Binary tools
+
 The command-line tools can lift raw bytes or a binary entry point:
 
 ```sh

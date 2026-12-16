@@ -45,14 +45,17 @@ xair_sym_status xair_sym_state_create(xair_sym_context *context, const xair_modu
     size_t values, allocation;
     if (context == NULL || module == NULL || out_state == NULL || entry >= xair_module_block_count(module)) return XAIR_SYM_ERR_BAD_ARG;
     values = xair_module_value_count(module) != 0 ? xair_module_value_count(module) : 1u;
-    if (values > (SIZE_MAX - sizeof(*state)) / (sizeof(xair_sym_expr_id) + sizeof(uint8_t) + sizeof(xair_sym_taint_id)))
+    if (values > (SIZE_MAX - sizeof(*state) - sizeof(size_t)) / (sizeof(xair_sym_expr_id) + sizeof(uint8_t) + sizeof(xair_sym_taint_id)))
         return XAIR_SYM_ERR_RESOURCE_LIMIT;
-    allocation = sizeof(*state) + values * (sizeof(xair_sym_expr_id) + sizeof(uint8_t) + sizeof(xair_sym_taint_id));
+    allocation = sizeof(*state) + sizeof(size_t) + values * (sizeof(xair_sym_expr_id) + sizeof(uint8_t) + sizeof(xair_sym_taint_id));
     if (!xair_sym_parallel_memory_reserve(context, allocation)) return XAIR_SYM_ERR_RESOURCE_LIMIT;
     state = (xair_sym_state *)calloc(1, sizeof(*state));
     if (state == NULL) { xair_sym_parallel_memory_release(context, allocation); return XAIR_SYM_ERR_OOM; }
     state->context = context; state->module = module; state->block = entry; state->value_count = xair_module_value_count(module);
     state->parallel_memory_reserved = allocation;
+    state->value_owners = (size_t *)malloc(sizeof(size_t));
+    if (!state->value_owners) { xair_sym_state_destroy(state); return XAIR_SYM_ERR_OOM; }
+    *state->value_owners = 1;
     state->values = (xair_sym_expr_id *)malloc((state->value_count != 0 ? state->value_count : 1) * sizeof(*state->values));
     state->defined = (uint8_t *)calloc(state->value_count != 0 ? state->value_count : 1, 1);
     state->value_taints = (xair_sym_taint_id *)calloc(state->value_count != 0 ? state->value_count : 1, sizeof(*state->value_taints));
@@ -64,23 +67,18 @@ xair_sym_status xair_sym_state_create(xair_sym_context *context, const xair_modu
 xair_sym_status xair_sym_state_clone(const xair_sym_state *source, xair_sym_state **out_state) {
     xair_sym_state *state;
     size_t values, allocation;
-    if (source == NULL || out_state == NULL) return XAIR_SYM_ERR_BAD_ARG;
+    if (source == NULL || out_state == NULL || source->value_owners == NULL) return XAIR_SYM_ERR_BAD_ARG;
+    if (*source->value_owners == SIZE_MAX) return XAIR_SYM_ERR_RESOURCE_LIMIT;
     values = source->value_count != 0 ? source->value_count : 1u;
-    if (values > (SIZE_MAX - sizeof(*state)) / (sizeof(xair_sym_expr_id) + sizeof(uint8_t) + sizeof(xair_sym_taint_id)))
+    if (values > (SIZE_MAX - sizeof(*state) - sizeof(size_t)) / (sizeof(xair_sym_expr_id) + sizeof(uint8_t) + sizeof(xair_sym_taint_id)))
         return XAIR_SYM_ERR_RESOURCE_LIMIT;
-    allocation = sizeof(*state) + values * (sizeof(xair_sym_expr_id) + sizeof(uint8_t) + sizeof(xair_sym_taint_id));
+    allocation = sizeof(*state) + sizeof(size_t) + values * (sizeof(xair_sym_expr_id) + sizeof(uint8_t) + sizeof(xair_sym_taint_id));
     if (!xair_sym_parallel_memory_reserve(source->context, allocation)) return XAIR_SYM_ERR_RESOURCE_LIMIT;
     state = (xair_sym_state *)calloc(1, sizeof(*state));
     if (state == NULL) { xair_sym_parallel_memory_release(source->context, allocation); return XAIR_SYM_ERR_OOM; }
-    *state = *source; state->values = NULL; state->defined = NULL; state->value_taints = NULL; state->constraints = NULL; state->memory = NULL;
+    *state = *source;
+    ++*state->value_owners;
     state->parallel_memory_reserved = allocation;
-    state->values = (xair_sym_expr_id *)malloc((state->value_count != 0 ? state->value_count : 1) * sizeof(*state->values));
-    state->defined = (uint8_t *)malloc(state->value_count != 0 ? state->value_count : 1);
-    state->value_taints = (xair_sym_taint_id *)malloc((state->value_count != 0 ? state->value_count : 1) * sizeof(*state->value_taints));
-    if (state->values == NULL || state->defined == NULL || state->value_taints == NULL) { xair_sym_state_destroy(state); return XAIR_SYM_ERR_OOM; }
-    memcpy(state->values, source->values, state->value_count * sizeof(*state->values));
-    memcpy(state->defined, source->defined, state->value_count);
-    memcpy(state->value_taints, source->value_taints, state->value_count * sizeof(*state->value_taints));
     state->constraints = source->constraints; constraint_retain(state->constraints);
     state->memory = source->memory; xair_sym_memory_retain(state->memory);
     xair_sym_environment_retain(state->environment);
@@ -90,7 +88,10 @@ xair_sym_status xair_sym_state_clone(const xair_sym_state *source, xair_sym_stat
 void xair_sym_state_destroy(xair_sym_state *state) {
     if (state == NULL) return;
     xair_sym_environment_release(state->environment);
-    xair_sym_memory_release(state->memory); constraint_release(state->constraints); free(state->value_taints); free(state->defined); free(state->values);
+    xair_sym_memory_release(state->memory); constraint_release(state->constraints);
+    if (state->value_owners && --*state->value_owners == 0) {
+        free(state->value_owners); free(state->value_taints); free(state->defined); free(state->values);
+    }
     xair_sym_parallel_memory_release(state->context, state->parallel_memory_reserved); free(state);
 }
 
@@ -101,6 +102,7 @@ xair_sym_status xair_sym_state_set_value(xair_sym_state *state, xair_value_id va
     if (type.kind == XAIR_TYPE_MEM ||
         (type.kind != XAIR_TYPE_FLAGS && type.kind != XAIR_TYPE_ADDR && type.kind != XAIR_TYPE_INT) ||
         type.bits == 0 || type.bits != state->context->expressions[expr]->bits) return XAIR_SYM_ERR_BAD_ARG;
+    if (!xair_sym_detach_values(state)) return XAIR_SYM_ERR_OOM;
     if (type.kind == XAIR_TYPE_FLAGS) state->context->expressions[expr]->flags_pack = 1u;
     state->values[value] = expr; state->defined[value] = 1; return XAIR_SYM_OK;
 }
@@ -257,6 +259,7 @@ static xair_sym_status execute_memory(xair_sym_state *state, xair_op_id op_id,
         xair_sym_memory *saved_memory;
         xair_sym_constraint *saved_constraints;
         xair_sym_taint_id data_taint = state->value_taints[op->src[2]];
+        if (!xair_sym_detach_values(state)) return XAIR_SYM_ERR_OOM;
         if (state->context->taint_mode == XAIR_SYM_TAINT_STRICT_IMPLICIT) {
             status = xair_sym_taint_union(state->context, data_taint, state->control_taint, &data_taint);
             if (status != XAIR_SYM_OK) return status;
@@ -436,6 +439,7 @@ static xair_sym_status execute_op(xair_sym_state *state, xair_op_id id) {
             xair_sym_expr_id expr;
             xair_sym_status status;
             if (type.kind == XAIR_TYPE_MEM) {
+                if (!xair_sym_detach_values(state)) return XAIR_SYM_ERR_OOM;
                 state->defined[results[i]] = 1;
                 state->values[results[i]] = XAIR_SYM_INVALID_ID;
                 continue;
@@ -478,6 +482,7 @@ static xair_sym_status execute_op(xair_sym_state *state, xair_op_id id) {
 static xair_sym_status transfer(xair_sym_state *state, xair_block_id target, const xair_value_id *args, size_t count) {
     xair_sym_expr_id *copies; xair_sym_taint_id *taints; size_t i; xair_value_id parameter; xair_sym_status status;
     if (xair_block_param_count(state->module, target) != count) return XAIR_SYM_ERR_BAD_ARG;
+    if (count && !xair_sym_detach_values(state)) return XAIR_SYM_ERR_OOM;
     copies = (xair_sym_expr_id *)malloc((count != 0 ? count : 1) * sizeof(*copies)); if (copies == NULL) return XAIR_SYM_ERR_OOM;
     taints = (xair_sym_taint_id *)malloc((count != 0 ? count : 1) * sizeof(*taints));
     if (taints == NULL) { free(copies); return XAIR_SYM_ERR_OOM; }

@@ -1,4 +1,6 @@
 #include "ir.hpp"
+#include "summary.hpp"
+#include "cores.hpp"
 
 #if __has_include(<c++/z3++.h>)
 #include <c++/z3++.h>
@@ -9,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <deque>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <unordered_set>
@@ -53,16 +56,25 @@ struct Checker {
     const Function &fn;
     const Goal &goal;
     Clock::time_point deadline;
-    context c;
+    context &c;
+    ProofBank *bank;
     Terms inputs;
     std::map<Id, Block> blocks;
     std::map<Id, std::vector<Predicate>> proposals;
     std::vector<Edge> edges;
     Live tracked_lifetimes, modified;
+    const Program *program = nullptr;
+    const Function *scope = nullptr;
+    struct Relation {
+        Terms args;
+        expr result, valid;
+    };
+    std::map<std::string, Relation> relations;
     size_t term_count = 0;
 
-    Checker(const Function &f, const Goal &q, unsigned timeout)
-        : fn(f), goal(q), deadline(Clock::now() + std::chrono::milliseconds(timeout)) {}
+    Checker(const Function &f, const Goal &q, unsigned timeout, context &ctx, ProofBank *proofs)
+        : fn(f), goal(q), deadline(Clock::now() + std::chrono::milliseconds(timeout)), c(ctx),
+          bank(proofs) {}
 
     unsigned remaining() const {
         auto n = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
@@ -85,7 +97,7 @@ struct Checker {
     }
 
     const Slot &slot(Id id) const {
-        auto &s = fn.slots.at(id);
+        auto &s = (scope ? *scope : fn).slots.at(id);
         require(s.bits && s.bits <= 64 && !s.pointer && s.count == 1, "non-scalar Horn operand");
         return s;
     }
@@ -171,6 +183,8 @@ struct Checker {
                     s.insert(i.a);
                 if (i.b != none)
                     s.insert(i.b);
+                if (i.op == Op::call)
+                    s.insert(i.args.begin(), i.args.end());
             }
             if (s.size() != old) {
                 facts += s.size() - old;
@@ -389,6 +403,78 @@ struct Checker {
         edges.push_back({from, to, guard, std::move(args)});
     }
 
+    // An exact relational summary for an integer leaf. Keep the domain
+    // predicate alongside the result so overflow and invalid arithmetic
+    // reach the same unresolved edge as ordinary instructions.
+    std::set<std::string> building;
+    Relation &relationFor(const std::string &name) {
+        auto found = relations.find(name);
+        if (found != relations.end())
+            return found->second;
+        require(program != nullptr, "missing procedure");
+        require(building.size() < 64 && building.insert(name).second, "recursive relation");
+        auto &f = program->functions.at(name);
+        Procedure proc;
+        require(summarize(f, proc,
+                          [&](const Inst &op) {
+                              return op.dst != none && program->functions.count(op.name);
+                          }) &&
+                    proc.scalar && proc.result != none,
+                "unsupported relation");
+        auto parent = scope;
+        scope = &f;
+        Terms args;
+        std::map<Id, expr> state;
+        expr valid = c.bool_val(true);
+        for (Id j = 0; j < f.params; ++j) {
+            args.push_back(c.bv_const(("formal_" + std::to_string(j)).c_str(), slot(j).bits));
+            state.emplace(j, args.back());
+        }
+        for (auto &op : proc.steps) {
+            remaining();
+            auto w = slot(op.dst).bits;
+            auto eval = [&]() -> expr {
+                if (op.op == Op::constant)
+                    return c.bv_val(op.imm, w);
+                if (op.op == Op::call) {
+                    auto &rel = relationFor(op.name);
+                    auto formals = vector_of(rel.args);
+                    expr_vector actuals(c);
+                    for (auto a : op.args)
+                        actuals.push_back(state.at(a));
+                    require(actuals.size() == formals.size(), "nested summary arity");
+                    valid = valid && rel.valid.substitute(formals, actuals);
+                    return rel.result.substitute(formals, actuals);
+                }
+                auto a = state.at(op.a);
+                switch (op.op) {
+                case Op::copy:
+                    require(slot(op.a).sign == slot(op.dst).sign, "summary type");
+                    return a;
+                case Op::cast:
+                    return castValue(op, a, valid);
+                case Op::neg:
+                    require(slot(op.a).sign == slot(op.dst).sign, "summary negation");
+                    if (slot(op.a).sign)
+                        valid = valid && a != c.bv_val(Word(1) << (w - 1), w);
+                    return -a;
+                case Op::bnot:
+                    return ~a;
+                case Op::lnot:
+                    return boolean(!truth(a, op.a), w);
+                default:
+                    return binary(op, a, state.at(op.b), valid);
+                }
+            };
+            expr value = eval();
+            require(value.get_sort().bv_size() == w, "summary width");
+            state.insert_or_assign(op.dst, value);
+        }
+        scope = parent;
+        building.erase(name);
+        return relations.emplace(name, Relation{args, state.at(proc.result), valid}).first->second;
+    }
+
     // Collapse a chain with a single predecessor into one transition. UB
     // and target guards share a query. Every positive answer is replayed.
     void lower(const Block &src) {
@@ -463,6 +549,17 @@ struct Checker {
             case Op::branch:
                 cond = truth(read(i.a), i.a);
                 break;
+            case Op::call: {
+                auto &rel = relationFor(i.name);
+                auto formals = vector_of(rel.args);
+                expr_vector actuals(c);
+                for (auto a : i.args)
+                    actuals.push_back(read(a));
+                require(actuals.size() == formals.size(), "summary arity");
+                valid = valid && rel.valid.substitute(formals, actuals);
+                write(rel.result.substitute(formals, actuals));
+                break;
+            }
             case Op::ret:
                 if (i.a != none)
                     read(i.a);
@@ -610,9 +707,13 @@ struct Checker {
             return inconclusive("invariant missing on cycle");
         if (proposals.empty()) {
             solver smt(c);
-            smt.add(constraints && violation);
-            smt.set("timeout", remaining());
-            auto status = smt.check();
+            auto status = [&] {
+                if (bank)
+                    return bank->check(smt, constraints && violation, [&] { return remaining(); });
+                smt.add(constraints && violation);
+                smt.set("timeout", remaining());
+                return smt.check();
+            }();
             if (status == unsat)
                 return {Answer::excluded, "complete acyclic SMT", {}, "all encoded paths excluded"};
             if (status != sat)
@@ -739,16 +840,25 @@ struct Checker {
 } // namespace
 
 Answer horn(const Function &fn, const Goal &goal, const std::vector<Invariant> &invariants,
-            unsigned timeout_ms) {
+            unsigned timeout_ms, const Program *relations, ProofBank *bank) {
     try {
-        Checker checker(fn, goal, timeout_ms);
+        std::unique_ptr<context> local;
+        if (!bank)
+            local = std::make_unique<context>();
+        Checker checker(fn, goal, timeout_ms, bank ? bank->context : *local, bank);
+        checker.program = relations;
         require(invariants.size() <= 1024 && goal.inputs.size() <= 1024, "predicate budget");
         for (auto &inv : invariants)
             checker.proposals[inv.pc].push_back(inv.test);
         checker.encode();
         for (auto &s : fn.slots)
-            if (s.fp)
+            if (s.fp) {
+                // Avoid retaining bit-blasted floating-point terms between partitions.
+                checker.bank = nullptr;
                 return checker.validate();
+            }
+        if (bank)
+            return checker.validate();
         return invariants.empty() ? checker.search() : checker.validate();
     } catch (const std::exception &e) {
         return inconclusive(e.what());

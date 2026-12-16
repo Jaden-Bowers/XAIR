@@ -1,6 +1,7 @@
 // Lower the supported sequential source subset directly from Clang's typed
 // AST. Do not infer an operation from its spelling or silently skip effects.
 #include "ir.hpp"
+#include "contracts.hpp"
 #include <charconv>
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Attr.h>
@@ -33,6 +34,7 @@ std::string signature(const FunctionDecl *fd) {
 struct Units {
     bool partial = false;
     bool allocators = false;
+    bool allocatorContracts = false;
     bool globals = false;
     bool globalInputs = false;
     bool typedBuffers = false;
@@ -704,7 +706,11 @@ class Lower {
                 }
             }
         }
-        if (direct && !direct->getDefinition() && direct->getDeclContext()->isTranslationUnit()) {
+        if (direct &&
+            (!direct->getDefinition() ||
+             (units.allocatorContracts && direct->hasExternalFormalLinkage() &&
+              direct->getNameAsString().rfind("_cms", 0) == 0)) &&
+            direct->getDeclContext()->isTranslationUnit()) {
             auto name = direct->getNameAsString();
             if (direct->getBuiltinID() &&
                 (name == "floor" || name == "floorf" || name == "ceil" || name == "ceilf" ||
@@ -717,10 +723,12 @@ class Lower {
                  (signOnly && (name == "memcmp" || name == "strcmp" || name == "strncmp")) ||
                  name == "strcpy" || name == "memchr"))
                 model = "@" + name;
-            if (units.allocators && !units.definitions.count(name) &&
+            if (units.allocators && (!units.definitions.count(name) || units.allocatorContracts) &&
                 (name == "_cmsMalloc" || name == "_cmsMallocZero" || name == "_cmsFree" ||
                  name == "_cmsRealloc" || name == "_cmsDupMem" || name == "_cmsCalloc")) {
-                if (args.empty() || !f.slots.at(args[0]).pointer)
+                if (args.empty() || !f.slots.at(args[0]).pointer ||
+                    !direct->hasExternalFormalLinkage() || direct->isVariadic() ||
+                    direct->getNumParams() != args.size())
                     reject("invalid allocator context");
                 args.erase(args.begin());
                 model = name == "_cmsFree"         ? "@free"
@@ -757,7 +765,7 @@ class Lower {
             auto name = direct->getNameAsString();
             if (direct->getBuiltinID() && !direct->getDefinition() &&
                 direct->getDeclContext()->isTranslationUnit() &&
-                (name == "memset" || name == "memmove" || name == "memcpy" || name == "strlen")) {
+                (transferContract("@" + name) || name == "strlen")) {
                 if (e->getNumArgs() != (name == "strlen" ? 1 : 3) ||
                     !e->getArg(0)->getType()->isPointerType())
                     reject("invalid memory builtin");
@@ -1774,6 +1782,10 @@ static Units parse_units(const std::vector<std::string> &paths, const std::vecto
     auto pos = std::remove(options.begin(), options.end(), "--allocators");
     units.allocators = pos != options.end();
     options.erase(pos, options.end());
+    auto contracts = std::remove(options.begin(), options.end(), "--allocator-contracts");
+    units.allocatorContracts = contracts != options.end();
+    options.erase(contracts, options.end());
+    units.allocators |= units.allocatorContracts;
     units.globals = std::find(options.begin(), options.end(), "--initial-globals") != options.end();
     auto inputs = std::remove(options.begin(), options.end(), "--global-inputs");
     units.globalInputs = inputs != options.end();
@@ -1852,6 +1864,8 @@ static Program lower_entry(Units &units, const std::string &entry) {
     p.abi = units.abi + (units.partial ? ":partial" : "");
     if (units.allocators)
         p.abi += ":default-library-allocators";
+    if (units.allocatorContracts)
+        p.abi += ":explicit-cms-allocator-contracts-v1";
     if (units.globals)
         p.abi += ":initial-globals";
     if (units.globalInputs)
