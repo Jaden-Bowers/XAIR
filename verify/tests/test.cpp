@@ -72,6 +72,17 @@ int main(int argc, char **argv) {
         return r;
     };
     auto contracts = dir / "contracts.c";
+    for (auto name : {"centered_ratio", "centered_integer"}) {
+        open(name, false, false, contracts);
+        q.target.value = 0;
+        q.max_cases = 256;
+        auto r = check(XV_REACHABLE);
+        assert(std::string(r.reason) == "replayed numeric boundary");
+    }
+    open("scaled_integer", false, false, contracts);
+    q.target.value = 0;
+    q.max_cases = 256;
+    assert(std::string(check(XV_REACHABLE).reason) == "replayed floating-point sample");
     open("guarded_division", false, false, contracts);
     xv_range domain[] = {{"flag", 0, 0}, {"n", 0, 0}};
     q.ranges = domain;

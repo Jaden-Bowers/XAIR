@@ -12,8 +12,8 @@ struct Procedure {
     Id result = none;
     std::vector<Inst> steps;
 };
-using ResolveScalar = std::function<bool(const Inst &)>;
-inline bool summarize(const Function &fn, Procedure &out, const ResolveScalar &resolve = {}) {
+using ResolveCall = std::function<bool(const Inst &)>;
+inline bool summarize(const Function &fn, Procedure &out, const ResolveCall &resolve = {}) {
     if (fn.params > fn.slots.size() || fn.slots.size() > 4096 || fn.code.size() > 16384 ||
         fn.entry >= fn.code.size())
         return false;

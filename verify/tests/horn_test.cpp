@@ -3,6 +3,7 @@
 #include "../cores.hpp"
 #include "../fixpoint.hpp"
 #include "../summary.hpp"
+#include "../memory.hpp"
 
 #include <cassert>
 #include <iostream>
@@ -77,6 +78,67 @@ void integration() {
     caller.slots.front().sign = true;
     target.inputs[0] = {0, 127, 127};
     assert(horn_program(program, caller, target, 5000).kind != Answer::excluded);
+}
+void nested_memory() {
+    Program p;
+    Slot ptr{"", 64, false, 1, true};
+    auto &leaf = p.functions["write"];
+    leaf.params = 2;
+    leaf.slots = {ptr, ptr, {"equal", 1}, {"value", 8}};
+    leaf.code = {op(Op::eq, 2, 0, 1), op(Op::branch, none, 2),
+                 op(Op::constant, 3, none, none, 7), op(Op::store, none, 0, 3), op(Op::ret),
+                 op(Op::constant, 3, none, none, 9), op(Op::store, none, 1, 3), op(Op::ret)};
+    leaf.code[1].alt = 5;
+    auto &wrapper = p.functions["wrapper"];
+    wrapper.params = 2;
+    wrapper.slots = {ptr, ptr};
+    wrapper.slots.resize(900, {"", 8});
+    Inst call = op(Op::call);
+    call.args = {0, 1};
+    call.name = "write";
+    wrapper.code = {call, op(Op::ret)};
+    Function f;
+    f.params = 2;
+    f.slots = {{"x", 8}, {"y", 8}, {"left", 8}, {"right", 8}, ptr, ptr, {"out", 8}};
+    f.code = {op(Op::choose, 4, 0), op(Op::choose, 5, 1)};
+    f.code[0].args = f.code[1].args = {2, 3};
+    call.name = "wrapper";
+    call.args = {4, 5};
+    f.code.insert(f.code.end(), 5, call);
+    f.code.push_back(op(Op::load, 6, 5));
+    f.code.push_back(op(Op::ret, none, 6));
+    Goal g{8, false, {6, Cmp::eq, 7}, {{0, 1, 1}, {1, 1, 1}}};
+    for (Word x : {1, 2})
+        for (Word y : {1, 2}) {
+            g.inputs = {{0, x, x}, {1, y, y}};
+            g.test.value = x == y ? 7 : 9;
+            expect(horn_program(p, f, g, 5000), Answer::possible);
+            g.test.value = 16 - g.test.value;
+            expect(horn_program(p, f, g, 5000), Answer::excluded);
+        }
+
+    // Test the lowering directly so partition fallback cannot hide a mistake.
+    f.code.resize(2);
+    f.code.push_back(op(Op::ne, 6, 4, 5));
+    f.code.push_back(op(Op::ret, none, 6));
+    g = {3, false, {6, Cmp::eq, 1}, {{0, 1, 2}, {1, 1, 2}}};
+    auto body = f;
+    auto query = g;
+    specialize_memory(body, query);
+    expect(horn(body, query, {}, 5000), Answer::possible);
+    query.inputs[1].lo = query.inputs[0].lo = 2;
+    expect(horn(body, query, {}, 5000), Answer::excluded);
+    for (auto roots : {std::vector<Id>{3, 2}, std::vector<Id>{2, 2}}) {
+        body = f;
+        body.code[1].args = roots;
+        if (roots[0] == roots[1])
+            body.code[0].args = roots;
+        try {
+            specialize_memory(body, g);
+            assert(false);
+        } catch (NeedChoice) {
+        }
+    }
 }
 void branch_domain() {
     Program p;
@@ -288,6 +350,7 @@ void call_frames() {
 } // namespace
 
 int main() {
+    nested_memory();
     branch_domain();
     integration();
     direct_calls();

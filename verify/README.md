@@ -4,11 +4,13 @@ This optional C++17 library accepts a fixed problem from a client and checks can
 
 ## Verification strategy
 
-See the [branch and recursion benchmark](relations-coverage.md) for the latest results and [heap and return coverage](prefix-coverage.md) for the original single-file and linked controls.
+See the [nested helper benchmark](nested-coverage.md) for the latest results, the [branch and recursion benchmark](relations-coverage.md) for the previous run and [heap and return coverage](prefix-coverage.md) for the original single-file and linked controls.
 
 ### How verification uses summaries
 
 The [summary compiler](summary.hpp) orders reachable instructions in acyclic helpers and checks that every read has a definition on every incoming path. Integer summaries merge live values under branch conditions and guard arithmetic validity by the path that executes the operation. Multiple returns and nested scalar calls are supported. Memory helpers preserve branch edges, aliasing and ordered effects. Every return resumes at the same caller continuation. Unsupported cases use bounded expansion or replay.
+
+An acyclic memory helper may call another summarized helper, including a void function. Each helper reuses its own private frame across calls. Ordered writes still reach the caller's cells. Two non-null pointers can be compared by their captured selectors when both selectors use the same one-to-one mapping to live objects. Different orderings, repeated objects and uncertain lifetimes fall back to ordinary partitioning or an unknown result.
 
 The [tail-call transform](tail.hpp) combines supported groups of directly or mutually recursive integer helpers into a loop below the queried frame. Each internal call must directly return its callee's result. Actual arguments are captured before resetting the destination frame. The solver checks the resulting loop without an unrolling cutoff. An exclusion concerns reaching the requested state. It does not prove termination. Recursive heap effects and arbitrary non-tail recursion remain outside this transform.
 

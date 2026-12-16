@@ -38,13 +38,19 @@ struct Expand {
             Procedure proc;
             auto resolve = [&](const Inst &op) {
                 auto found = program.functions.find(op.name);
-                if (found == program.functions.end() || op.dst == none)
+                if (found == program.functions.end())
                     return false;
                 auto &child = found->second;
                 auto *rel = summary(child, depth + 1);
-                if (!rel || !rel->scalar || rel->result == none || op.args.size() != child.params)
+                if (!rel || op.args.size() != child.params)
                     return false;
-                match(callee.slots.at(op.dst), child.slots.at(rel->result));
+                if (op.dst != none) {
+                    if (rel->result == none)
+                        return false;
+                    match(callee.slots.at(op.dst), child.slots.at(rel->result));
+                }
+                if (!rel->scalar || op.dst == none)
+                    proc.scalar = false;
                 for (Id j = 0; j < child.params; ++j)
                     match(callee.slots.at(op.args[j]), child.slots[j]);
                 return true;
@@ -70,7 +76,7 @@ struct Expand {
                 site.args.push_back(base + id);
             return true;
         }
-        // A leaf cannot take the address of a private slot. Reuse its
+        // A summarized helper cannot take the address of a private slot. Reuse its
         // scratch frame across independent applications, including loops.
         auto [frame, added] = scratch.try_emplace(&callee, Id(out.slots.size()));
         if (added) {
@@ -105,6 +111,17 @@ struct Expand {
             op.next = start + step.next;
             if (step.op == Op::branch)
                 op.alt = start + step.alt;
+            if (step.op == Op::call && !transferContract(step.name) && step.name != "@free") {
+                // Child expansion can reallocate out.code. Keep the call
+                // and its continuation off-vector until expansion finishes.
+                Inst nested;
+                nested.op = Op::call;
+                nested.dst = map(step.dst);
+                nested.next = op.next;
+                check(apply(program.functions.at(step.name), step, nested, first, false, none));
+                out.code[at - 1] = std::move(nested);
+                continue;
+            }
             op.name = step.name;
             op.imm = step.imm;
             op.a = map(step.a);

@@ -127,3 +127,17 @@ int main(void) {
     return 0;
 }
 #endif
+
+double centered_ratio(double x) {
+    if (x < 0.5)
+        x = 3.0 * (x - 2.0 / 7.0);
+    return x;
+}
+
+double centered_integer(unsigned short x) {
+    return (double)x - 32768.0;
+}
+
+double scaled_integer(unsigned short x) {
+    return (double)x / 257.0 - 64.0;
+}

@@ -40,6 +40,26 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
         std::vector<Id> roots;
     };
     std::vector<Pool> pools;
+    // Captured selectors are interchangeable with identities only for
+    // matching, injective maps over live objects of the same generation.
+    auto comparable = [&](Id lhs, Id rhs) {
+        const auto &a = points.at(lhs), &b = points.at(rhs);
+        if (a.choices == none || b.choices == none || !live.at(lhs) || !live.at(rhs))
+            return false;
+        const auto &x = pools.at(a.choices), &y = pools.at(b.choices);
+        const auto &l = goal.inputs.at(a.selector), &r = goal.inputs.at(b.selector);
+        if (l.lo != r.lo || l.hi != r.hi || slots.at(l.slot).bits != slots.at(r.slot).bits ||
+            slots.at(l.slot).sign != slots.at(r.slot).sign)
+            return false;
+        std::unordered_set<Id> distinct;
+        for (Word k = l.lo; k <= l.hi; ++k) {
+            Id root = x.roots.at(k - 1);
+            if (root != y.roots.at(k - 1) || !live.at(root) || generations.at(root) ||
+                !distinct.insert(root).second)
+                return false;
+        }
+        return true;
+    };
     for (auto &range : goal.inputs) {
         guard(range.slot < f.params);
         if (!slots.at(range.slot).sign)
@@ -267,6 +287,17 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             guard(!i.imm && live.at(i.dst));
             points[i.dst] = {};
             points[i.dst].null = true;
+        } else if ((i.op == Op::eq || i.op == Op::ne) && slots.at(i.a).pointer &&
+                   comparable(i.a, i.b)) {
+            const auto x = pools.at(points.at(i.a).choices).key;
+            const auto y = pools.at(points.at(i.b).choices).key;
+            guard(!slots.at(i.dst).pointer && slots.at(i.dst).count == 1 && live.at(i.dst));
+            invalidate(i.dst);
+            if (x == y) {
+                constants[i.dst] = i.op == Op::eq;
+                emit(Op::constant, i.dst, none, none, *constants[i.dst]);
+            } else
+                emit(i.op, i.dst, x, y);
         } else if ((i.op == Op::eq || i.op == Op::ne || i.op == Op::lnot) &&
                    slots.at(i.a).pointer) {
             auto a = address(i.a, true, i.op == Op::lnot || points.at(i.b).null);

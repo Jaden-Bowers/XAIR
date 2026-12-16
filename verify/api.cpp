@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "heap.hpp"
+#include "numeric.hpp"
 #include "horn_program.hpp"
 #include <atomic>
 #include <charconv>
@@ -820,6 +821,58 @@ void Run::check() {
             }
         }
     }
+    const size_t grid = std::min<size_t>(limit, 256);
+    // A conversion can encode zero at the unsigned midpoint. A formula
+    // such as scale * (x - a/b) can encode it at a rounded constant.
+    // Only replay may accept these hints, including on branching paths.
+    if (!small && !cyclic && !q.replay_only && limit >= 32 && f.params == 1 &&
+        f.code.size() <= 128 && !f.slots.front().pointer &&
+        std::any_of(f.slots.begin(), f.slots.end(), [](auto &s) { return s.fp; })) {
+        const auto &input = f.slots.front();
+        const auto &range = goal.inputs.front();
+        std::set<Word> hints;
+        if (!input.fp)
+            hints.insert(range.hi - (range.hi - range.lo) / 2);
+        else {
+            std::map<Id, Word> values;
+            for (const auto &i : f.code) {
+                if (i.dst == none)
+                    continue;
+                const auto &dst = f.slots.at(i.dst);
+                std::optional<Word> value;
+                if (dst.fp && i.op == Op::constant)
+                    value = i.imm;
+                else if (dst.fp && i.op >= Op::add && i.op <= Op::div &&
+                         values.count(i.a) && values.count(i.b) &&
+                         f.slots.at(i.a).bits == dst.bits && f.slots.at(i.b).bits == dst.bits)
+                    value = fpEval(i.op, values.at(i.a), dst, dst, values.at(i.b));
+                values.erase(i.dst);
+                if (value) {
+                    values[i.dst] = *value;
+                    hints.insert(fpEval(Op::cast, *value, dst, input, 0));
+                }
+            }
+        }
+        auto probe = args;
+        size_t tried = 0;
+        for (Word value : hints) {
+            if (value < range.lo || value > range.hi)
+                continue;
+            if (++tried > 12)
+                break;
+            timeout();
+            --limit;
+            probe[0] = value;
+            try {
+                if (replay(*this, probe)) {
+                    accept("replayed numeric boundary");
+                    return;
+                }
+            } catch (const std::runtime_error &) {
+                // Undefined candidates discharge no obligations.
+            }
+        }
+    }
     // Bit-blasting floating division can consume the entire budget before
     // replay sees even the endpoints. Try evenly spaced raw inputs first
     // for small straight-line kernels. A miss never proves exclusion.
@@ -829,12 +882,20 @@ void Run::check() {
             return i.op == Op::call || i.op == Op::indirect || i.op == Op::branch;
         })) {
         auto &range = goal.inputs.front();
-        size_t samples = std::min<size_t>(limit, 256);
+        // Keep the original spacing. Spending a case on a hint must not
+        // shift every interior sample. Reserve both endpoints and spread
+        // omitted points evenly over the interior.
+        size_t samples = std::min(limit, grid);
+        size_t omitted = grid - samples;
         auto probe = args;
-        for (size_t k = 0; k < samples; ++k) {
+        for (size_t k = 0, skip = 1; k < grid; ++k) {
+            if (skip <= omitted && k == skip * (grid - 1) / (omitted + 1)) {
+                ++skip;
+                continue;
+            }
             timeout();
             probe[0] =
-                range.lo + Word(__uint128_t(range.hi - range.lo) * k / std::max<size_t>(1, samples - 1));
+                range.lo + Word(__uint128_t(range.hi - range.lo) * k / std::max<size_t>(1, grid - 1));
             try {
                 if (replay(*this, probe)) {
                     accept("replayed floating-point sample");
