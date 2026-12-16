@@ -29,8 +29,8 @@ Cache::Cache(const Program &p, const char *directory) : dir(directory ? director
         hash.update(llvm::StringRef(std::to_string(s.size()) + ":"));
         hash.update(llvm::StringRef(s));
     };
-    put("xair-verify-7:sequential:twos-complement:signed-overflow-unknown:ieee-rne:byte-contract-"
-        "1");
+    put("xair-verify-8:sequential:twos-complement:signed-overflow-unknown:ieee-rne:byte-contract-"
+        "2");
     put(p.abi);
     std::map<std::string, std::vector<std::string>> callers;
     std::deque<std::string> impure;

@@ -79,6 +79,31 @@ void integration() {
     target.inputs[0] = {0, 127, 127};
     assert(horn_program(program, caller, target, 5000).kind != Answer::excluded);
 }
+void recursive_heap_frontier() {
+    Program p;
+    Slot ptr{"", 64, false, 1, true};
+    auto &helper = p.functions["write"];
+    helper.params = 2;
+    helper.slots = {ptr, {"n", 8}, {"tmp", 8}};
+    Inst call = op(Op::call);
+    call.name = "write";
+    call.args = {0, 2};
+    helper.code = {op(Op::branch, none, 1), op(Op::constant, 2, none, none, 1),
+                   op(Op::sub, 2, 1, 2), call, op(Op::ret),
+                   op(Op::constant, 2, none, none, 42), op(Op::store, none, 0, 2), op(Op::ret)};
+    helper.code[0].alt = 5;
+    Function root;
+    root.params = 1;
+    root.slots = {{"n", 8}, {"out", 8}, ptr};
+    call.args = {2, 0};
+    root.code = {op(Op::address, 2, 1), call, op(Op::ret, none, 1)};
+    Goal g{2, false, {1, Cmp::eq, 42}, {{0, 1, 2}}};
+    expect(horn_program(p, root, g, 5000), Answer::possible);
+    g.test.value = 43;
+    expect(horn_program(p, root, g, 5000), Answer::excluded);
+    g.inputs[0].hi = 4;
+    expect(horn_program(p, root, g, 5000), Answer::unknown);
+}
 void nested_memory() {
     Program p;
     Slot ptr{"", 64, false, 1, true};
@@ -350,6 +375,7 @@ void call_frames() {
 } // namespace
 
 int main() {
+    recursive_heap_frontier();
     nested_memory();
     branch_domain();
     integration();

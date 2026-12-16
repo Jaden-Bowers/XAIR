@@ -24,7 +24,7 @@ struct Expand {
     Goal goal;
     Clock::time_point deadline;
     Function out;
-    std::set<const Function *> active;
+    std::multiset<const Function *> active;
     std::map<std::string, Id> dataSlots{};
     bool entryOnly = false;
     std::map<const Function *, std::optional<Procedure>> summaries{};
@@ -157,7 +157,8 @@ struct Expand {
 
     Id body(const Function &f, Id resume = none, Id result = none) {
         remaining();
-        check(active.size() < 64 && active.insert(&f).second);
+        check(active.size() < 64);
+        active.insert(&f);
         check(f.entry < f.code.size() && f.params <= f.slots.size());
         Id base = static_cast<Id>(out.slots.size());
         check(f.slots.size() <= 4096 - base);
@@ -233,6 +234,25 @@ struct Expand {
                 i.op = Op::unsupported;
             } else if (i.op == Op::call) {
                 auto &original = program.functions.at(src.name);
+                if (active.count(&original)) {
+                    bool heap = std::any_of(original.slots.begin(), original.slots.end(),
+                                            [](const Slot &s) { return s.pointer; });
+                    // Repeating a partial recursive body can multiply
+                    // unsolved prefixes at every caller. Keep concrete
+                    // replay and the entry-only fallback for these cycles.
+                    check(heap && std::none_of(original.code.begin(), original.code.end(),
+                                               [](const Inst &op) {
+                                                   return op.op == Op::unsupported ||
+                                                          op.op == Op::indirect;
+                                               }));
+                    // Preserve the prefix and its ordered writes. Paths that
+                    // reach this frontier remain incomplete unless infeasible.
+                    if (active.count(&original) >= 3) {
+                        i.op = Op::unsupported;
+                        out.code[start + pc] = std::move(i);
+                        continue;
+                    }
+                }
                 if (apply(original, src, i, base, resume == none, pc)) {
                     out.code[start + pc] = std::move(i);
                     continue;
@@ -291,7 +311,7 @@ struct Expand {
             }
             out.code[start + pc] = std::move(i);
         }
-        active.erase(&f);
+        active.erase(active.find(&f));
         return start + f.entry;
     }
 };

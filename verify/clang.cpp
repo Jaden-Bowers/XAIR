@@ -721,7 +721,8 @@ class Lower {
             if (direct->getBuiltinID() &&
                 (name == "malloc" || name == "free" || name == "realloc" || name == "calloc" ||
                  (signOnly && (name == "memcmp" || name == "strcmp" || name == "strncmp")) ||
-                 name == "strcpy" || name == "memchr"))
+                 name == "strcpy" || name == "memchr" || name == "strchr" ||
+                 name == "strrchr" || name == "strcat" || name == "strncpy"))
                 model = "@" + name;
             if (units.allocators && (!units.definitions.count(name) || units.allocatorContracts) &&
                 (name == "_cmsMalloc" || name == "_cmsMallocZero" || name == "_cmsFree" ||
@@ -1594,6 +1595,11 @@ class Lower {
     }
     void annotateReturn(Inst &op, const ReturnStmt *ret) {
         auto *e = ret->getRetValue();
+        if (e && !ctx.getLangOpts().CPlusPlus && e->getType()->isPointerType() &&
+            isa<StringLiteral>(e->IgnoreParenImpCasts())) {
+            op.name = "@string-result";
+            return;
+        }
         if (e && !ctx.getLangOpts().CPlusPlus && e->getType()->isPointerType() &&
             e->getType()->getPointeeType()->isObjectType() && cursorResult(ret)) {
             op.name = "@offset-result";

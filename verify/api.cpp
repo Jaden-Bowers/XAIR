@@ -428,6 +428,13 @@ void Run::check() {
     }
     if (!q.replay_only) {
         auto &site = f.code.at(pc);
+        if (!effect && site.op == Op::ret && site.name == "@string-result" &&
+            str(q.target.slot) == "$result" && site.a == goal.test.slot && f.slots.at(site.a).pointer &&
+            goal.test.cmp == Cmp::eq && !goal.test.value) {
+            exclude({Answer::excluded, "string literal cannot equal null", {},
+                     "C string literal denotes a static array at #" + std::to_string(pc)});
+            return;
+        }
         if (!effect && site.op == Op::ret && site.name == "@offset-result" &&
             str(q.target.slot) == "$result" && site.a == goal.test.slot && f.slots.at(site.a).pointer &&
             goal.test.cmp == Cmp::eq && !goal.test.value) {
@@ -764,6 +771,47 @@ void Run::check() {
                     if (matched && explore(probe, "replayed record comparison"))
                         return;
                 }
+            }
+        }
+        // Vary one nullable edge independently. A single live link can
+        // reach a terminal record where making every link live forms cycles.
+        if (selectors.size() > 1 && limit >= 48) {
+            auto sparse = args;
+            for (const auto &r : goal.inputs)
+                sparse[r.slot] = std::clamp(Word(f.slots[r.slot].name != "$alloc_fail"), r.lo, r.hi);
+            std::vector<Id> links, roots;
+            for (Id id : selectors) {
+                const auto &r = goal.inputs.at(id);
+                bool link = f.slots[id].name.find('[') != std::string::npos;
+                (link ? links : roots).push_back(id);
+                sparse[id] = std::clamp(Word(!link), r.lo, r.hi);
+            }
+            size_t budget = std::min<size_t>(24, limit - 24);
+            for (Id id : links) {
+                if (!budget)
+                    break;
+                const auto &r = goal.inputs.at(id);
+                if (r.lo == r.hi)
+                    continue;
+                auto probe = sparse;
+                probe[id] = std::min<Word>(2, r.hi);
+                if (probe[id] < r.lo || probe[id] == sparse[id])
+                    continue;
+                --budget;
+                if (explore(probe, "replayed single live heap link"))
+                    return;
+            }
+            for (Id id : roots) {
+                if (!budget || roots.size() < 2)
+                    break;
+                auto probe = sparse;
+                for (Id other : roots) {
+                    const auto &r = goal.inputs.at(other);
+                    probe[other] = std::clamp(Word(id == other), r.lo, r.hi);
+                }
+                --budget;
+                if (explore(probe, "replayed isolated heap root"))
+                    return;
             }
         }
         for (auto &probe : deferred) {

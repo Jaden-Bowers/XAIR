@@ -315,11 +315,15 @@ struct Machine {
     }
     Word allocation(const std::string &name, const std::vector<Word> &args) {
         auto old = (name == "@free" || name == "@realloc") ? args.at(0) : 0;
-        bool transferred = false;
+        bool transferred = false, record = false;
         if (old) {
             auto &p = pointers.at(old);
             require(!p.readOnly, "release through read-only view");
-            transferred = p.frame == 0 && !p.offset && p.function.empty() && owned.count(p.slot);
+            auto &block = deref(p);
+            require(!p.offset, "interior allocation pointer");
+            transferred = p.frame == 0 && owned.count(p.slot);
+            require(transferred || dynamic.count(block.id), "allocation ownership not established");
+            record = transferred ? frames.front().fn->records.count(p.slot) : members.count(block.id);
             if (name == "@free" && transferred) {
                 deref(p).live = false;
                 auto &root = frames.front();
@@ -329,11 +333,8 @@ struct Machine {
                 released = true;
                 return 0;
             }
-            auto &block = deref(p);
-            require(!p.offset && (dynamic.count(block.id) ||
-                                  (transferred && !frames.front().fn->records.count(p.slot) &&
-                                   !block.type->pointer && block.type->bits % 8 == 0)),
-                    "not an allocation base");
+            require(record || (!block.type->pointer && block.type->bits % 8 == 0),
+                    "unsupported allocation element");
         }
         if (name == "@free") {
             if (old) {
@@ -364,8 +365,22 @@ struct Machine {
         dynamic.insert(cell.id);
         if (old) {
             auto &prior = deref(pointers.at(old));
-            require(!members.count(prior.id), "realloc of live record fields");
             rawAccess.insert(cell.id);
+            if (record) {
+                // Record fields lack byte offsets. Keep preserved bytes
+                // undefined until overwritten. Failure left all aliases live.
+                if (transferred) {
+                    auto &root = frames.front();
+                    for (auto &[key, id] : root.fn->records.at(pointers.at(old).slot))
+                        root.cells.at(id).live = false;
+                } else {
+                    for (auto &[key, member] : members.at(prior.id))
+                        deref(pointers.at(member)).live = false;
+                }
+                prior.live = false;
+                released |= transferred;
+                return token;
+            }
             auto width = stride(*prior.type);
             auto n = std::min(prior.elements.size() * width, cell.elements.size());
             for (size_t j = 0; j < n; ++j) {
@@ -397,6 +412,42 @@ struct Machine {
         };
         auto room = capacity(p);
         Slot byte{"", 8};
+        if (name == "@strchr" || name == "@strrchr") {
+            Word found = 0;
+            for (Word j = 0; j < room; ++j, ++p.offset) {
+                auto token = ptr(p);
+                auto ch = access(token, byte, false);
+                if (ch == (args.at(1) & 255) && (!found || name == "@strrchr"))
+                    found = token;
+                if (!ch)
+                    return found;
+            }
+            throw std::runtime_error("unterminated string search");
+        }
+        if (name == "@strcat" || name == "@strncpy") {
+            auto src = pointers.at(args.at(1));
+            require(src.object != p.object, "overlapping string objects");
+            if (name == "@strcat") {
+                p.offset += builtin("@strlen", {dst});
+                builtin("@strcpy", {ptr(p), args[1]});
+                return dst;
+            }
+            auto n = args.at(2);
+            auto readable = capacity(src);
+            require(n <= room && n <= 4096, "strncpy bounds");
+            bool padding = false;
+            for (Word j = 0; j < n; ++j, ++p.offset) {
+                Word ch = 0;
+                if (!padding) {
+                    require(j < readable, "strncpy source bounds");
+                    ch = access(ptr(src), byte, false);
+                    ++src.offset;
+                    padding = !ch;
+                }
+                access(ptr(p), byte, true, ch);
+            }
+            return dst;
+        }
         if (name == "@memchr") {
             require(args.at(2) <= room, "memchr bounds");
             for (Word j = 0; j < args[2]; ++j, ++p.offset) {

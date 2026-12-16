@@ -4,7 +4,7 @@ This optional C++17 library accepts a fixed problem from a client and checks can
 
 ## Verification strategy
 
-See the [nested helper benchmark](nested-coverage.md) for the latest results, the [branch and recursion benchmark](relations-coverage.md) for the previous run and [heap and return coverage](prefix-coverage.md) for the original single-file and linked controls.
+See the [recursive heap benchmark](heap-recursion.md) for the latest results, the [nested helper benchmark](nested-coverage.md) for the preceding run and [heap and return coverage](prefix-coverage.md) for the original single-file and linked controls.
 
 ### How verification uses summaries
 
@@ -14,7 +14,11 @@ An acyclic memory helper may call another summarized helper, including a void fu
 
 The [tail-call transform](tail.hpp) combines supported groups of directly or mutually recursive integer helpers into a loop below the queried frame. Each internal call must directly return its callee's result. Actual arguments are captured before resetting the destination frame. The solver checks the resulting loop without an unrolling cutoff. An exclusion concerns reaching the requested state. It does not prove termination. Recursive heap effects and arbitrary non-tail recursion remain outside this transform.
 
-For small non-null object sets the verifier can guard each scalar access by its selector. Other cases retain explicit partitions. Unsigned strided intervals narrow array choices. A worklist with widening proposes scalar loop bounds, which must pass induction checks. Within one heap query, contradictory sets of SMT assertions may be reused after a separate solver recheck. An incomplete set of partitions cannot establish exclusion.
+Direct recursive calls use the original pointer signature below the heap entry and share its storage. The solver expands up to three simultaneous frames per recursive pointer helper. It leaves deeper paths open unless the caller constraints rule them out. Recursive bodies containing indirect calls or unsupported instructions fall back to replay and entry-only reasoning. A replay can go deeper within the machine's call and step budgets. General inductive summaries for recursive heap effects remain open.
+
+For small non-null object sets the verifier can guard each scalar access by its selector. Other cases retain explicit partitions. Replay can try one live link or one live root independently, respecting caller ranges. Unsigned strided intervals narrow array choices. A worklist with widening proposes scalar loop bounds, which must pass induction checks. Within one heap query, contradictory sets of SMT assertions may be reused after a separate solver recheck. An incomplete set of partitions cannot establish exclusion.
+
+Source import recognizes Clang builtins for `strchr`, `strrchr`, `strcat` and `strncpy` without local definitions. Replay checks termination for searches and concatenation. Bounded copies stop reading at a terminator and pad the remaining bytes with zero. Copies and concatenation between pointers to the same object remain unsupported. A C return expression that directly yields a string literal cannot satisfy a null-result predicate at that site.
 
 The byte transfer contracts require live, sufficiently large ranges. `memcpy` requires disjoint ranges. `memmove` snapshots the source before writing. Proof support for unexpanded transfers currently requires a known length up to 64 bytes and byte storage. Caller release requires a live, owned allocation base. Unsupported operations can still yield a replayed witness on another path.
 
@@ -107,7 +111,7 @@ Heap and allocated records support fixed numeric array fields up to 64 elements.
 
 The verifier recognizes Clang builtins for bounded byte operations, strlen, strcpy, memchr and comparisons against zero using memcmp, strcmp and strncmp. The comparison models supply only the specified sign. Dynamic library operations generally require concrete replay.
 
-The standard allocation model covers malloc, calloc, realloc and free. In a closure with an allocation, the last input is `$alloc_fail`. Bit zero requests failure of the first allocation, bit one the second and so on. Set the mask to zero to test successful allocations within the model. The 32 decisions are shared across calls in execution order. Failure of realloc leaves its input live. Replay tracks defined bytes, bounds and lifetime. Successful allocations are bounded to 4,096 bytes each. Zero-sized requests, releasing arbitrary caller storage, mixing allocated record fields with byte access, and resizing records with materialized fields are outside the model.
+The standard allocation model covers malloc, calloc, realloc and free. In a closure with an allocation, the last input is `$alloc_fail`. Bit zero requests failure of the first allocation, bit one the second and so on. Set the mask to zero to test successful allocations within the model. The 32 decisions are shared across calls in execution order. Failure of realloc leaves its input live. Replay tracks defined bytes, bounds and lifetime. Successful allocations are bounded to 4,096 bytes each. A successful record resize retires the old fields. Their byte offsets are unavailable, so reads of preserved contents remain unresolved until overwritten. Zero-sized requests, releasing arbitrary caller storage and mixing allocated record fields with byte access remain outside the model.
 
 Only pass `--allocators` during import or lifting when the default xmlMalloc, xmlMallocAtomic, xmlRealloc, xmlFree and Little CMS memory hooks are appropriate. It is an explicit assumption that these hooks implement standard allocation, zeroing or duplication without other observable effects. This option does not model installed replacement callbacks or context-specific policies. C API callers pass this option in the source flags. Snapshots retain the assumption in their ABI and cache scope.
 

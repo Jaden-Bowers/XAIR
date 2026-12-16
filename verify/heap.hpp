@@ -14,9 +14,16 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
     decltype(f.heap_types) models;
     std::map<std::string, std::string> types;
     std::vector<std::string> work;
+    // Only the outer frame takes selectors. All calls back to the entry
+    // must receive ordinary arguments and share the original object graph.
+    std::string inner = "$heap.body." + f.name;
+    bool recursive = false;
     for (auto &[name, fn] : p.functions) {
         for (auto &op : fn.code)
-            if ((op.op == Op::function || op.op == Op::call) && op.name == f.name) {
+            if (op.op == Op::call && op.name == f.name) {
+                recursive = true;
+                op.name = inner;
+            } else if (op.op == Op::function && op.name == f.name) {
                 require(partial, "recursive or indirect heap entry");
                 op.op = Op::unsupported;
                 op.name = "recursive or indirect heap entry";
@@ -30,6 +37,11 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                              other.pointer == s.pointer && other.fp == s.fp && other.type == s.type),
                         "conflicting heap layouts");
             }
+    }
+    if (recursive) {
+        auto [it, added] = p.functions.emplace(inner, f);
+        require(added, "reserved heap body name");
+        it->second.name = inner;
     }
     for (Id j = 0; j < f.params; ++j)
         if (f.slots[j].pointer) {

@@ -141,3 +141,32 @@ double centered_integer(unsigned short x) {
 double scaled_integer(unsigned short x) {
     return (double)x / 257.0 - 64.0;
 }
+
+void recursive_write(unsigned *p, unsigned n) {
+    if (n)
+        recursive_write(p, n - 1);
+    else
+        *p = 42;
+}
+
+struct Payload { unsigned value; };
+const char *static_text(void) { return "example"; }
+const char *optional_text(unsigned flag) { return flag ? "example" : NULL; }
+
+unsigned resize_payload(struct Payload *p) {
+    unsigned original = p->value;
+    void *next = realloc(p, 64);
+    if (next)
+        free(next);
+    else
+        original = p->value;
+    return original;
+}
+
+int string_helpers(char *out, const char *a, const char *b) {
+    strncpy(out, a, 4);
+    strcat(out, b);
+    char *first = strchr(out, 'a');
+    char *last = strrchr(out, 'a');
+    return (last != first) + (out[3] == 0);
+}
