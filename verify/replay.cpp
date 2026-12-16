@@ -57,7 +57,8 @@ struct Machine {
             return it->second;
         auto words = constantWords(op);
         auto token =
-            storage({"", unsigned(op.imm), false, Id(words.size()), false, false, dst.type}, true);
+            storage({"", unsigned(op.imm), false, Id(words.size()), false,
+                     dst.type == "float" || dst.type == "double", dst.type}, true);
         auto &c = deref(pointers.at(token));
         c.elements = std::move(words);
         if (op.name.rfind("@global:", 0) != 0)
@@ -71,6 +72,7 @@ struct Machine {
     }
     std::unordered_set<Id> watched;
     std::unordered_set<Id> owned;
+    std::unordered_map<Word, Id> nullSource;
     bool released = false;
     std::map<Id, std::vector<Word>> before;
     void watch(const Function &fn, const Inst &choice) {
@@ -322,6 +324,19 @@ struct Machine {
             auto &block = deref(p);
             require(!p.offset, "interior allocation pointer");
             transferred = p.frame == 0 && owned.count(p.slot);
+            if (!transferred && !p.frame && !dynamic.count(block.id)) {
+                for (const auto &choice : r.s.fn.code) {
+                    if (choice.op != Op::choose || choice.imm || choice.a >= r.goal.inputs.size())
+                        continue;
+                    const auto &name = r.s.fn.slots.at(choice.a).name;
+                    if (name.size() <= 4 || name.find('[') != std::string::npos ||
+                        name.compare(name.size() - 4, 4, ".ref") != 0)
+                        continue;
+                    auto selected = read(frames.front().cells.at(choice.a));
+                    if (selected && selected <= choice.args.size() && choice.args[selected - 1] == p.slot)
+                        r.candidates.insert(name.substr(0, name.size() - 4));
+                }
+            }
             require(transferred || dynamic.count(block.id), "allocation ownership not established");
             record = transferred ? frames.front().fn->records.count(p.slot) : members.count(block.id);
             if (name == "@free" && transferred) {
@@ -505,9 +520,16 @@ struct Machine {
         }
         return dst;
     }
-    Word call(const Function &fn, const std::vector<Word> &args) {
+    Word call(const Function &fn, const std::vector<Word> &args,
+              const std::vector<Id> &origins = {}) {
         require(args.size() == fn.params && frames.size() < 128, "call signature or depth limit");
         bool root = frames.empty();
+        if (!root && args.size() == 2 && args[1] > 32) {
+            if (auto folded = memoryRecurrence(fn)) {
+                ++r.result.summaries;
+                return call(*folded, args, origins);
+            }
+        }
         if (root && fn.params && fn.slots.at(fn.params - 1).name == "$alloc_fail")
             failures = args.back();
         auto &cache = r.s.cache;
@@ -541,6 +563,11 @@ struct Machine {
         for (Id i = 0; i < args.size(); ++i)
             write(frame.cells[i], args[i]);
         frames.push_back(std::move(frame));
+        for (Id j = 0; j < origins.size(); ++j)
+            if (origins[j] != none)
+                nullSource[frames.back().cells.at(j).id] = origins[j];
+        const bool tailSafe = !root && key.empty() &&
+            std::none_of(fn.code.begin(), fn.code.end(), [](const Inst &i) { return i.op == Op::address; });
         Id pc = fn.entry;
         for (;;) {
             auto &f = frames.back();
@@ -560,7 +587,11 @@ struct Machine {
                 if (root && (r.goal.effect != Effect::none
                                  ? (op.op == Op::ret && after && effectHolds())
                                  : (r.goal.pc == pc && r.goal.after == after &&
-                                    holds(r.goal.test, frames.back().cells.at(r.goal.test.slot))))) {
+                                    holds(r.goal.test, frames.back().cells.at(r.goal.test.slot)) &&
+                                    std::all_of(r.conditions.begin(), r.conditions.end(),
+                                                [&](const Predicate &test) {
+                                                    return holds(test, frames.back().cells.at(test.slot));
+                                                })))) {
                     if (r.request.trace_count &&
                         (trace.size() != r.request.trace_count ||
                          !std::equal(trace.begin(), trace.end(), r.request.trace)))
@@ -570,7 +601,34 @@ struct Machine {
             };
             hit(false);
             auto get = [&](Id id) { return read(f.cells.at(id)); };
-            auto put = [&](Word x) { write(f.cells.at(op.dst), x); };
+            auto origin = [&](Id id) {
+                auto it = nullSource.find(f.cells.at(id).id);
+                return it == nullSource.end() ? none : it->second;
+            };
+            auto put = [&](Word x) {
+                auto &cell = f.cells.at(op.dst);
+                if (cell.type->pointer) {
+                    Id source = none;
+                    if (!x && op.op == Op::choose)
+                        source = op.a;
+                    else if (!x && (op.op == Op::copy || op.op == Op::view))
+                        source = origin(op.a);
+                    else if (!x && op.op == Op::load) {
+                        auto &src = deref(pointers.at(get(op.a)));
+                        auto it = nullSource.find(src.id);
+                        if (it != nullSource.end())
+                            source = it->second;
+                    }
+                    if (source != none)
+                        nullSource[cell.id] = source;
+                    else
+                        nullSource.erase(cell.id);
+                }
+                write(cell, x);
+            };
+            if ((op.op == Op::load || op.op == Op::store || op.op == Op::field ||
+                 op.op == Op::offset) && !get(op.a))
+                r.missing = origin(op.a);
             Id next = op.next == none ? pc + 1 : op.next;
             switch (op.op) {
             case Op::nop:
@@ -709,12 +767,13 @@ struct Machine {
             case Op::indirect: {
                 auto name = op.op == Op::call ? op.name : pointers.at(get(op.a)).function;
                 if (op.op == Op::indirect && name.rfind("@callback-zero:", 0) == 0) {
-                    require(name.substr(0, name.rfind('#')) == op.name && op.dst != none &&
-                                !fn.slots.at(op.dst).pointer && !fn.slots.at(op.dst).fp,
+                    require(name.substr(0, name.rfind('#')) == op.name &&
+                                (op.dst == none || (!fn.slots.at(op.dst).pointer && !fn.slots.at(op.dst).fp)),
                             "callback input signature mismatch");
                     for (auto id : op.args)
                         (void)get(id);
-                    put(0);
+                    if (op.dst != none)
+                        put(0);
                     break;
                 }
                 if (op.op == Op::indirect)
@@ -781,6 +840,21 @@ struct Machine {
                     std::vector<Word> actual;
                     for (auto id : op.args)
                         actual.push_back(get(id));
+                    if (name.rfind("@observer:", 0) == 0) {
+                        require(op.dst == none, "invalid observer");
+                        break;
+                    }
+                    if (name.rfind("@table:", 0) == 0) {
+                        auto &token = constants[name];
+                        if (!token) {
+                            token = storage({"", 64, false, Id(actual.size()), true}, true);
+                            auto &table = deref(pointers.at(token));
+                            table.elements = std::move(actual);
+                            readonly.insert(table.id);
+                        }
+                        put(token);
+                        break;
+                    }
                     auto val = builtin(name, actual);
                     if (op.dst != none)
                         put(val);
@@ -813,7 +887,29 @@ struct Machine {
                                     "indirect return type mismatch");
                         }
                 }
-                auto value = call(it->second, actual);
+                std::vector<Id> sources;
+                for (auto id : op.args)
+                    sources.push_back(origin(id));
+                if (tailSafe && &it->second == &fn && actual.size() == fn.params &&
+                    next < fn.code.size() && fn.code[next].op == Op::ret && fn.code[next].a == op.dst) {
+                    // No local address can escape. Capture all inputs before
+                    // retiring the old private cells, preserving caller storage.
+                    for (auto &cell : f.cells) {
+                        nullSource.erase(cell.id);
+                        cell.id = ++serial;
+                        cell.live = true;
+                        std::fill(cell.defined.begin(), cell.defined.end(), 0);
+                    }
+                    for (Id j = 0; j < fn.params; ++j) {
+                        write(f.cells[j], actual[j]);
+                        if (sources[j] != none)
+                            nullSource[f.cells[j].id] = sources[j];
+                    }
+                    ++r.result.summaries;
+                    pc = fn.entry;
+                    continue;
+                }
+                auto value = call(it->second, actual, sources);
                 if (op.dst != none)
                     write(frames.back().cells.at(op.dst), value);
                 break;
@@ -845,6 +941,7 @@ bool replay(Run &r, const std::vector<Word> &args, Word slice) {
     Timer timer{r.result.replay_us};
     r.timeout();
     ++r.result.cases;
+    r.missing = none;
     Machine m(r);
     if (slice)
         m.stopAt = r.result.steps + slice;

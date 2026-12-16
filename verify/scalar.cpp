@@ -23,7 +23,8 @@ struct Local {
         ok(xair_sym_binary(c, op, uint16_t(bits), a, b, &e));
         return e;
     }
-    Answer solve(const Function &f, const Goal &g, unsigned ms) {
+    Answer solve(const Function &f, const Goal &g, unsigned ms,
+                 const std::vector<Predicate> &conditions) {
         xair_block_id entry{};
         require(xair_module_create(&m) == XAIR_OK && xair_block_create(m, "source", &entry) == XAIR_OK &&
                     xair_set_return(m, entry, nullptr, 0) == XAIR_OK,
@@ -118,16 +119,20 @@ struct Local {
                 return {};
             pc = i.next == none ? pc + 1 : i.next;
         }
-        auto &slot = f.slots.at(g.test.slot);
-        auto a = get(g.test.slot), b = constant(slot.bits, g.test.value);
-        auto cmp = g.test.cmp;
-        if (cmp == Cmp::gt || cmp == Cmp::ge)
-            std::swap(a, b);
-        auto op = cmp == Cmp::eq                       ? XAIR_OP_EQ
-                  : cmp == Cmp::ne                     ? XAIR_OP_NE
-                  : (cmp == Cmp::lt || cmp == Cmp::gt) ? (slot.sign ? XAIR_OP_SLT : XAIR_OP_ULT)
-                                                       : (slot.sign ? XAIR_OP_SLE : XAIR_OP_ULE);
-        auto extra = binary(op, 1, a, b);
+        auto compare = [&](const Predicate &test) {
+            auto &slot = f.slots.at(test.slot);
+            auto a = get(test.slot), b = constant(slot.bits, test.value);
+            auto cmp = test.cmp;
+            if (cmp == Cmp::gt || cmp == Cmp::ge)
+                std::swap(a, b);
+            auto op = cmp == Cmp::eq ? XAIR_OP_EQ : cmp == Cmp::ne ? XAIR_OP_NE
+                      : (cmp == Cmp::lt || cmp == Cmp::gt) ? (slot.sign ? XAIR_OP_SLT : XAIR_OP_ULT)
+                                                           : (slot.sign ? XAIR_OP_SLE : XAIR_OP_ULE);
+            return binary(op, 1, a, b);
+        };
+        auto extra = compare(g.test);
+        for (auto &test : conditions)
+            extra = binary(XAIR_OP_AND, 1, extra, compare(test));
         xair_sym_sat sat;
         std::vector<Word> lo(f.params), hi(f.params);
         ok(xair_sym_check_full(s, extra, &sat, args.data(), args.size(), lo.data(), hi.data()));
@@ -139,7 +144,7 @@ struct Local {
     }
 };
 } // namespace
-Answer scalar(const Function &f, const Goal &g, unsigned ms) {
+Answer scalar(const Function &f, const Goal &g, unsigned ms, const std::vector<Predicate> &conditions) {
     for (auto &s : f.slots)
         if (s.fp)
             return {};
@@ -153,7 +158,7 @@ Answer scalar(const Function &f, const Goal &g, unsigned ms) {
         if (slot.pointer || slot.count != 1)
             return {};
     try {
-        return Local().solve(f, g, ms);
+        return Local().solve(f, g, ms, conditions);
     } catch (const std::exception &) {
         return {};
     }

@@ -174,6 +174,10 @@ struct Checker {
                 transfer(i.alt);
             if (goal.pc == pc && (!goal.after || goal.test.slot != def))
                 s.insert(goal.test.slot);
+            if (goal.pc == pc)
+                for (auto &test : goal.conjunction)
+                    if (!goal.after || test.slot != def)
+                        s.insert(test.slot);
             if (i.op != Op::begin && i.op != Op::end) {
                 // A write through an expired destination must be checked
                 // even if the stored value itself is never used.
@@ -568,7 +572,13 @@ struct Checker {
         expr hit = c.bool_val(false);
         auto check = [&] {
             expr x = state.at(goal.test.slot);
-            expr stop = !initialized(x) || compare(raw(x), goal.test);
+            expr defined = initialized(x), matches = compare(raw(x), goal.test);
+            for (auto &test : goal.conjunction) {
+                auto other = state.at(test.slot);
+                defined = defined && initialized(other);
+                matches = matches && compare(raw(other), test);
+            }
+            expr stop = !defined || matches;
             hit = hit || (path && stop);
             path = path && !stop;
         };

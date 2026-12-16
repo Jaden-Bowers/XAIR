@@ -219,8 +219,9 @@ struct Expand {
                 if (added) {
                     auto words = constantWords(src);
                     check(out.slots.size() < 4096 && words.size() <= 1024);
-                    out.slots.push_back({"", unsigned(src.imm), false, Id(words.size()), false, false,
-                                         out.slots.at(i.dst).type});
+                    auto type = out.slots.at(i.dst).type;
+                    out.slots.push_back({"", unsigned(src.imm), false, Id(words.size()), false,
+                                         type == "float" || type == "double", type});
                 }
                 i.op = Op::address;
                 i.a = it->second;
@@ -258,7 +259,9 @@ struct Expand {
                     continue;
                 }
                 Function reduced;
-                if (auto relation = recurrence(original)) {
+                if (auto folded = memoryRecurrence(original)) {
+                    reduced = std::move(*folded);
+                } else if (auto relation = recurrence(original)) {
                     reduced = relation->lower(original.slots[0]);
                 } else if (!original.code.empty() && !original.slots.empty() &&
                            std::none_of(
@@ -407,7 +410,16 @@ Answer horn_program(const Program &program, const Function &f, const Goal &goal,
                     if (impossible())
                         continue;
                     auto &r = g.inputs.at(choice.selector);
-                    check(r.lo < r.hi && r.hi <= 16);
+                    check(r.lo < r.hi && r.hi <= 255);
+                    if (!choice.nullOnly && r.hi - r.lo >= 8) {
+                        auto left = g;
+                        auto mid = r.lo + (r.hi - r.lo) / 2;
+                        left.inputs[choice.selector].hi = mid;
+                        r.lo = mid + 1;
+                        pending.push_back({std::move(g), path});
+                        pending.push_back({std::move(left), std::move(path)});
+                        continue;
+                    }
                     if (choice.nullOnly || (!r.lo && r.hi > 1 && r.hi <= 8)) {
                         check(!r.lo);
                         auto nullCase = g;

@@ -4,7 +4,18 @@ This optional C++17 library accepts a fixed problem from a client and checks can
 
 ## Verification strategy
 
-See the [recursive heap benchmark](heap-recursion.md) for the latest results, the [nested helper benchmark](nested-coverage.md) for the preceding run and [heap and return coverage](prefix-coverage.md) for the original single-file and linked controls.
+See the [candidate-state benchmark](domains.md) for the latest results, the [recursive heap benchmark](heap-recursion.md) for the preceding run and [heap and return coverage](prefix-coverage.md) for the original single-file and linked controls.
+
+### Joint candidate states
+
+Rebuild C clients and zero-initialize requests. The public request and result layouts changed. Supply up to 256 additional predicates in `xv_request.conditions` and set `condition_count`. Each predicate must resolve to the same instruction as the primary target. All share the same before/after phase and must hold on the same visit. This interface accepts comparisons to constant values. It does not combine different visits, memory-effect queries or arbitrary expressions.
+
+```sh
+build/verify/xair_check verify/tests/domains.c pair_sum '$return' '$result' eq 7 \
+  --and '$return' a eq 3 --and '$return' b eq 4
+```
+
+The scalar solver and Horn relations use compatible scalar conditions together. Additional pointer conditions are checked during replay. An exclusion of the primary predicate alone also excludes the conjunction. Cache entries include each condition. The result field `ownership_candidates` lists input aliases observed at attempted ownership transfers in unresolved queries. Confirm the caller contract before using `--owned`. A matching pointer alone cannot establish ownership.
 
 ### How verification uses summaries
 
@@ -14,7 +25,9 @@ An acyclic memory helper may call another summarized helper, including a void fu
 
 The [tail-call transform](tail.hpp) combines supported groups of directly or mutually recursive integer helpers into a loop below the queried frame. Each internal call must directly return its callee's result. Actual arguments are captured before resetting the destination frame. The solver checks the resulting loop without an unrolling cutoff. An exclusion concerns reaching the requested state. It does not prove termination. Recursive heap effects and arbitrary non-tail recursion remain outside this transform.
 
-Direct recursive calls use the original pointer signature below the heap entry and share its storage. The solver expands up to three simultaneous frames per recursive pointer helper. It leaves deeper paths open unless the caller constraints rule them out. Recursive bodies containing indirect calls or unsupported instructions fall back to replay and entry-only reasoning. A replay can go deeper within the machine's call and step budgets. General inductive summaries for recursive heap effects remain open.
+Direct recursive calls use the original pointer signature below the heap entry and share its storage. The [memory recurrence matcher](recurrence.hpp) recognizes a restricted unsigned update. A helper with a zero-count exit, one self call on the same pointer with count decremented by one, and one constant addition or subtraction through that pointer can combine the updates modulo the word width. This preserves the zero-count path without touching storage. The summary is used below the entry, so it preserves the observable outer instruction numbers.
+
+For other pointer helpers the solver expands up to three simultaneous frames per recursive helper. It leaves deeper paths open unless the caller constraints rule them out. Recursive bodies containing indirect calls or unsupported instructions fall back to replay and entry-only reasoning. Replay can go deeper within the machine's step and storage budgets. General inductive summaries for recursive heap effects remain open.
 
 For small non-null object sets the verifier can guard each scalar access by its selector. Other cases retain explicit partitions. Replay can try one live link or one live root independently, respecting caller ranges. Unsigned strided intervals narrow array choices. A worklist with widening proposes scalar loop bounds, which must pass induction checks. Within one heap query, contradictory sets of SMT assertions may be reused after a separate solver recheck. An incomplete set of partitions cannot establish exclusion.
 
@@ -85,7 +98,11 @@ The importer preserves ordinary string literals and up to 4,096 elements of a co
 
 Use `--initial-globals` only when integer globals and static locals start at their constant initializer or static zero state. Each execution shares one cell or array per declaration across calls. A later execution starts fresh. Writes can contribute to `$written` and `$changed`. Prior invocations, thread-local storage and arbitrary external state are outside this contract.
 
-For a C function called with arbitrary prior state, `--global-inputs` exposes supported mutable integer globals as additional witness values. An explicit `--state=NAME=BITS` binding takes precedence. Replay shares the cells across calls. A positive result can depend on a state that program startup never creates. Inspect the listing for state inputs and callback choices. A nonzero selector for an `@callback-zero` input supplies a matching integer-returning callback that returns zero without modifying storage.
+For a C function called with arbitrary prior state, `--global-inputs` exposes supported mutable integer globals as additional witness values. An explicit `--state=NAME=BITS` binding takes precedence. Replay shares the cells across calls. A positive result can depend on a state that program startup never creates. Inspect the listing for state inputs and callback choices. A nonzero selector for an `@callback-zero` input supplies a matching callback that returns zero or void without modifying storage. This is one concrete callback choice. It cannot establish exclusion for all callbacks.
+
+The source flag `--observer=NAME` is a caller-specified contract for an unresolved void function. Replay evaluates the arguments and assumes the call returns normally without changing modeled state. Use this only when the application guarantees those semantics. The contract affects snapshot identity and is disabled by default.
+
+Replay supports floating-point constant arrays and immutable tables of up to 256 character-string literals or nulls. C++ support includes scalar list initialization, default argument expressions, local references to supported scalar objects and C++17 right-before-left assignment ordering within the supported subset.
 
 For example, use `xair_graph lift main.c project.xvi --partial --allocators --unit=helpers.c --global-inputs`. Repeat `--unit` for additional definitions compiled with the same flags. Only the primary file supplies benchmark entries. With `xair_check`, use `--file helpers.c` for additional source files.
 
@@ -131,7 +148,7 @@ g=build/verify/xair_graph
 ```
 
 - `--partial` is an opt-in source import flag. Pass it in `xv_config.flags` or when lifting the snapshot. A failed statement ends the affected path at an unsupported instruction. A different path may still yield a replayed witness. Strict import remains the default. Always inspect the listing for the chosen mode before saving query locations.
-- `--heap N --buffer K` provides N objects per supported type with K scalar elements per scalar object. C callers set `heap_objects` and `buffer_elements`. K defaults to one and may be 1 through 64. Use the listing for names such as `p[1][2]`, element two of object one. The heap supports up to 512 input words. Bounds and pool sizes are part of the proof scope.
+- `--heap N --buffer K` provides 1 through 255 objects per type and 1 through 64 elements per scalar object. The 512-input budget still applies. C callers set `heap_objects` and `buffer_elements`. Use the listing for names such as `p[1][2]`, element two of object one. Larger selector intervals split in halves on demand. Replay can propose finite chains and trace a failed null access back to an input selector. It respects supplied ranges. Eligible direct tail calls below the entry reuse private frames when no local address can escape. The step and storage budgets still apply.
 - For a pointer-valued slot, `eq 0` and `ne 0` check nullness. A nonzero comparison value names a backing object from the listing's `choose` line. It tests storage identity, including offsets into the same array. These IDs are local to the session layout. Input selectors are separate, numbered 0 through N within each type. Pointer ordering queries are rejected.
 - Partial heap mode can represent opaque pointers for null and identity tests. If a void parameter is directly recovered as a single modeled type, the listing's ABI line records the chosen backing type. Ambiguous handles remain opaque. Opaque contents are unavailable. A field has its own storage identity.
 - Integer switches support grouped cases, fallthrough, default, break and loop continue. Case ranges, nested case labels inside other statements and unscoped switch declarations remain unsupported. Symbolic memory branches use guarded paths with at most 64 branch decisions per path and 4,096 total partition visits. Repeated memory regions and unresolved paths can yield unknown.

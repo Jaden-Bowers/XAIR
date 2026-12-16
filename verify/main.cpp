@@ -32,7 +32,7 @@ int run(int argc, char **argv) {
             "[--input NAME LO HI] "
             "[--witness "
             "VALUE] [--pc INDEX] "
-            "[--invariant LOCATION SLOT CMP VALUE] [--file PATH] [--flag ARG] [--cache DIRECTORY] "
+            "[--and LOCATION SLOT CMP VALUE] [--invariant LOCATION SLOT CMP VALUE] [--file PATH] [--flag ARG] [--cache DIRECTORY] "
             "[--timeout MS] [--steps N] [--cases N] [--replay] [--repeat N] [--isolate]");
     xv_config cfg{};
     cfg.entry = argv[2];
@@ -42,7 +42,7 @@ int run(int argc, char **argv) {
     std::vector<xv_alias> aliases;
     std::vector<uint64_t> witness;
     std::vector<uint32_t> trace;
-    std::vector<xv_predicate> props;
+    std::vector<xv_predicate> props, conditions;
     unsigned repeat = 1;
     int i = 3;
     auto arg = [&]() {
@@ -79,8 +79,8 @@ int run(int argc, char **argv) {
             cfg.graph_json = 1;
         else if (opt == "--heap") {
             cfg.heap_objects = small();
-            if (!cfg.heap_objects || cfg.heap_objects > 16)
-                throw std::runtime_error("heap size must be 1..16");
+            if (!cfg.heap_objects || cfg.heap_objects > 255)
+                throw std::runtime_error("heap size must be 1..255");
         } else if (opt == "--objects")
             cfg.distinct_objects = 1;
         else if (opt == "--alias") {
@@ -91,7 +91,7 @@ int run(int argc, char **argv) {
         else if (opt == "--allocators" || opt == "--allocator-contracts" ||
                  opt == "--initial-globals" || opt == "--typed-buffers" ||
                  opt == "--global-inputs" || opt.rfind("--callback=", 0) == 0 ||
-                 opt.rfind("--state=", 0) == 0)
+                 opt.rfind("--observer=", 0) == 0 || opt.rfind("--state=", 0) == 0)
             flags.push_back(argv[i - 1]);
         else if (opt == "--owned")
             cfg.owned_parameter = arg();
@@ -111,6 +111,8 @@ int run(int argc, char **argv) {
             witness.push_back(integer(arg()));
         else if (opt == "--pc")
             trace.push_back(small());
+        else if (opt == "--and")
+            conditions.push_back(pred());
         else if (opt == "--invariant")
             props.push_back(pred());
         else if (opt == "--steps")
@@ -141,6 +143,8 @@ int run(int argc, char **argv) {
     q.ranges = ranges.data();
     q.range_count = ranges.size();
     q.invariants = props.data();
+    q.conditions = conditions.data();
+    q.condition_count = conditions.size();
     q.invariant_count = props.size();
     char err[1024]{};
     std::unique_ptr<xair_verify_session, decltype(&xair_verify_close)> session(
@@ -163,6 +167,8 @@ int run(int argc, char **argv) {
                   << " steps=" << r.steps << " cases=" << r.cases << " cache_hits=" << r.cache_hits
                   << " summaries=" << r.summaries << " solver_us=" << r.solver_us
                   << " replay_us=" << r.replay_us << " us=" << r.elapsed_us << "\n";
+        if (r.ownership_candidates && *r.ownership_candidates)
+            std::cout << "ownership candidates " << r.ownership_candidates << "\n";
         if (r.verdict == XV_REACHABLE) {
             std::cout << "inputs";
             for (size_t k = 0; k < r.witness_count; ++k)

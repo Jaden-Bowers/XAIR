@@ -137,6 +137,7 @@ struct Goal {
     Predicate test;
     std::vector<Range> inputs;
     Effect effect = Effect::none;
+    std::vector<Predicate> conjunction{};
 };
 struct Invariant {
     Id pc;

@@ -2,6 +2,76 @@
 #include "engine.hpp"
 #include <optional>
 namespace xv {
+// A self call on (p,n-1) and a single unsigned update of *p commute.
+// The only observable effects are the final bits and whether a store
+// occurred. Preserve the n==0 edge, including a potentially null p.
+inline std::optional<Function> memoryRecurrence(const Function &f) {
+    if (f.name.empty() || f.params != 2 || f.entry || f.code.size() < 8 || f.code.size() > 14 ||
+        f.slots.size() < 2 || !f.slots[0].pointer || f.slots[0].count != 1)
+        return {};
+    const auto bits = f.slots[1].bits;
+    auto word = [&](Id id) {
+        if (id >= f.slots.size())
+            return false;
+        auto &s = f.slots[id];
+        return !s.pointer && !s.fp && !s.sign && s.count == 1 && s.bits == bits;
+    };
+    const auto &head = f.code.front(), &exit = f.code.back();
+    if (!word(1) || (bits != 32 && bits != 64) || head.op != Op::branch ||
+        head.a != 1 || head.alt != f.code.size() - 1 || exit.op != Op::ret || exit.a != none)
+        return {};
+    std::vector<Id> steps;
+    std::vector<bool> defined(f.slots.size());
+    for (Id pc = 0; pc + 1 < f.code.size(); ++pc) {
+        auto &op = f.code[pc];
+        if (op.next != none && op.next != pc + 1)
+            return {};
+        if (op.dst != none) {
+            if (op.dst < 2 || op.dst >= f.slots.size() || defined[op.dst])
+                return {};
+            defined[op.dst] = true;
+        }
+        if (pc && op.op != Op::nop)
+            steps.push_back(pc);
+    }
+    if (steps.size() != 7 && steps.size() != 8)
+        return {};
+    auto at = [&](size_t k) -> const Inst & { return f.code[steps[k]]; };
+    size_t dec = at(0).op == Op::constant && at(1).op == Op::load ? 4 : 0;
+    size_t update = dec ? 0 : steps.size() - 4;
+    auto &one = at(dec);
+    if (one.op != Op::constant || one.imm != 1 || one.dst == none)
+        return {};
+    Id amount = one.dst;
+    if (steps.size() == 8) {
+        auto &cast = at(++dec);
+        auto &src = f.slots[amount];
+        if (cast.op != Op::cast || cast.a != amount || src.pointer || src.fp ||
+            src.count != 1 || src.bits < 2 || src.bits > 64)
+            return {};
+        amount = cast.dst;
+    }
+    auto &sub = at(dec + 1), &call = at(dec + 2);
+    if (!word(amount) || sub.op != Op::sub || sub.a != 1 || sub.b != amount || !word(sub.dst) ||
+        call.op != Op::call || call.name != f.name || call.dst != none ||
+        call.args != std::vector<Id>{0, sub.dst})
+        return {};
+    auto &delta = at(update), &load = at(update + 1), &op = at(update + 2), &store = at(update + 3);
+    if (delta.op != Op::constant || !word(delta.dst) || load.op != Op::load || load.a != 0 ||
+        !word(load.dst) || (op.op != Op::add && op.op != Op::sub) || op.a != load.dst ||
+        op.b != delta.dst || !word(op.dst) || store.op != Op::store || store.a != 0 ||
+        store.b != op.dst)
+        return {};
+    Function folded = f;
+    folded.code[steps[dec + 2]] = Inst{};
+    auto &scale = folded.code.emplace_back();
+    scale.op = Op::mul;
+    scale.dst = scale.a = delta.dst;
+    scale.b = 1;
+    scale.next = steps[update] + 1;
+    folded.code[steps[update]].next = Id(folded.code.size() - 1);
+    return folded;
+}
 struct Linear {
     Word base, step;
     unsigned bits;

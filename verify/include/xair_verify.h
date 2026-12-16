@@ -36,7 +36,7 @@ typedef struct {
                                and initially null pointer fields */
     const xv_alias *aliases; /* optional exceptions to distinct_objects */
     size_t alias_count;
-    unsigned heap_objects;    /* 1..16 objects per input type, 0 disables symbolic input heap */
+    unsigned heap_objects;    /* 1..255 per type within the input budget, 0 disables input heap */
     unsigned buffer_elements; /* scalar elements per heap object, zero selects one */
     const char
         *owned_parameter; /* optional heap parameter transferring ownership of its selected root */
@@ -54,6 +54,8 @@ typedef struct {
     size_t invariant_count;
     unsigned timeout_ms, max_steps, max_cases; /* zero selects defaults */
     int replay_only;                           /* disable automatic theorem solvers */
+    const xv_predicate *conditions; /* conjunction with target at the same location and phase */
+    size_t condition_count;
 } xv_request;
 typedef struct {
     xv_verdict verdict;
@@ -66,6 +68,7 @@ typedef struct {
     size_t trace_count;
     uint64_t steps, cases, cache_hits, summaries, elapsed_us, ir_bytes, functions;
     uint64_t solver_us, replay_us;
+    const char *ownership_candidates; /* observed input aliases, never an implicit transfer */
 } xv_result;
 /* A session owns one immutable source snapshot. Use one thread per session.
  * On failure open returns NULL and writes a diagnostic if space is supplied. */

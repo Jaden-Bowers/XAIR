@@ -288,12 +288,19 @@ void Run::check() {
     require(!q.invariant_count || (q.invariants && q.invariant_count <= 256), "invalid invariants");
     bool effect = str(q.target.location) == "$exit";
     auto pc = effect ? f.entry : location(f, q.target.location);
+    require(!q.condition_count || (!effect && q.conditions && q.condition_count <= 256),
+            "invalid conjunction");
+    for (size_t i = 0; i < q.condition_count; ++i) {
+        auto &condition = q.conditions[i];
+        require(location(f, condition.location) == pc, "conditions must share the target location");
+        conditions.push_back(predicate(f, pc, condition));
+    }
     bool summary = s.program.abi.find(":return-summary") != std::string::npos;
     if (summary && str(q.target.location) == "$return")
         require(s.program.abi.find(":unique-return") != std::string::npos,
                 "return summary requires an explicit return site");
     if (summary)
-        require(!effect && !q.witness && !q.witness_count && !q.invariant_count && !q.trace_count &&
+        require(!effect && conditions.empty() && !q.witness && !q.witness_count && !q.invariant_count && !q.trace_count &&
                     !q.range_count && !q.replay_only && str(q.target.slot) == "$result",
                 "only a return expression is available");
     if (effect) {
@@ -324,6 +331,9 @@ void Run::check() {
                                       : Effect::written};
     } else
         goal = {pc, q.after != 0, predicate(f, pc, q.target), {}};
+    for (auto &test : conditions)
+        if (!f.slots.at(test.slot).pointer)
+            goal.conjunction.push_back(test);
     std::vector<Word> args;
     for (Id i = 0; i < f.params; ++i) {
         auto &v = f.slots[i];
@@ -356,6 +366,8 @@ void Run::check() {
         args.push_back(a.lo);
         problem << ' ' << a.lo << ' ' << a.hi;
     }
+    for (auto &p : conditions)
+        problem << " and " << p.slot << ' ' << int(p.cmp) << ' ' << p.value;
     auto key = problem.str();
     auto accept = [&](std::string reason) {
         result.verdict = XV_REACHABLE;
@@ -609,6 +621,54 @@ void Run::check() {
         for (auto &i : f.code)
             if (i.op == Op::choose)
                 selectors.push_back(i.a);
+        // Construct terminating chains from recursive field layouts.
+        // These are input proposals only. Replay verifies every step,
+        // including any update of a link or alias in the caller.
+        if (selectors.size() > 2 && limit >= 48 && !f.records.empty()) {
+            std::map<Id, const Inst *> bySlot;
+            for (const auto &op : f.code)
+                if (op.op == Op::choose)
+                    bySlot[op.dst] = &op;
+            unsigned attempts = 0;
+            for (const auto &root : f.code) {
+                if (root.op != Op::choose || root.args.size() < 2 ||
+                    f.slots.at(root.a).name.find('[') != std::string::npos ||
+                    !f.records.count(root.args.front()))
+                    continue;
+                for (auto &[key, field] : f.records.at(root.args.front())) {
+                    if (!bySlot.count(field) || bySlot.at(field)->args != root.args)
+                        continue;
+                    for (Word length : {goal.test.value, Word(root.args.size()), Word(2)}) {
+                        if (attempts >= 8 || length < 2 || length > root.args.size())
+                            continue;
+                        auto probe = args;
+                        auto select = [&](Id id, Word value) {
+                            auto &r = goal.inputs.at(id);
+                            if (value < r.lo || value > r.hi)
+                                return false;
+                            probe[id] = value;
+                            return true;
+                        };
+                        bool ok = select(root.a, 1);
+                        for (size_t j = 0; ok && j < length; ++j) {
+                            auto owner = f.records.find(root.args[j]);
+                            if (owner == f.records.end() || !owner->second.count(key)) {
+                                ok = false;
+                                break;
+                            }
+                            auto link = bySlot.find(owner->second.at(key));
+                            ok = link != bySlot.end() && link->second->args == root.args &&
+                                 select(link->second->a, j + 1 == length ? 0 : j + 2);
+                        }
+                        if (ok) {
+                            ++attempts;
+                            if (explore(probe, "replayed finite object chain"))
+                                return;
+                        }
+                    }
+                }
+            }
+        }
         // Raw integer probes near zero produce subnormals, not 1.0.
         // Try ordinary denominators and zero numerators before asking
         // the solver to bit-blast floating-point division.
@@ -814,6 +874,25 @@ void Run::check() {
                     return;
             }
         }
+        // Follow the provenance of a failed null read back to its input.
+        // Each retry starts from scratch. Never alter a fixed-null input.
+        if (!selectors.empty() && limit >= 32) {
+            for (Word fill : {0u, 1u}) {
+                auto probe = args;
+                for (const auto &range : goal.inputs)
+                    probe[range.slot] = std::clamp(fill, range.lo, range.hi);
+                for (Id id : selectors)
+                    probe[id] = goal.inputs.at(id).lo;
+                for (unsigned depth = 0; depth < 12 && limit > 16; ++depth) {
+                    if (explore(probe, "replayed demand-driven nonnull inputs"))
+                        return;
+                    Id id = missing;
+                    if (id == none || probe.at(id) || !goal.inputs.at(id).hi)
+                        break;
+                    probe[id] = std::min<Word>(goal.inputs.at(id).hi, depth + 1);
+                }
+            }
+        }
         for (auto &probe : deferred) {
             if (!limit)
                 break;
@@ -962,7 +1041,7 @@ void Run::check() {
             SolverSlot lease;
             Timer timer{result.solver_us};
             if (!effect)
-                ans = scalar(f, goal, timeout());
+                ans = scalar(f, goal, timeout(), conditions);
             if (ans.kind == Answer::unknown && (cyclic || !small)) {
                 // Leave bounded time for replay and the concrete fallback.
                 auto available = timeout();
@@ -1124,6 +1203,7 @@ extern "C" xv_result xair_verify_check(xair_verify_session *handle, const xv_req
     s.witness.clear();
     s.trace.clear();
     s.reason.clear();
+    s.owners.clear();
     s.proof.clear();
     xv::Run run{s, *req, {}};
     try {
@@ -1137,10 +1217,23 @@ extern "C" xv_result xair_verify_check(xair_verify_session *handle, const xv_req
     } catch (...) {
         run.result.verdict = XV_UNKNOWN;
     }
+    if (run.result.verdict == XV_UNKNOWN && !run.candidates.empty()) {
+        try {
+            std::set<std::string> ordered(run.candidates.begin(), run.candidates.end());
+            for (auto &name : ordered) {
+                if (!s.owners.empty())
+                    s.owners += ", ";
+                s.owners += name;
+            }
+        } catch (...) {
+            s.owners.clear();
+        }
+    }
     auto &v = run.result;
     v.elapsed_us =
         std::chrono::duration_cast<std::chrono::microseconds>(xv::Clock::now() - run.start).count();
     v.reason = s.reason.c_str();
+    v.ownership_candidates = s.owners.c_str();
     v.proof = s.proof.c_str();
     v.scope = s.cache.scope.c_str();
     v.witness = s.witness.data();

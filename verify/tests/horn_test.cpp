@@ -4,6 +4,7 @@
 #include "../fixpoint.hpp"
 #include "../summary.hpp"
 #include "../memory.hpp"
+#include "../recurrence.hpp"
 
 #include <cassert>
 #include <iostream>
@@ -79,6 +80,29 @@ void integration() {
     target.inputs[0] = {0, 127, 127};
     assert(horn_program(program, caller, target, 5000).kind != Answer::excluded);
 }
+void heap_fold() {
+    Function fn;
+    fn.name = "add";
+    fn.params = 2;
+    fn.slots.resize(7, {"", 32});
+    fn.slots[0] = {"p", 64, false, 1, true};
+    fn.code = {op(Op::branch, none, 1), op(Op::constant, 2, none, none, 5),
+               op(Op::load, 3, 0), op(Op::sub, 4, 3, 2), op(Op::store, none, 0, 4),
+               op(Op::constant, 5, none, none, 1), op(Op::sub, 6, 1, 5), op(Op::call),
+               op(Op::ret)};
+    fn.code[0].alt = 8;
+    fn.code[7].name = fn.name;
+    fn.code[7].args = {0, 6};
+    assert(memoryRecurrence(fn));
+    fn.code[7].args[1] = 1;
+    assert(!memoryRecurrence(fn));
+    fn.code[7].args[1] = 6;
+    fn.code[5].imm = 2;
+    assert(!memoryRecurrence(fn));
+    fn.code[5].imm = 1;
+    fn.slots[3].sign = true;
+    assert(!memoryRecurrence(fn));
+}
 void recursive_heap_frontier() {
     Program p;
     Slot ptr{"", 64, false, 1, true};
@@ -99,6 +123,9 @@ void recursive_heap_frontier() {
     root.code = {op(Op::address, 2, 1), call, op(Op::ret, none, 1)};
     Goal g{2, false, {1, Cmp::eq, 42}, {{0, 1, 2}}};
     expect(horn_program(p, root, g, 5000), Answer::possible);
+    g.conjunction.push_back({0, Cmp::eq, 0});
+    expect(horn_program(p, root, g, 5000), Answer::excluded);
+    g.conjunction.clear();
     g.test.value = 43;
     expect(horn_program(p, root, g, 5000), Answer::excluded);
     g.inputs[0].hi = 4;
@@ -375,6 +402,7 @@ void call_frames() {
 } // namespace
 
 int main() {
+    heap_fold();
     recursive_heap_frontier();
     nested_memory();
     branch_domain();

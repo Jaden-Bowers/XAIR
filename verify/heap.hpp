@@ -1,5 +1,6 @@
 #pragma once
 #include "engine.hpp"
+#include <set>
 namespace xv {
 // Materialize a finite family of typed objects. Selectors are immutable
 // input words. A selector of zero denotes null. A positive selector names
@@ -7,7 +8,7 @@ namespace xv {
 inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, Id owner = none) {
     require(extent && extent <= 64, "buffer extent must be 1..64");
     bool partial = p.abi.find(":partial") != std::string::npos;
-    require(count && count <= 16, "heap size must be 1..16 per type");
+    require(count && count <= 255, "heap size must be 1..255 per type");
     require(f.params <= f.slots.size(), "invalid heap parameter count");
     if (std::none_of(f.slots.begin(), f.slots.begin() + f.params, [](auto &s) { return s.pointer; }))
         return;
@@ -54,14 +55,42 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
             bool recovered = false;
             if (partial && (s.type == "void" || byteInput)) {
                 std::string target;
-                for (auto &op : f.code)
-                    if (op.op == Op::view && op.a == j) {
-                        if (!target.empty() && target != op.name) {
-                            target.clear();
-                            break;
-                        }
-                        target = op.name;
+                // Collect candidate views across pointer copies and direct
+                // argument forwarding. Conflicting views stay opaque.
+                std::set<std::pair<const Function *, Id>> visited;
+                std::deque<std::pair<const Function *, Id>> queue{{&f, j}};
+                bool conflict = false;
+                size_t scanned = 0;
+                while (!queue.empty() && !conflict) {
+                    auto [body, id] = queue.front();
+                    queue.pop_front();
+                    if (!visited.emplace(body, id).second)
+                        continue;
+                    if ((scanned += body->code.size()) > 65536) {
+                        conflict = true;
+                        break;
                     }
+                    for (const auto &op : body->code) {
+                        if (op.op == Op::view && op.a == id) {
+                            if (!target.empty() && target != op.name) {
+                                conflict = true;
+                                break;
+                            }
+                            target = op.name;
+                        }
+                        if (op.op == Op::copy && op.a == id && op.dst != none &&
+                            body->slots.at(op.dst).pointer)
+                            queue.emplace_back(body, op.dst);
+                        if (op.op != Op::call || !p.functions.count(op.name))
+                            continue;
+                        auto &callee = p.functions.at(op.name);
+                        for (Id k = 0; k < op.args.size() && k < callee.params; ++k)
+                            if (op.args[k] == id && callee.slots.at(k).pointer)
+                                queue.emplace_back(&callee, k);
+                    }
+                }
+                if (conflict)
+                    target.clear();
                 if (!target.empty() && models.count(target) &&
                     (!byteInput ||
                      (models.at(target).count("") && models.at(target).at("").bits >= 8))) {

@@ -141,6 +141,7 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             emit(Op::constant, flag, none, none, 1);
             target = emit(Op::ret);
             goal.test = {flag, Cmp::eq, 1};
+            goal.conjunction.clear();
             goal.after = false;
             goal.effect = Effect::none;
             break;
@@ -173,9 +174,9 @@ inline void specialize_memory(Function &f, Goal &goal, const std::map<Id, bool> 
             auto &p = points.at(i.dst);
             p = {};
             if (!i.name.empty() && range.hi) {
-                // Callable identities are replay-only. Do not reinterpret
-                // them as ordinary storage or reject an unused input.
-                p.object = none;
+                // Split off the null partition on first use. Callable
+                // identities may be null-tested but never used as storage.
+                p.selector = i.a;
             } else if (range.lo != range.hi) {
                 p.selector = i.a;
                 if (range.lo && range.hi - range.lo < 8 && i.name.empty()) {

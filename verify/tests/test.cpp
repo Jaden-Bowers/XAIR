@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
     xv_request q{};
     auto open = [&](const char *name, bool persist = false, bool graph = false, fs::path source = {},
                     bool objects = false, unsigned heap = 0, unsigned buffer = 0, bool partial = false,
-                    const char *owned = nullptr, bool bindings = false) {
+                    const char *owned = nullptr, bool bindings = false, const char *observer = nullptr) {
         if (source.empty())
             source = dir / (graph ? "graph.json" : "sample.c");
         auto file = source.string();
@@ -53,6 +53,10 @@ int main(int argc, char **argv) {
             cfg.flag_count = bindings ? 5 : 1;
         }
         cfg.graph_json = graph;
+        if (observer) {
+            cfg.flags = &observer;
+            cfg.flag_count = 1;
+        }
         cfg.cache_dir = persist ? cache.c_str() : nullptr;
         char err[512]{};
         h.reset(xair_verify_open(&cfg, err, sizeof err));
@@ -71,6 +75,103 @@ int main(int argc, char **argv) {
         assert(r.verdict == verdict && r.proposal == status && r.functions && r.ir_bytes);
         return r;
     };
+    auto domains = dir / "domains.c";
+    {
+        const auto src = domains.string();
+        const char *file = src.c_str();
+        xv_config cfg{};
+        cfg.files = &file;
+        cfg.file_count = 1;
+        cfg.entry = "observe";
+        char error[512]{};
+        assert(!xair_verify_open(&cfg, error, sizeof error));
+        assert(std::string(error).find("log_event") != std::string::npos);
+    }
+    open("observe", false, false, domains, false, 0, 0, false, nullptr, false, "--observer=log_event");
+    uint64_t observed = 42;
+    q.witness = &observed;
+    q.witness_count = 1;
+    check(XV_REACHABLE, XV_ACCEPTED);
+    open("pair_sum", false, false, domains);
+    q.target.value = 7;
+    xv_predicate both[] = {{"$return", "a", XV_EQ, 3}, {"$return", "b", XV_EQ, 4}};
+    q.conditions = both;
+    q.condition_count = 2;
+    check(XV_REACHABLE);
+    both[1].value = 5;
+    check(XV_UNREACHABLE);
+    uint64_t pairInput[] = {3, 4};
+    q.witness = pairInput;
+    q.witness_count = 2;
+    q.replay_only = 1;
+    check(XV_UNKNOWN, XV_REJECTED);
+    both[1].location = "#0";
+    check(XV_UNKNOWN);
+    auto sample = [&](const char *name, uint64_t value, std::vector<uint64_t> args, unsigned heap,
+                      const fs::path &file, bool partial = false) {
+        open(name, false, false, file, false, heap, 0, partial);
+        q.witness = args.data();
+        q.witness_count = args.size();
+        q.target.value = value;
+        q.replay_only = 1;
+        check(XV_REACHABLE, XV_ACCEPTED);
+    };
+    sample("initialized", 42, {32}, 0, dir / "domains.cpp");
+    sample("fraction", 1, {1}, 0, domains);
+    sample("initial", 'g', {1}, 0, domains);
+    sample("forwarded", 42, {1, 42}, 1, domains, true);
+    sample("notify", 42, {42, 1}, 1, domains, true);
+    for (uint64_t n : {0u, 1u, 31u, 32u, 33u, 1000u, 0xffffffffu}) {
+        uint32_t expected = 11u;
+        if (n <= 1000)
+            for (unsigned i = 0; i < n; ++i)
+                expected += 3;
+        else
+            expected = 8;
+        sample("accumulated", expected, {1, n, 11}, 1, domains);
+    }
+    open("accumulated", false, false, domains, false, 1);
+    xv_range boundFold[] = {{"p.ref", 1, 1}, {"n", 1000, 1001}, {"p[1]", 11, 11}};
+    q.ranges = boundFold;
+    q.range_count = 3;
+    q.target.value = 3012;
+    assert(check(XV_UNREACHABLE).cases == 0);
+    q.target.value = 3011;
+    check(XV_REACHABLE);
+    open("release", false, false, domains, false, 1, 0, true);
+    q.target = {"$exit", "$changed", XV_EQ, 1};
+    uint64_t ownerInput = 1;
+    q.witness = &ownerInput;
+    q.witness_count = 1;
+    assert(std::string(check(XV_UNKNOWN, XV_INCOMPLETE).ownership_candidates) == "p");
+    open("chain", false, false, domains, false, 150);
+    std::vector<uint64_t> chain{1, 0};
+    for (unsigned i = 2; i <= 150; ++i)
+        chain.push_back(i);
+    chain.push_back(0);
+    q.target = {"#6", "$result", XV_EQ, 150};
+    q.witness = chain.data();
+    q.witness_count = chain.size();
+    q.replay_only = 1;
+    assert(check(XV_REACHABLE, XV_ACCEPTED).summaries >= 149);
+    q.replay_only = 0;
+    q.witness = nullptr;
+    q.witness_count = 0;
+    q.max_cases = 256;
+    check(XV_REACHABLE);
+    chain.back() = 1;
+    q.witness = chain.data();
+    q.witness_count = chain.size();
+    q.replay_only = 1;
+    q.max_steps = 5000;
+    check(XV_UNKNOWN, XV_INCOMPLETE);
+    open("nested_link", false, false, domains, false, 2);
+    xv_range forceNull{"p.ref", 0, 0};
+    q.ranges = &forceNull;
+    q.range_count = 1;
+    q.target.value = 1;
+    q.max_cases = 256;
+    check(XV_UNKNOWN);
     auto contracts = dir / "contracts.c";
     open("static_text", false, false, contracts);
     q.target.value = 0;

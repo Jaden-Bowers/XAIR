@@ -40,6 +40,7 @@ struct Units {
     bool typedBuffers = false;
     std::map<std::string, Word> states;
     std::map<std::string, std::string> callbacks;
+    std::set<std::string> observers;
     std::vector<std::unique_ptr<ASTUnit>> trees;
     std::string unitId(const ASTContext &ctx) const {
         for (size_t i = 0; i < trees.size(); ++i)
@@ -161,8 +162,9 @@ class Lower {
                 if (auto *proto = t->getPointeeType()->getAs<FunctionProtoType>()) {
                     auto result = proto->getReturnType();
                     if (!proto->isVariadic() && !proto->getNoReturnAttr() &&
-                        proto->getCallConv() == CC_C && result->isIntegerType() &&
-                        !result->isBitIntType() && ctx.getTypeSize(result) <= 64)
+                        proto->getCallConv() == CC_C &&
+                        (result->isVoidType() || (result->isIntegerType() &&
+                         !result->isBitIntType() && ctx.getTypeSize(result) <= 64)))
                         return {"",
                                 64,
                                 false,
@@ -473,13 +475,16 @@ class Lower {
         if (lhs->HasSideEffects(ctx) || lhs->getType().isConstQualified())
             reject("effectful or const destination");
         bool called = isa<CallExpr>(rhs->IgnoreParenImpCasts());
-        if (rhs->HasSideEffects(ctx) && !isa<DeclRefExpr>(lhs->IgnoreParens()) &&
+        bool rightFirst = ctx.getLangOpts().CPlusPlus17;
+        if (!rightFirst && rhs->HasSideEffects(ctx) && !isa<DeclRefExpr>(lhs->IgnoreParens()) &&
             !(called && stablePlace(lhs)))
             reject("unspecified assignment order");
+        Id v = rightFirst ? eval(rhs) : none;
         Place p = locate(lhs);
-        Id v = eval(e->getRHS());
+        if (!rightFirst)
+            v = eval(rhs);
         if (auto *ca = dyn_cast<CompoundAssignOperator>(e)) {
-            if (rhs->HasSideEffects(ctx) && !(called && stable(lhs)))
+            if (!rightFirst && rhs->HasSideEffects(ctx) && !(called && stable(lhs)))
                 reject("unsupported compound assignment");
             if (lhs->getType()->isPointerType()) {
                 if (e->getOpcode() != BO_AddAssign)
@@ -586,7 +591,7 @@ class Lower {
             reject("nonconstant array extent");
         auto n = a->getSize().getLimitedValue(4097);
         auto elem = scalar(a->getElementType());
-        if (!n || n > 4096 || elem.pointer || elem.bits < 8 || elem.fp)
+        if (!n || n > 4096 || elem.bits < 8)
             reject("unsupported constant array");
         auto slot = scalar(pointer);
         std::string key;
@@ -624,10 +629,35 @@ class Lower {
                 reject("nonconstant array");
             key = std::string(writable ? "@global:" : "@array:") + units.unitId(ctx) + "#" +
                   identity(owner->getLocation());
+            if (elem.pointer) {
+                auto *list = init ? dyn_cast<InitListExpr>(init->IgnoreParens()) : nullptr;
+                if (writable || !list || n > 256 ||
+                    !a->getElementType()->getPointeeType()->isCharType())
+                    reject("unsupported pointer table");
+                std::vector<Id> entries;
+                for (unsigned j = 0; j < n; ++j) {
+                    auto *v = j < list->getNumInits() ? list->getInit(j) : nullptr;
+                    if (!v || isa<ImplicitValueInitExpr>(v) ||
+                        v->isNullPointerConstant(ctx, Expr::NPC_NeverValueDependent))
+                        entries.push_back(result(elem, Op::constant));
+                    else if (auto *text = dyn_cast<clang::StringLiteral>(v->IgnoreParenImpCasts()))
+                        entries.push_back(dataAddress(text, a->getElementType()));
+                    else
+                        reject("nonliteral pointer table entry");
+                }
+                auto id = result(slot, Op::call);
+                f.code.back().name = "@table:" + key;
+                f.code.back().args = std::move(entries);
+                return id;
+            }
             for (unsigned j = 0; init && j < n; ++j) {
                 auto &item = j < val->getArrayInitializedElts() ? val->getArrayInitializedElt(j)
                                                                 : val->getArrayFiller();
-                if (!item.isInt())
+                if (elem.fp && item.isFloat()) {
+                    values[j] = item.getFloat().bitcastToAPInt().getZExtValue();
+                    continue;
+                }
+                if (!item.isInt() || elem.fp)
                     reject("noninteger array element");
                 values[j] = item.getInt().extOrTrunc(elem.bits).getZExtValue();
             }
@@ -679,6 +709,16 @@ class Lower {
             args.push_back(eval(arg));
         }
         Id dst = e->getType()->isVoidType() ? none : add(scalar(e->getType()));
+        if (direct && units.observers.count(direct->getQualifiedNameAsString())) {
+            if (dst != none || direct->isNoReturn() || direct->getDefinition() ||
+                units.definitions.count(direct->getQualifiedNameAsString()) ||
+                !direct->hasExternalFormalLinkage() || direct->hasAttr<ReturnsTwiceAttr>())
+                reject("observer requires unresolved returning void declaration");
+            auto &op = f.code.at(emit(Op::call));
+            op.name = "@observer:" + direct->getQualifiedNameAsString();
+            op.args = std::move(args);
+            return none;
+        }
         // Expand short fixed-size byte operations for the solver. Loading
         // every source byte before the first store preserves memmove overlap.
         if (direct && direct->getBuiltinID() && !direct->getDefinition() &&
@@ -932,6 +972,16 @@ class Lower {
     Id eval(const Expr *e, bool effects = false) {
         Depth limit(depth);
         e = e->IgnoreParens();
+        if (auto *arg = dyn_cast<CXXDefaultArgExpr>(e))
+            return eval(arg->getExpr(), effects);
+        if (isa<CXXScalarValueInitExpr, ImplicitValueInitExpr>(e))
+            return result(scalar(e->getType()), Op::constant);
+        if (auto *list = dyn_cast<InitListExpr>(e); list && e->getType()->isScalarType()) {
+            if (!list->getNumInits())
+                return result(scalar(e->getType()), Op::constant);
+            if (list->getNumInits() == 1)
+                return convert(eval(list->getInit(0), effects), scalar(e->getType()));
+        }
         if (auto *c = dyn_cast<CastExpr>(e))
             return castValue(c, effects);
         if (auto *literal = dyn_cast<FloatingLiteral>(e))
@@ -1216,7 +1266,7 @@ class Lower {
             reject("unsupported storage");
         // A local reference directly bound to an existing integer object
         // shares its slot and never owns an independent lifetime.
-        if (!parameter && t->isLValueReferenceType() && t->getPointeeType()->isIntegerType() &&
+        if (!parameter && t->isLValueReferenceType() && t->getPointeeType()->isScalarType() &&
             decl->hasInit()) {
             auto *ref = dyn_cast<DeclRefExpr>(decl->getInit()->IgnoreParens());
             if (!ref || !ctx.hasSameUnqualifiedType(ref->getType(), t->getPointeeType()))
@@ -1815,6 +1865,11 @@ static Units parse_units(const std::vector<std::string> &paths, const std::vecto
                                              reject("invalid external state");
                                          return true;
                                      }
+                                     if (s.rfind("--observer=", 0) == 0) {
+                                         if (s.size() == 11 || !units.observers.insert(s.substr(11)).second)
+                                             reject("invalid observer binding");
+                                         return true;
+                                     }
                                      if (s.rfind("--callback=", 0) != 0)
                                          return s == "--initial-globals";
                                      auto sep = s.find('=', 11);
@@ -1882,6 +1937,8 @@ static Program lower_entry(Units &units, const std::string &entry) {
         p.abi += ":state(" + symbol + "=" + std::to_string(value) + ")";
     for (auto &[symbol, target] : units.callbacks)
         p.abi += ":callback(" + symbol + "=" + target + ")";
+    for (auto &symbol : units.observers)
+        p.abi += ":observer(" + symbol + ")";
     units.request(units.unique(entry));
     std::map<std::string, const FunctionDecl *> lowered;
     size_t inst = 0;

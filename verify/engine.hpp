@@ -70,7 +70,7 @@ struct Session {
     std::map<std::string, Answer> exclusions;
     std::deque<std::string> recent;
     size_t bytes = 0;
-    std::string listing, reason, proof;
+    std::string listing, reason, proof, owners;
     std::vector<Word> witness;
     std::vector<Id> trace;
     Session(Program p, const xv_config &config);
@@ -79,6 +79,9 @@ struct Run {
     Session &s;
     const xv_request &request;
     Goal goal;
+    std::vector<Predicate> conditions{};
+    std::unordered_set<std::string> candidates{};
+    Id missing = none;
     xv_result result{};
     Clock::time_point start = Clock::now();
     unsigned timeout() const {
@@ -92,7 +95,8 @@ struct Run {
 };
 struct ProbeLimit : std::exception {};
 bool replay(Run &, const std::vector<Word> &, Word slice = 0);
-Answer scalar(const Function &, const Goal &, unsigned timeout_ms);
+Answer scalar(const Function &, const Goal &, unsigned timeout_ms,
+              const std::vector<Predicate> &conditions = {});
 std::string digest(const std::string &);
 } // namespace xv
 struct xair_verify_session {
