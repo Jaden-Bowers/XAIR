@@ -130,13 +130,24 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
         }
     if (types.empty())
         return;
-    // A cast immediately following a field load provides a candidate
-    // backing type for a void pointer. Keep conflicting uses opaque.
+    // Walk backwards from checked views through pointer copies and direct
+    // argument forwarding. Record up to two distinct views per slot. Two
+    // already mean conflict, and stopping there bounds recursive call cycles.
     std::map<std::string, std::set<std::string>> fieldViews;
     std::map<std::pair<std::string, Id>, std::string> indexedTypes;
-    if (partial)
+    if (partial) {
+        using Node = std::pair<const Function *, Id>;
+        std::map<Node, std::vector<Node>> sources;
+        std::map<Node, std::string> loads;
+        std::map<Node, std::set<std::string>> seen;
+        std::deque<std::pair<Node, std::string>> views;
+        auto propagate = [&](Node slot, const std::string &type) {
+            auto &known = seen[slot];
+            if (known.size() < 2 && known.insert(type).second)
+                views.emplace_back(slot, type);
+        };
         for (const auto &[name, body] : p.functions) {
-            std::map<Id, std::string> addresses, loads;
+            std::map<Id, std::string> addresses;
             std::map<Id, Word> constants;
             for (const auto &op : body.code) {
                 if (op.op == Op::constant)
@@ -144,15 +155,33 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                 else if (op.op == Op::field)
                     addresses.emplace(op.dst, op.name);
                 else if (op.op == Op::offset && op.imm == 8 && addresses.count(op.a) &&
-                         constants.count(op.b) && constants.at(op.b) < 64)
+                         constants.count(op.b) && constants.at(op.b) < 128)
                     addresses.emplace(op.dst, addresses.at(op.a) + "[" +
                                               std::to_string(constants.at(op.b)) + "]");
-                else if (op.op == Op::load && addresses.count(op.a))
-                    loads.emplace(op.dst, addresses.at(op.a));
-                else if (op.op == Op::view && loads.count(op.a))
-                    fieldViews[loads.at(op.a)].insert(op.name);
+                else if (op.op == Op::load && addresses.count(op.a) && body.slots.at(op.dst).pointer)
+                    loads.emplace(Node{&body, op.dst}, addresses.at(op.a));
+                else if (op.op == Op::view)
+                    propagate({&body, op.a}, op.name);
+                else if (op.op == Op::copy && op.dst != none && body.slots.at(op.dst).pointer)
+                    sources[{&body, op.dst}].emplace_back(&body, op.a);
+                else if (op.op == Op::call && p.functions.count(op.name)) {
+                    const auto &callee = p.functions.at(op.name);
+                    for (Id k = 0; k < op.args.size() && k < callee.params; ++k)
+                        if (callee.slots.at(k).pointer)
+                            sources[{&callee, k}].emplace_back(&body, op.args[k]);
+                }
             }
         }
+        while (!views.empty()) {
+            auto [slot, type] = std::move(views.front());
+            views.pop_front();
+            if (auto src = loads.find(slot); src != loads.end())
+                fieldViews[src->second].insert(type);
+            if (auto prev = sources.find(slot); prev != sources.end())
+                for (auto from : prev->second)
+                    propagate(from, type);
+        }
+    }
     // Follow only accessed fields. Intern each type once, including cycles.
     for (size_t i = 0; i < work.size(); ++i) {
         auto &fields = models.at(work[i]);
@@ -225,10 +254,48 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
     // retain every object and field, packing independent nested links as
     // digits in base (count+1). Entry selectors remain separate for ranges
     // and ownership. Seven digits fit even at 255 objects per type.
-    size_t words = inputs.size() + trailing;
+    // Preserve the full extent of large inline character buffers. Only
+    // supply input bytes up to the requested buffer bound. The remaining
+    // bytes start undefined, so a missing terminator cannot be invented.
+    std::map<std::pair<std::string, std::string>, Id> fullSize;
+    if (partial)
+        for (auto &[type, prefix] : types)
+            for (auto &[key, field] : models.at(type))
+                if (!key.empty() && field.count > 128 && field.bits == 8 && !field.pointer &&
+                    (field.type == "char" || field.type == "unsigned char" || field.type == "signed char")) {
+                    fullSize[{type, key}] = field.count;
+                    field.count = extent;
+                }
+    if (!fullSize.empty())
+        p.abi += ":bounded-chars-v1";
+    size_t words = inputs.size() + trailing, links = 0;
     for (const auto &[type, prefix] : types)
-        for (const auto &[key, field] : models.at(type))
-            words += size_t(count) * (key.empty() ? extent : field.count);
+        for (const auto &[key, field] : models.at(type)) {
+            size_t n = size_t(count) * (key.empty() ? extent : field.count);
+            words += n;
+            if (field.pointer && field.type.rfind("@callback-zero:", 0) != 0)
+                links += n;
+        }
+    // A closure can reference thousands of numeric cells through cold
+    // helpers. In partial mode defer whole large fields only if even
+    // packing all data links cannot fit the input budget. A missing field
+    // stops replay and symbolic specialization on access. Never substitute
+    // zeros, shorten an array or omit the previously supported <=64 fields.
+    if (partial && words - links + (links + 6) / 7 > 512) {
+        for (const auto &[type, prefix] : types) {
+            auto &fields = models.at(type);
+            for (auto it = fields.begin(); it != fields.end();) {
+                const auto &field = it->second;
+                if (!it->first.empty() && !field.pointer && field.count > 64 &&
+                    words - links + (links + 6) / 7 > 512) {
+                    p.abi += ":deferred-array(" + it->first + ")";
+                    words -= size_t(count) * field.count;
+                    it = fields.erase(it);
+                } else
+                    ++it;
+            }
+        }
+    }
     const bool compact = words > 512;
     Id group = none;
     Word factor = 1;
@@ -288,7 +355,7 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                         require(types.count(s.type), "missing heap pool for " + s.type);
                         obj.links[key] = pending.size();
                         link(s, s.type);
-                    } else if (s.count > 1) {
+                    } else if (s.count > 1 || fullSize.count({obj.type, key})) {
                         auto name = s.name;
                         auto length = s.count;
                         s.count = 1;
@@ -380,8 +447,11 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
         if (!obj.elements.empty()) {
             root = array(obj.elements);
         } else if (root == none) {
-            for (auto &[key, elements] : obj.arrays)
+            for (auto &[key, elements] : obj.arrays) {
                 obj.members[key] = array(elements);
+                if (auto it = fullSize.find({obj.type, key}); it != fullSize.end())
+                    f.slots.at(obj.members.at(key)).count = it->second;
+            }
             root = f.slots.size();
             f.slots.push_back({"$" + obj.name, 8, false, 1, false, false, obj.type});
             for (auto &[key, index] : obj.links)

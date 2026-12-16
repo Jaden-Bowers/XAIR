@@ -197,6 +197,9 @@ void test_partition(const std::filesystem::path &);
 void test_nullable(const std::filesystem::path &);
 void test_control_paths(const std::filesystem::path &);
 void test_packed(const std::filesystem::path &);
+void test_aggregate86(const std::filesystem::path &);
+void test_heap86(const std::filesystem::path &);
+void test_search86(const std::filesystem::path &);
 static void test_state(const std::string &path, bool indexed) {
     const char *file = path.c_str();
     const char *flags[] = {"--partial", "--global-inputs"};
@@ -315,6 +318,9 @@ int main(int argc, char **argv) {
     test_nullable(fs::path(argv[1]).parent_path());
     test_control_paths(fs::path(argv[1]).parent_path());
     test_packed(fs::path(argv[1]).parent_path());
+    test_aggregate86(fs::path(argv[1]).parent_path());
+    test_heap86(fs::path(argv[1]).parent_path());
+    test_search86(fs::path(argv[1]).parent_path());
     auto states = (fs::path(argv[1]).parent_path() / "state_cells.c").string();
     auto stateIndex = (dir / "states.xvi").string();
     test_state(states, false);

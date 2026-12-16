@@ -1,0 +1,40 @@
+#include "xair_verify.hpp"
+#include <cassert>
+#include <filesystem>
+
+void test_heap86(const std::filesystem::path &sourceDir) {
+    auto path = (sourceDir / "heap86.c").string();
+    const char *file = path.c_str();
+    const char *flag = "--partial";
+    xv_config cfg{};
+    cfg.files = &file;
+    cfg.file_count = 1;
+    cfg.flags = &flag;
+    cfg.flag_count = 1;
+    cfg.heap_objects = 1;
+    cfg.entry = "forwarded_field";
+    xair::verify::Session session(cfg);
+    assert(session.listing().find(":field-view(") != std::string::npos);
+    xv_request q{};
+    q.target = {"$exit", "$changed", XV_EQ, 1};
+    auto result = session.check(q);
+    assert(result.verdict == XV_REACHABLE);
+    q.replay_only = 1;
+    q.witness = result.witness.data();
+    q.witness_count = result.witness.size();
+    assert(session.check(q).proposal == XV_ACCEPTED);
+    cfg.entry = "conflicting_field";
+    xair::verify::Session conflict(cfg);
+    assert(conflict.listing().find(":field-view(") == std::string::npos);
+    cfg.entry = "large_fields";
+    xair::verify::Session large(cfg);
+    assert(large.listing().find(":deferred-array(") != std::string::npos);
+    std::vector<uint64_t> args(3 + 3 * 128);
+    args[0] = 1;
+    q.witness = args.data();
+    q.witness_count = args.size();
+    assert(large.check(q).proposal == XV_ACCEPTED);
+    args[1] = 1;
+    auto incomplete = large.check(q);
+    assert(incomplete.proposal == XV_INCOMPLETE && incomplete.verdict == XV_UNKNOWN);
+}

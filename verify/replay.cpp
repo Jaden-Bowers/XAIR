@@ -38,6 +38,8 @@ struct Machine {
     std::map<std::string, Word> constants;
     std::map<Word, std::string> globalOwners;
     std::unordered_set<Word> readonly, literals, dynamic, opaque;
+    // Only enabled for a checked, read-only helper evaluated twice.
+    std::pair<Word, Word> distinctLiterals{};
     std::map<Word, std::string> views;
     std::map<Word, std::map<std::string, Word>> members;
     std::unordered_set<Word> rawAccess;
@@ -56,9 +58,17 @@ struct Machine {
                          std::vector<Word>(size, initialized ? mask(backing.back().bits) : 0)});
         return ptr({0, serial, id, 0, {}});
     }
+    Word recordStorage(const std::string &name, const std::string &type) {
+        auto &token = constants[name];
+        if (!token) {
+            token = storage({"", 8, false, 1, false, false, type}, false);
+            opaque.insert(pointers.at(token).object);
+            globalOwners.emplace(pointers.at(token).object, name);
+        }
+        return token;
+    }
     Word stateStorage(const std::string &name, Slot type) {
         auto token = storage(type, true);
-        auto &cell = deref(pointers.at(token));
         auto &entry = r.s.fn;
         for (Id i = 0; i < type.count; ++i) {
             auto key = stateElement(name, type.count, i);
@@ -67,7 +77,18 @@ struct Machine {
                 ++j;
             require(j < entry.params, "missing global input");
             auto initial = read(frames.front().cells.at(j));
-            require(!type.pointer || !initial, "unbound nonnull global pointer");
+            if (type.pointer && initial && type.type.rfind("@callback-zero:", 0) == 0 &&
+                r.s.program.abi.find(":global-callback-zero-v1") != std::string::npos) {
+                // Same typed zero-returning function as heap selector 1.
+                // This is a concrete global input, never an external binding.
+                initial = ptr({0, 0, 0, 0, type.type + "#1"});
+            } else if (type.pointer && initial) {
+                auto link = r.s.program.stateLinks.find(key);
+                require(link != r.s.program.stateLinks.end(), "unbound nonnull global pointer");
+                initial = recordStorage(link->second.first, link->second.second);
+            }
+            // Creating a target can reallocate the frame's cells.
+            auto &cell = deref(pointers.at(token));
             cell.elements[i] = initial;
             if (r.guide) {
                 if (type.count == 1)
@@ -205,6 +226,9 @@ struct Machine {
         auto shift = unsigned(sub * 8);
         Word m = mask(type.bits) << shift;
         if (store) {
+            if (p.frame == 0 && watched.count(p.slot) && c.type->count > 128 &&
+                c.type->bits == 8 && r.goal.effect == Effect::changed)
+                require(c.defined[index] == mask(c.type->bits), "unknown initial caller byte");
             if (p.frame == 0 && watched.count(p.slot))
                 before.try_emplace(p.slot, c.elements);
             c.elements[index] = (c.elements[index] & ~m) | ((value << shift) & m);
@@ -307,9 +331,11 @@ struct Machine {
                 // A differing byte in the common range rules out equality.
                 auto &left = deref(p).elements;
                 auto &right = deref(q).elements;
+                auto pair = std::make_pair(std::min(p.object, q.object), std::max(p.object, q.object));
                 require(!p.offset && !q.offset &&
-                        !std::equal(left.begin(), left.begin() + std::min(left.size(), right.size()),
-                                    right.begin()), "unspecified literal pooling");
+                        (pair == distinctLiterals ||
+                         !std::equal(left.begin(), left.begin() + std::min(left.size(), right.size()),
+                                     right.begin())), "unspecified literal pooling");
             }
             if (x && y && p.object != q.object)
                 require(!p.offset && !q.offset &&
@@ -481,7 +507,10 @@ struct Machine {
         auto p = pointers.at(dst);
         auto capacity = [&](const Pointer &ptr) {
             auto &cell = deref(ptr);
-            require(!cell.type->pointer && !cell.type->fp && cell.type->bits % 8 == 0 &&
+            // Transfer object representations, never convert a floating
+            // value. Byte access checks each source byte's definedness.
+            require(!cell.type->pointer && (!cell.type->fp || transferContract(name)) &&
+                        cell.type->bits % 8 == 0 &&
                         !frames.at(ptr.frame).fn->records.count(ptr.slot),
                     "unsupported byte storage");
             Word size = stride(*cell.type) * cell.type->count;
@@ -903,8 +932,10 @@ struct Machine {
             }
             case Op::offset: {
                 auto p = pointers.at(get(op.a));
-                auto &c = deref(p);
                 auto b = number(get(op.b), *f.cells.at(op.b).type);
+                // Nested record arrays expose their first element only.
+                // Preserve its path through base + 0, never alias a sibling.
+                auto &c = deref(p, b == 0);
                 require(op.imm && op.imm <= UINT32_MAX, "invalid stride");
                 auto off = __int128(p.offset) + b * op.imm;
                 require(off >= 0 && off <= c.type->count * stride(*c.type), "invalid pointer offset");
@@ -965,9 +996,7 @@ struct Machine {
                             bool pointerInput = name.rfind("@pointer-state:", 0) == 0;
                             auto &type = fn.slots.at(op.dst).type;
                             if (name.rfind("@opaque:", 0) == 0) {
-                                token = storage({"", 8, false, 1, false, false, type}, false);
-                                opaque.insert(pointers.at(token).object);
-                                globalOwners.emplace(pointers.at(token).object, name);
+                                token = recordStorage(name, type);
                             } else {
                                 bool array = name.rfind("@array-state:", 0) == 0;
                                 token = stateStorage(name, {"", pointerInput ? 64u : unsigned(op.imm & 255),
@@ -1144,7 +1173,7 @@ struct Machine {
                     pc = fn.entry;
                     continue;
                 }
-                auto value = call(it->second, actual, sources);
+                auto value = checkedCall(it->second, actual, sources);
                 if (op.dst != none)
                     write(frames.back().cells.at(op.dst), value);
                 break;
@@ -1169,6 +1198,31 @@ struct Machine {
             hit(true);
             pc = next;
         }
+    }
+    // Some string comparisons test identity before walking the bytes. C
+    // permits equal literals to share storage. Verify both choices under
+    // the same step budget without exposing either choice to the caller.
+    Word checkedCall(const Function &fn, const std::vector<Word> &args,
+                     const std::vector<Id> &origins) {
+        if (args.size() != 2 || !fn.slots.at(0).pointer || !fn.slots.at(1).pointer ||
+            literals.size() < 2)
+            return call(fn, args, origins);
+        auto a = pointers.at(args[0]), b = pointers.at(args[1]);
+        if (a.object == b.object || a.offset || b.offset ||
+            !literals.count(a.object) || !literals.count(b.object) ||
+            deref(a).elements != deref(b).elements ||
+            std::any_of(fn.code.begin(), fn.code.end(), [&](const Inst &i) {
+                return i.op == Op::call || i.op == Op::indirect || i.op == Op::store ||
+                       i.op == Op::choose || i.op == Op::address || i.op == Op::field ||
+                       (i.op == Op::ret && (i.a == none || fn.slots.at(i.a).pointer));
+            }))
+            return call(fn, args, origins);
+        distinctLiterals = std::minmax(a.object, b.object);
+        auto separate = call(fn, args, origins);
+        distinctLiterals = {};
+        auto pooled = call(fn, {args[0], args[0]}, origins);
+        require(separate == pooled, "unspecified literal pooling");
+        return separate;
     }
 };
 } // namespace

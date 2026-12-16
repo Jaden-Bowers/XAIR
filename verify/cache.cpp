@@ -29,7 +29,7 @@ Cache::Cache(const Program &p, const char *directory) : dir(directory ? director
         hash.update(llvm::StringRef(std::to_string(s.size()) + ":"));
         hash.update(llvm::StringRef(s));
     };
-    put("xair-verify-11:sequential:twos-complement:signed-overflow-unknown:ieee-rne:byte-contract-"
+    put("xair-verify-12:sequential:twos-complement:signed-overflow-unknown:ieee-rne:byte-contract-"
         "2");
     put(p.abi);
     put(p.releaseProof);

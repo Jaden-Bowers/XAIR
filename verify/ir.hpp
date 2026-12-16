@@ -115,6 +115,8 @@ struct Program {
     std::string writeProof{};
     // Derived at session binding from all referenced global record layouts.
     std::map<std::string, std::map<std::string, Slot>> stateFields{};
+    // Session bindings derived from the source initializer annotations.
+    std::map<std::string, std::pair<std::string, std::string>> stateLinks{};
 };
 Program from_clang(const std::string &path, const std::string &entry,
                    const std::vector<std::string> &flags);

@@ -52,6 +52,7 @@ struct Units {
         reject("missing translation unit");
     }
     std::map<std::string, std::vector<const FunctionDecl *>> definitions;
+    std::map<std::string, std::vector<const VarDecl *>> externalArrays;
     std::map<std::string, const FunctionDecl *> pending;
     struct Tail {
         std::vector<std::pair<std::string, Slot>> arguments;
@@ -63,6 +64,11 @@ struct Units {
             if (auto *fd = dyn_cast<FunctionDecl>(d)) {
                 if (fd->doesThisDeclarationHaveABody() && !fd->isDependentContext())
                     definitions[fd->getQualifiedNameAsString()].push_back(fd);
+            } else if (auto *v = dyn_cast<VarDecl>(d)) {
+                if (!v->getASTContext().getLangOpts().CPlusPlus && v->isFileVarDecl() &&
+                    v->hasExternalFormalLinkage() && v->getType()->isArrayType() &&
+                    v->isThisDeclarationADefinition() != VarDecl::DeclarationOnly)
+                    externalArrays[v->getNameAsString()].push_back(v);
             } else if (auto *templ = dyn_cast<FunctionTemplateDecl>(d)) {
                 for (auto *fd : templ->specializations())
                     if (fd->doesThisDeclarationHaveABody() && !fd->isDependentContext())
@@ -257,7 +263,12 @@ static std::string effectProof(const Units &units, const FunctionDecl *entry, bo
                         "fabsf", "sqrt", "sqrtf", "pow", "powf", "exp", "log", "sin", "cos",
                         "atan2", "atan", "acos", "asin", "fmod", "log10", "cbrt", "tan", "hypot",
                         "__builtin_isnan", "__builtin_isinf_sign", "__builtin_expect",
-                        "__builtin_bswap16", "__builtin_bswap32", "__builtin_bswap64"};
+                        "__builtin_bswap16", "__builtin_bswap32", "__builtin_bswap64",
+                        "__builtin_inf", "__builtin_inff", "__builtin_nan", "__builtin_nanf",
+                        "__builtin_huge_val", "__builtin_huge_valf", "__builtin_clz",
+                        "__builtin_clzl", "__builtin_clzll", "__builtin_ctz", "__builtin_ctzl",
+                        "__builtin_ctzll", "__builtin_popcount", "__builtin_popcountl",
+                        "__builtin_popcountll"};
                     if (writes && (transferContract("@" + name) || name == "strcpy" ||
                                    name == "strcat" || name == "strncpy"))
                         return {};
@@ -297,6 +308,9 @@ class Lower {
     Function f;
     std::map<const ValueDecl *, Id> locals;
     std::map<const ValueDecl *, std::vector<Id>> matrices;
+    // A local C union with one full-width scalar and an integer array
+    // overlay shares one backing slot. Array access is read-only.
+    std::map<const ValueDecl *, Id> overlays;
     std::set<Id> objects;
     std::set<std::string> names;
     std::vector<Id> live;
@@ -455,6 +469,44 @@ class Lower {
             reject("addressed bool");
         return result({"", 64, false, 1, true}, Op::address, obj);
     }
+    // An initializer supplies a concrete non-null alternative, never a
+    // claim about the current value of mutable storage. Record only direct
+    // object addresses, not pointer arithmetic or computed initializers.
+    void recordLinks(const VarDecl *v) {
+        if (!units.partial || !v->hasInit() || !v->hasConstantInitialization())
+            return;
+        auto *record = recordOf(v->getType());
+        auto *list = dyn_cast<InitListExpr>(v->getInit());
+        if (!record || !list)
+            return;
+        for (auto *field : record->fields()) {
+            auto *a = ctx.getAsConstantArrayType(field->getType());
+            if (!a || !a->getElementType()->isPointerType() || field->getName().empty() ||
+                a->getElementType().hasQualifiers() || field->getFieldIndex() >= list->getNumInits())
+                continue;
+            auto *values = dyn_cast<InitListExpr>(list->getInit(field->getFieldIndex()));
+            auto count = a->getSize().getLimitedValue(129);
+            if (!values || count > 128)
+                continue;
+            for (unsigned j = 0; j < values->getNumInits() && j < count; ++j) {
+                auto *address = dyn_cast<UnaryOperator>(values->getInit(j)->IgnoreParenImpCasts());
+                if (!address || address->getOpcode() != UO_AddrOf)
+                    continue;
+                auto *ref = dyn_cast<DeclRefExpr>(address->getSubExpr()->IgnoreParens());
+                auto *target = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+                if (!target || !target->hasGlobalStorage() || target->isWeak() ||
+                    target->hasAttr<AliasAttr>() || target->hasAttr<AsmLabelAttr>() ||
+                    target->getTLSKind() != VarDecl::TLS_None || target->getType().hasQualifiers() ||
+                    !recordOf(target->getType()))
+                    continue;
+                auto key = "@pointer-state:@opaque:" + globalName(v) + "." + field->getNameAsString();
+                if (count != 1)
+                    key += "[" + std::to_string(j) + "]";
+                f.code[emit(Op::nop)].name = "@record-link:" + key + "|@opaque:" +
+                                             globalName(target) + "|" + storageType(target->getType());
+            }
+        }
+    }
     struct Place {
         Id object = none, ptr = none;
     };
@@ -468,6 +520,7 @@ class Lower {
                 !v->getType().isVolatileQualified() && !v->getType().isConstQualified() &&
                 !v->isWeak() && !v->hasAttr<AliasAttr>() && !v->hasAttr<AsmLabelAttr>() &&
                 v->getTLSKind() == VarDecl::TLS_None) {
+                recordLinks(v);
                 auto id = result(scalar(ctx.getPointerType(v->getType())), Op::call);
                 f.code.back().name = "@opaque:" + globalName(v);
                 return {none, id};
@@ -494,6 +547,10 @@ class Lower {
             return {local(r), none};
         }
         if (auto *m = dyn_cast<MemberExpr>(e)) {
+            if (auto *ref = dyn_cast<DeclRefExpr>(m->getBase()->IgnoreParens());
+                !m->isArrow() && ref && overlays.count(ref->getDecl()) &&
+                !m->getType()->isArrayType())
+                return {overlays.at(ref->getDecl()), none};
             std::string key, path;
             while (true) {
                 auto *field = dyn_cast<FieldDecl>(m->getMemberDecl());
@@ -539,7 +596,9 @@ class Lower {
                 // A missing field remains a checked access failure. Do not
                 // discard an entire helper when its early paths skip it.
                 auto supportedArray = [&] {
-                    if (!array || array->getSize().isZero() || array->getSize().getLimitedValue(65) > 64)
+                    unsigned limit = units.partial ? (array && array->getElementType()->isCharType()
+                                                     ? 4096 : 128) : 64;
+                    if (!array || array->getSize().isZero() || array->getSize().getLimitedValue(limit + 1) > limit)
                         return false;
                     auto elem = array->getElementType();
                     return (elem->isIntegerType() || elem->isRealFloatingType() || elem->isPointerType() ||
@@ -577,8 +636,11 @@ class Lower {
                                                          : base->getType()->getPointeeType()).getQuantity();
                 if (index)
                     owner = result({"", 64, false, 1, true}, Op::offset, owner, eval(index, true), size);
-                bool subrecord = t->isRecordType() && units.partial;
-                Id addr = result(subrecord ? scalar(ctx.getPointerType(t)) : Slot{"", 64, false, 1, true},
+                bool first = units.partial && !ctx.getLangOpts().CPlusPlus && array &&
+                             !array->getSize().isZero() && recordOf(array->getElementType());
+                bool subrecord = (t->isRecordType() && units.partial) || first;
+                auto object = first ? array->getElementType() : t;
+                Id addr = result(subrecord ? scalar(ctx.getPointerType(object)) : Slot{"", 64, false, 1, true},
                                  Op::field, owner);
                 f.code.back().name = subrecord ? "@sub:" + key : key;
                 f.code.back().imm = size;
@@ -971,17 +1033,47 @@ class Lower {
             predefined && predefined->getFunctionName() && !ctx.getLangOpts().CPlusPlus)
             expr = predefined->getFunctionName();
         auto *a = ctx.getAsConstantArrayType(expr->getType());
+        const VarDecl *linked = nullptr;
+        // An extern declaration can omit the bound. Use only a unique
+        // initialized definition of the same immutable C integer array.
+        // All source locations and APValues belong to the defining AST.
+        auto *ref = dyn_cast<DeclRefExpr>(expr);
+        auto *decl = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+        auto *array = ctx.getAsArrayType(expr->getType());
+        if (units.partial && !ctx.getLangOpts().CPlusPlus && decl && array &&
+            decl->hasExternalFormalLinkage() && !decl->hasInit() &&
+            (a || expr->getType()->isIncompleteArrayType()) &&
+            array->getElementType().isConstQualified() &&
+            array->getElementType()->isIntegerType() &&
+            !array->getElementType()->isEnumeralType()) {
+            auto found = units.externalArrays.find(decl->getNameAsString());
+            if (found != units.externalArrays.end()) {
+                if (found->second.size() != 1 || decl->hasAttr<AsmLabelAttr>())
+                    reject("ambiguous external array");
+                linked = found->second.front();
+                auto &ownerCtx = linked->getASTContext();
+                auto *definition = ownerCtx.getAsConstantArrayType(linked->getType());
+                if (!definition || !linked->hasInit() || linked->isWeak() ||
+                    linked->hasAttr<AliasAttr>() || linked->hasAttr<AsmLabelAttr>() ||
+                    linked->getTLSKind() != VarDecl::TLS_None ||
+                    definition->getElementType().getCanonicalType().getAsString() !=
+                        array->getElementType().getCanonicalType().getAsString() ||
+                    (a && a->getSize() != definition->getSize()))
+                    reject("incompatible external array");
+                a = definition;
+            }
+        }
         if (!a)
             reject("nonconstant array extent");
         auto n = a->getSize().getLimitedValue(4097);
-        auto elem = scalar(a->getElementType());
+        auto elem = scalar(array->getElementType());
         if (!n || n > 4096 || elem.bits < 8)
             reject("unsupported constant array");
         auto slot = scalar(pointer);
         std::string key;
         std::vector<Word> values(n);
         auto identity = [&](SourceLocation loc) {
-            auto &sm = ctx.getSourceManager();
+            auto &sm = (linked ? linked->getASTContext() : ctx).getSourceManager();
             return sm.getFilename(sm.getExpansionLoc(loc)).str() + "#" +
                    std::to_string(loc.getRawEncoding());
         };
@@ -992,8 +1084,7 @@ class Lower {
             for (unsigned j = 0; j < lit->getLength(); ++j)
                 values[j] = lit->getCodeUnit(j);
         } else {
-            auto *ref = dyn_cast<DeclRefExpr>(expr);
-            auto *v = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+            auto *v = decl;
             bool writable = !a->getElementType().isConstQualified();
             if (v && units.globalInputs && writable && v->hasGlobalStorage() &&
                 !v->isWeak() && !v->hasAttr<AliasAttr>() && !v->hasAttr<AsmLabelAttr>() &&
@@ -1008,7 +1099,7 @@ class Lower {
                 v->getTLSKind() != VarDecl::TLS_None)
                 reject("mutable or external array");
             const VarDecl *owner = nullptr;
-            auto *init = v->getAnyInitializer(owner);
+            auto *init = (linked ? linked : v)->getAnyInitializer(owner);
             if (!init && writable) {
                 owner = v->getActingDefinition();
                 if (!owner)
@@ -1019,7 +1110,7 @@ class Lower {
             auto *val = init ? owner->evaluateValue() : nullptr;
             if (init && (!val || !val->isArray() || val->getArraySize() != n))
                 reject("nonconstant array");
-            key = std::string(writable ? "@global:" : "@array:") + units.unitId(ctx) + "#" +
+            key = std::string(writable ? "@global:" : "@array:") + units.unitId(owner->getASTContext()) + "#" +
                   identity(owner->getLocation());
             if (elem.pointer) {
                 auto *list = init ? dyn_cast<InitListExpr>(init->IgnoreParens()) : nullptr;
@@ -1152,8 +1243,169 @@ class Lower {
             emit(Op::constant, pos, none, none, UINT32_MAX);
         return value;
     }
+    // A side-effect-free sibling may load a field before or after this call
+    // only if neither the value nor its lifetime can change in the call.
+    bool readOnlyArgument(const Expr *arg) {
+        if (!units.partial || ctx.getLangOpts().CPlusPlus)
+            return false;
+        auto *call = dyn_cast<CallExpr>(arg->IgnoreParenImpCasts());
+        auto *decl = call ? call->getDirectCallee() : nullptr;
+        // Builtins and allocator contracts can override linked source.
+        if (!decl || decl->getBuiltinID() ||
+            (units.allocators && decl->getNameAsString().rfind("_cms", 0) == 0) ||
+            call->getCallee()->HasSideEffects(ctx) ||
+            !isa<DeclRefExpr>(call->getCallee()->IgnoreParenImpCasts()) ||
+            std::any_of(call->arg_begin(), call->arg_end(),
+                        [&](const Expr *e) { return e->HasSideEffects(ctx); }))
+            return false;
+        auto *body = decl->getDefinition();
+        if (!body) {
+            auto found = units.definitions.find(decl->getQualifiedNameAsString());
+            if (found == units.definitions.end() || found->second.size() != 1)
+                return false;
+            body = found->second.front();
+            if (!decl->isExternallyVisible() || !body->isExternallyVisible() ||
+                signature(body) != signature(decl))
+                return false;
+        }
+        return !effectProof(units, body, true).empty() &&
+               !effectProof(units, body, false).empty();
+    }
+    // For memcpy(&local, &owner->part, sizeof(local)), preserve the bytes
+    // of each numeric array. Independent member copies require a layout
+    // with no padding, unions or pointers, and a distinct local destination.
+    bool copyArrayRecord(const CallExpr *e, Id dst, const std::vector<Id> &args) {
+        auto address = [&](unsigned i) -> const Expr * {
+            auto *a = dyn_cast<UnaryOperator>(e->getArg(i)->IgnoreParenImpCasts());
+            return a && a->getOpcode() == UO_AddrOf ? a->getSubExpr()->IgnoreParens() : nullptr;
+        };
+        auto *localRef = dyn_cast_or_null<DeclRefExpr>(address(0));
+        auto *part = dyn_cast_or_null<MemberExpr>(address(1));
+        if (!localRef || !part || !part->isArrow() || localRef->getType().hasQualifiers() ||
+            part->getType().isVolatileQualified() ||
+            !ctx.hasSameUnqualifiedType(localRef->getType(), part->getType()) ||
+            !e->getArg(2)->isIntegerConstantExpr(ctx))
+            return false;
+        auto *record = recordOf(localRef->getType());
+        auto *sub = dyn_cast<FieldDecl>(part->getMemberDecl());
+        if (!record || !sub || !locals.count(localRef->getDecl()))
+            return false;
+        auto total = ctx.getTypeSize(localRef->getType());
+        if (!total || total > 32768 || e->getArg(2)->EvaluateKnownConstInt(ctx).getLimitedValue() != total / 8)
+            return false;
+        uint64_t offset = 0;
+        for (auto *field : record->fields()) {
+            auto *a = ctx.getAsConstantArrayType(field->getType());
+            if (!a || ctx.getFieldOffset(field) != offset || a->getSize().getLimitedValue(129) > 128 ||
+                !a->getElementType()->isIntegerType() || a->getElementType().hasQualifiers())
+                return false;
+            offset += ctx.getTypeSize(field->getType());
+        }
+        if (offset != total)
+            return false;
+        auto root = local(localRef);
+        auto owner = storageType(part->getBase()->getType()->getPointeeType());
+        for (auto *field : record->fields()) {
+            auto key = fieldKey(field);
+            auto &members = f.records.at(root);
+            if (!members.count(key))
+                reject("unknown local member");
+            auto id = members.at(key);
+            auto layout = f.slots.at(id);
+            layout.name = "." + sub->getNameAsString() + "." + field->getNameAsString();
+            f.heap_types[owner][fieldKey(sub) + key] = layout;
+            auto from = result({"", 64, false, 1, true}, Op::field, args[1]);
+            f.code.back().name = key;
+            f.code.back().imm = total / 8;
+            auto to = reference(id);
+            auto n = result({"", 64}, Op::constant, none, none, ctx.getTypeSize(field->getType()) / 8);
+            result({"", 64, false, 1, true}, Op::call);
+            f.code.back().name = "@memcpy";
+            f.code.back().args = {to, from, n};
+        }
+        emit(Op::copy, dst, args[0]);
+        return true;
+    }
+    // Match the system header expansion of isdigit, including its actual
+    // mask. Do not model arbitrary table reads or locale-sensitive classes.
+    Id digitMask(const BinaryOperator *expr) {
+        if (!units.partial || ctx.getLangOpts().CPlusPlus || expr->getOpcode() != BO_And ||
+            !expr->getType()->isSpecificBuiltinType(BuiltinType::Int))
+            return none;
+        auto *lhs = dyn_cast<ArraySubscriptExpr>(expr->getLHS()->IgnoreParenImpCasts());
+        auto *rhs = dyn_cast<DeclRefExpr>(expr->getRHS()->IgnoreParenCasts());
+        if (!lhs || !rhs || !isa<EnumConstantDecl>(rhs->getDecl()) ||
+            rhs->getDecl()->getName() != "_ISdigit" ||
+            !ctx.getSourceManager().isInSystemHeader(rhs->getDecl()->getLocation()) ||
+            !ctx.getSourceManager().isInSystemHeader(ctx.getSourceManager().getSpellingLoc(expr->getOperatorLoc())) ||
+            !lhs->getIdx()->getType()->isSpecificBuiltinType(BuiltinType::Int) ||
+            !lhs->getType()->isSpecificBuiltinType(BuiltinType::UShort))
+            return none;
+        auto *base = dyn_cast<UnaryOperator>(lhs->getBase()->IgnoreParenImpCasts());
+        if (!base || base->getOpcode() != UO_Deref)
+            return none;
+        auto *call = dyn_cast<CallExpr>(base->getSubExpr()->IgnoreParenImpCasts());
+        auto *decl = call ? call->getDirectCallee() : nullptr;
+        if (!decl || call->getNumArgs() || decl->getName() != "__ctype_b_loc" ||
+            !ctx.getSourceManager().isInSystemHeader(decl->getLocation()) ||
+            decl->getDefinition() || units.definitions.count("__ctype_b_loc") ||
+            decl->isWeak() || decl->hasAttr<AsmLabelAttr>() || lhs->getIdx()->HasSideEffects(ctx))
+            return none;
+        auto type = scalar(expr->getType());
+        auto ch = eval(lhs->getIdx());
+        auto test = [&](Op op, int n) {
+            return result({"", 1}, op, ch, result(type, Op::constant, none, none, Word(n)));
+        };
+        auto valid = result({"", 1}, Op::band, test(Op::ge, -1), test(Op::le, 255));
+        auto branch = emit(Op::branch, none, valid);
+        f.code[branch].alt = pc();
+        f.code[emit(Op::unsupported)].name = "invalid character classification input";
+        f.code[branch].next = pc();
+        auto digit = result({"", 1}, Op::band, test(Op::ge, '0'), test(Op::le, '9'));
+        return result(type, Op::mul, convert(digit, type), eval(expr->getRHS()));
+    }
     Id invoke(const CallExpr *e, bool signOnly = false) {
         auto *direct = e->getDirectCallee();
+        if (units.partial && direct && direct->getBuiltinID() && !direct->getDefinition() &&
+            !direct->isWeak() && !direct->hasAttr<AsmLabelAttr>() &&
+            (direct->getNameAsString() == "toupper" || direct->getNameAsString() == "tolower") &&
+            !units.definitions.count(direct->getNameAsString()) && e->getNumArgs() == 1 &&
+            isa<DeclRefExpr>(e->getCallee()->IgnoreParenImpCasts()) &&
+            e->getType()->isSpecificBuiltinType(BuiltinType::Int) &&
+            e->getArg(0)->getType()->isSpecificBuiltinType(BuiltinType::Int)) {
+            // EOF and NUL have no case mapping. Leave other values open.
+            auto ch = eval(e->getArg(0));
+            auto type = scalar(e->getType());
+            auto eof = result(type, Op::constant, none, none, Word(-1));
+            auto valid = result({"", 1}, Op::bor, result({"", 1}, Op::eq, ch, eof),
+                                result({"", 1}, Op::lnot, ch));
+            auto branch = emit(Op::branch, none, valid);
+            f.code[branch].alt = pc();
+            f.code[emit(Op::unsupported)].name = "unmodeled locale case mapping";
+            f.code[branch].next = pc();
+            return ch;
+        }
+        // Keep the compiler's target bit pattern, including a literal NaN
+        // payload. Never evaluate a user function or a dynamic payload here.
+        if (direct && direct->getBuiltinID() && !direct->getDefinition() &&
+            !direct->isWeak() && !direct->hasAttr<AsmLabelAttr>() &&
+            e->getType()->isRealFloatingType() &&
+            isa<DeclRefExpr>(e->getCallee()->IgnoreParenImpCasts())) {
+            auto name = direct->getNameAsString();
+            if ((!e->getNumArgs() && (name == "__builtin_inf" || name == "__builtin_inff" ||
+                                      name == "__builtin_huge_val" || name == "__builtin_huge_valf")) ||
+                (e->getNumArgs() == 1 && (name == "__builtin_nan" || name == "__builtin_nanf") &&
+                 isa<clang::StringLiteral>(e->getArg(0)->IgnoreParenImpCasts()))) {
+                Expr::EvalResult folded;
+                if (e->EvaluateAsRValue(folded, ctx) && !folded.HasSideEffects &&
+                    !folded.HasUndefinedBehavior && folded.Val.isFloat()) {
+                    auto type = scalar(e->getType());
+                    auto bits = folded.Val.getFloat().bitcastToAPInt();
+                    if (type.fp && bits.getBitWidth() == type.bits)
+                        return result(type, Op::constant, none, none, bits.getZExtValue());
+                }
+            }
+        }
         if (direct && direct->getBuiltinID() && e->getNumArgs()) {
             auto name = direct->getNameAsString();
             if (((tail && name == "vsnprintf" && e->getNumArgs() == 4) ||
@@ -1216,18 +1468,45 @@ class Lower {
             }
         }
         Id target = direct || !model.empty() ? none : eval(e->getCallee());
+        auto independentArgument = [&](const Expr *other) {
+            if (stable(other))
+                return true;
+            if (!units.partial || ctx.getLangOpts().CPlusPlus || other->HasSideEffects(ctx))
+                return false;
+            if (other->isNullPointerConstant(ctx, Expr::NPC_NeverValueDependent))
+                return true;
+            // Taking the address of an automatic variable does not
+            // inspect its value, even if the nested call changes it.
+            auto *addr = dyn_cast<UnaryOperator>(other->IgnoreParenImpCasts());
+            if (!addr || addr->getOpcode() != UO_AddrOf)
+                return false;
+            auto *ref = dyn_cast<DeclRefExpr>(addr->getSubExpr()->IgnoreParens());
+            auto *var = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+            return var && var->hasLocalStorage();
+        };
         for (auto *arg : e->arguments()) {
             // In C the callee expression and even a single argument
             // may be evaluated in either order. The argument can replace
             // a callback in its slot before the indirect call consumes it.
             if ((!direct || e->getNumArgs() > 1) && arg->HasSideEffects(ctx) &&
-                !(direct && isa<CallExpr>(arg->IgnoreParenImpCasts()) &&
+                !(direct && (isa<CallExpr>(arg->IgnoreParenImpCasts()) ||
+                             (units.partial && !ctx.getLangOpts().CPlusPlus &&
+                              isa<MemberExpr>(arg->IgnoreParenImpCasts()))) &&
                   std::all_of(e->arg_begin(), e->arg_end(),
-                              [&](const Expr *other) { return other == arg || stable(other); })))
+                              [&](const Expr *other) { return other == arg || independentArgument(other); })) &&
+                !(direct && readOnlyArgument(arg) &&
+                  std::all_of(e->arg_begin(), e->arg_end(), [&](const Expr *other) {
+                      return other == arg || !other->HasSideEffects(ctx);
+                  })))
                 reject("unspecified argument order");
             args.push_back(eval(arg));
         }
         Id dst = e->getType()->isVoidType() ? none : add(scalar(e->getType()));
+        if (units.partial && !ctx.getLangOpts().CPlusPlus && direct && direct->getBuiltinID() &&
+            direct->getNameAsString() == "memcpy" && !direct->getDefinition() &&
+            direct->getDeclContext()->isTranslationUnit() && args.size() == 3 &&
+            copyArrayRecord(e, dst, args))
+            return dst;
         if (direct && direct->getBuiltinID() && args.size() == 1 && dst != none) {
             auto type = f.slots.at(dst);
             type.name.clear();
@@ -1383,6 +1662,103 @@ class Lower {
         }
         return dst;
     }
+    // A non-const local dispatch table retains its initial contents if
+    // this subscript read is its only use and its address cannot escape.
+    Id dispatchRead(const ArraySubscriptExpr *cell) {
+        auto *row = dyn_cast<ArraySubscriptExpr>(cell->getBase()->IgnoreParenImpCasts());
+        auto *ref = row ? dyn_cast<DeclRefExpr>(row->getBase()->IgnoreParenImpCasts()) : nullptr;
+        auto *v = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+        if (!v || !sourceFunction || !v->isStaticLocal() || v->hasAttrs() ||
+            v->getTLSKind() != VarDecl::TLS_None || !v->hasInit() ||
+            !v->hasConstantInitialization() || cell->HasSideEffects(ctx))
+            return none;
+        auto *outer = ctx.getAsConstantArrayType(v->getType());
+        auto *inner = outer ? ctx.getAsConstantArrayType(outer->getElementType()) : nullptr;
+        if (!inner || !inner->getElementType()->isFunctionPointerType() ||
+            inner->getElementType().isVolatileQualified() ||
+            !ctx.hasSameType(inner->getElementType(), cell->getType()))
+            return none;
+        auto rows = outer->getSize().getLimitedValue(257);
+        auto cols = inner->getSize().getLimitedValue(257);
+        auto *list = dyn_cast<InitListExpr>(v->getInit());
+        if (!list || !rows || !cols || rows * cols > 256 || list->getNumInits() != rows)
+            return none;
+        std::vector<const Stmt *> todo{sourceFunction->getBody()};
+        unsigned work = 0, uses = 0;
+        while (!todo.empty()) {
+            auto *s = todo.back();
+            todo.pop_back();
+            if (++work > 100000 || isa<AsmStmt, BlockExpr>(s))
+                return none;
+            if (auto *r = dyn_cast<DeclRefExpr>(s); r && r->getDecl() == v)
+                ++uses;
+            for (auto *child : s->children())
+                if (child)
+                    todo.push_back(child);
+        }
+        if (uses != 1)
+            return none;
+        auto x = convert(eval(row->getIdx()), {"", 64});
+        auto y = convert(eval(cell->getIdx()), {"", 64});
+        auto dst = add(scalar(cell->getType()));
+        auto test = [&](Id value, Word index) {
+            auto expected = result({"", 64}, Op::constant, none, none, index);
+            return emit(Op::branch, none, result({"", 1}, Op::eq, value, expected));
+        };
+        std::vector<Id> exits;
+        for (unsigned i = 0; i < rows; ++i) {
+            auto *entries = dyn_cast<InitListExpr>(list->getInit(i));
+            if (!entries || entries->getNumInits() != cols)
+                reject("unsupported dispatch initializer");
+            auto rowTest = test(x, i);
+            for (unsigned j = 0; j < cols; ++j) {
+                auto *entry = entries->getInit(j)->IgnoreParenImpCasts();
+                if (auto *addr = dyn_cast<UnaryOperator>(entry); addr && addr->getOpcode() == UO_AddrOf)
+                    entry = addr->getSubExpr()->IgnoreParens();
+                auto *fn = dyn_cast<DeclRefExpr>(entry);
+                auto *fd = fn ? dyn_cast<FunctionDecl>(fn->getDecl()) : nullptr;
+                if (!fd || !ctx.hasSameType(fd->getType(), cell->getType()->getPointeeType()))
+                    reject("unsupported dispatch function");
+                auto colTest = test(y, j);
+                f.code[emit(Op::function, dst)].name = units.request(fd);
+                exits.push_back(emit(Op::nop));
+                f.code[colTest].alt = pc();
+            }
+            f.code[emit(Op::unsupported)].name = "dispatch column outside array";
+            f.code[rowTest].alt = pc();
+        }
+        f.code[emit(Op::unsupported)].name = "dispatch row outside array";
+        for (auto id : exits)
+            f.code[id].next = pc();
+        return dst;
+    }
+    Id overlayRead(const ArraySubscriptExpr *sub) {
+        auto *field = dyn_cast<MemberExpr>(sub->getBase()->IgnoreParenImpCasts());
+        if (!field || field->isArrow())
+            return none;
+        auto *ref = dyn_cast<DeclRefExpr>(field->getBase()->IgnoreParens());
+        if (!ref || !overlays.count(ref->getDecl()))
+            return none;
+        auto *array = ctx.getAsConstantArrayType(field->getType());
+        if (!array || !sub->getIdx()->isIntegerConstantExpr(ctx))
+            reject("unsupported union subscript");
+        auto index = sub->getIdx()->EvaluateKnownConstInt(ctx);
+        if (index.isNegative() || index.getLimitedValue() >= array->getSize().getZExtValue())
+            reject("invalid union subscript");
+        // Assemble bytes in the little-endian order required by this importer.
+        auto base = reference(overlays.at(ref->getDecl()));
+        auto elem = scalar(sub->getType());
+        Slot word{"", 64};
+        auto literal = [&](Word n) { return result(word, Op::constant, none, none, n); };
+        Id out = literal(0);
+        for (unsigned lane = 0; lane < elem.bits / 8; ++lane) {
+            auto offset = index.getZExtValue() * (elem.bits / 8) + lane;
+            auto ptr = result({"", 64, false, 1, true}, Op::offset, base, literal(offset), 1);
+            auto byte = convert(result({"", 8}, Op::load, ptr), word);
+            out = result(word, Op::bor, out, result(word, Op::shl, byte, literal(lane * 8)));
+        }
+        return convert(out, elem);
+    }
     Id castValue(const CastExpr *c, bool effects, bool readView = false) {
         const Expr *e = c->getSubExpr();
         if (c->getType()->isVariablyModifiedType())
@@ -1409,6 +1785,12 @@ class Lower {
             if (!c->getType()->isPointerType() || !e->getType()->isPointerType())
                 reject("non-pointer bitcast");
             QualType target = c->getType()->getPointeeType(), source = e->getType()->getPointeeType();
+            if (units.partial && source->isVoidType() && target->isVoidType() &&
+                target.isAtLeastAsQualifiedAs(source, ctx)) {
+                scalar(e->getType());
+                scalar(c->getType());
+                return eval(e, effects);
+            }
             if (restrictedView && source->isCharType() && target->isCharType()) {
                 Id id = result(scalar(c->getType()), Op::view, eval(e, effects));
                 f.code.back().imm = 1;
@@ -1457,7 +1839,13 @@ class Lower {
                  (target->isSignedIntegerType() && source->isUnsignedIntegerType() &&
                   ctx.hasSameUnqualifiedType(ctx.getCorrespondingUnsignedType(target), source))))
                 return eval(e, effects);
-            if (units.partial && target->isCharType() && source->isRecordType()) {
+            // Object-to-character conversions also occur in address
+            // comparisons against a pointer member. Keep its original
+            // storage identity. Byte access to pointer tokens remains
+            // unsupported in both replay and memory specialization.
+            if (units.partial && target->isCharType() &&
+                (source->isRecordType() || (!ctx.getLangOpts().CPlusPlus &&
+                 (source->isPointerType() || source->isRealFloatingType())))) {
                 scalar(e->getType());
                 scalar(c->getType());
                 return eval(e, effects);
@@ -1493,7 +1881,15 @@ class Lower {
             }
             return convert(eval(e, effects), scalar(c->getType()));
         case CK_LValueToRValue:
+            if (!overlays.empty())
+                if (auto *sub = dyn_cast<ArraySubscriptExpr>(e->IgnoreParens()))
+                    if (auto id = overlayRead(sub); id != none)
+                        return id;
             if (e->getType()->isFunctionPointerType()) {
+                if (units.partial && !ctx.getLangOpts().CPlusPlus)
+                    if (auto *sub = dyn_cast<ArraySubscriptExpr>(e->IgnoreParens()))
+                        if (auto id = dispatchRead(sub); id != none)
+                            return id;
                 auto *ref = dyn_cast<DeclRefExpr>(e->IgnoreParens());
                 auto *v = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
                 if (v && v->hasExternalStorage() && v->getDeclContext()->isTranslationUnit() &&
@@ -1591,40 +1987,44 @@ class Lower {
                 return false;
         return true;
     }
-    void discard(const Expr *e, bool effects = true) {
+    void copyRecord(Id root, QualType target, const Expr *value) {
         // C struct snapshots into a local. Capture every scalar before the
         // first store so that exact self-aliasing is also well defined.
+        auto *src = dyn_cast<UnaryOperator>(value->IgnoreParenImpCasts());
+        auto *record = recordOf(target);
+        if (!record || !src || src->getOpcode() != UO_Deref ||
+            target.isVolatileQualified() || src->getType().isVolatileQualified() ||
+            !ctx.hasSameUnqualifiedType(target, src->getType()))
+            reject("unsupported record assignment");
+        if (!f.records.count(root))
+            reject("unsupported record assignment target");
+        auto base = eval(src->getSubExpr());
+        auto size = stride(src->getType());
+        std::vector<std::pair<Id, Id>> values;
+        for (auto *field : record->fields()) {
+            auto key = fieldKey(field);
+            auto member = scalar(field->getType());
+            member.name = "." + field->getNameAsString();
+            f.heap_types[storageType(src->getType())][key] = member;
+            auto address = result({"", 64, false, 1, true}, Op::field, base);
+            f.code.back().name = key;
+            f.code.back().imm = size;
+            if (!f.records.at(root).count(key))
+                reject("missing record assignment member");
+            member.name.clear();
+            values.emplace_back(f.records.at(root).at(key), result(member, Op::load, address));
+        }
+        for (auto [id, value] : values)
+            assign({id, none}, value);
+    }
+    void discard(const Expr *e, bool effects = true) {
         auto *copy = dyn_cast<BinaryOperator>(e->IgnoreParens());
         if (units.partial && effects && !ctx.getLangOpts().CPlusPlus && copy &&
             copy->getOpcode() == BO_Assign && copy->getType()->isRecordType()) {
             auto *dst = dyn_cast<DeclRefExpr>(copy->getLHS()->IgnoreParens());
-            auto *src = dyn_cast<UnaryOperator>(copy->getRHS()->IgnoreParenImpCasts());
-            auto *record = recordOf(copy->getType());
-            if (!record || !dst || !src || src->getOpcode() != UO_Deref ||
-                dst->getType().isVolatileQualified() || src->getType().isVolatileQualified() ||
-                !ctx.hasSameUnqualifiedType(dst->getType(), src->getType()))
+            if (!dst)
                 reject("unsupported record assignment");
-            auto root = local(dst);
-            if (!f.records.count(root))
-                reject("unsupported record assignment target");
-            auto base = eval(src->getSubExpr());
-            auto size = stride(src->getType());
-            std::vector<std::pair<Id, Id>> values;
-            for (auto *field : record->fields()) {
-                auto key = fieldKey(field);
-                auto member = scalar(field->getType());
-                member.name = "." + field->getNameAsString();
-                f.heap_types[storageType(src->getType())][key] = member;
-                auto address = result({"", 64, false, 1, true}, Op::field, base);
-                f.code.back().name = key;
-                f.code.back().imm = size;
-                if (!f.records.at(root).count(key))
-                    reject("missing record assignment member");
-                member.name.clear();
-                values.emplace_back(f.records.at(root).at(key), result(member, Op::load, address));
-            }
-            for (auto [id, value] : values)
-                assign({id, none}, value);
+            copyRecord(local(dst), dst->getType(), copy->getRHS());
             return;
         }
         Id value = eval(e, effects);
@@ -1742,6 +2142,8 @@ class Lower {
         }
         if (auto *b = dyn_cast<BinaryOperator>(e)) {
             auto *lhs = b->getLHS(), *rhs = b->getRHS();
+            if (auto value = digitMask(b); value != none)
+                return value;
             if (b->isAssignmentOp()) {
                 if (!effects)
                     reject("nested assignment");
@@ -1992,9 +2394,45 @@ class Lower {
             return;
         }
         if (t->isRecordType() && !parameter) {
+            if (t->isUnionType() && units.partial && !ctx.getLangOpts().CPlusPlus &&
+                !decl->hasInit() && !t.hasQualifiers()) {
+                auto *record = t->getAsRecordDecl()->getDefinition();
+                if (!record || record->hasAttr<PackedAttr>() || ctx.getTypeSize(t) > 64)
+                    reject("unsupported local union");
+                QualType scalarType;
+                for (auto *field : record->fields()) {
+                    auto ft = field->getType();
+                    if (field->isBitField() || field->getName().empty() || ft.hasQualifiers() ||
+                        field->hasAttr<PackedAttr>() || ctx.getTypeSize(ft) != ctx.getTypeSize(t))
+                        reject("unsupported local union field");
+                    if (auto *array = ctx.getAsConstantArrayType(ft)) {
+                        auto element = array->getElementType();
+                        if (!element->isIntegerType() || element->isBitIntType() ||
+                            element->isBooleanType() || scalar(element).bits % 8)
+                            reject("unsupported union array");
+                    } else {
+                        if (!scalarType.isNull() || !(ft->isIntegerType() || ft->isRealFloatingType()) ||
+                            ft->isBooleanType() || ft->isBitIntType())
+                            reject("unsupported union scalar");
+                        scalarType = ft;
+                    }
+                }
+                if (scalarType.isNull())
+                    reject("missing union scalar");
+                auto backing = scalar(scalarType);
+                backing.name = decl->getNameAsString() + ".storage";
+                auto slot = add(backing);
+                overlays[decl] = slot;
+                objects.insert(slot);
+                live.push_back(slot);
+                emit(Op::begin, none, slot);
+                return;
+            }
             auto *record = recordOf(t);
             auto *init = dyn_cast_or_null<InitListExpr>(decl->getInit());
-            if (!record || (!init && decl->hasInit()) || (init && init->hasArrayFiller()))
+            bool snapshot = !init && decl->hasInit();
+            if (!record || (snapshot && (!units.partial || ctx.getLangOpts().CPlusPlus)) ||
+                (init && init->hasArrayFiller()))
                 reject("unsupported aggregate initialization");
             Id root = add({decl->getNameAsString(), 8});
             f.slots[root].type = storageType(t);
@@ -2003,6 +2441,8 @@ class Lower {
             emit(Op::begin, none, root);
             f.records[root];
             recordFields(record, root, decl->getNameAsString(), "", init, false, false);
+            if (snapshot)
+                copyRecord(root, t, decl->getInit());
             return;
         }
         // Keep a separate live object per row so a subscript cannot
@@ -2281,7 +2721,9 @@ class Lower {
                            (units.globalInputs && (vd->getType()->isRealFloatingType() ||
                                                    vd->getType()->isRecordType() ||
                                                    vd->getType()->isPointerType()))) &&
-                          (vd->getType().isConstQualified() || units.globals || units.globalInputs) &&
+                          (vd->getType().isConstQualified() || units.globals || units.globalInputs ||
+                           (units.partial && !ctx.getLangOpts().CPlusPlus && vd->getType()->isArrayType() &&
+                            ctx.getBaseElementType(vd->getType())->isFunctionPointerType())) &&
                           (!vd->hasInit() || vd->hasConstantInitialization())))
                         declare(vd, false);
                 } else if (isa<TagDecl, StaticAssertDecl>(decl)) {
