@@ -16,7 +16,7 @@ static const builtin_model builtin_models[] = {
     {"RtlCopyMemory", XAIR_SYM_MODEL_COPY}, {"ReadFile", XAIR_SYM_MODEL_INPUT},
     {"ExitProcess", XAIR_SYM_MODEL_NO_RETURN}, {"ExAllocatePool", XAIR_SYM_MODEL_ALLOC},
     {"ExAllocatePoolWithTag", XAIR_SYM_MODEL_ALLOC}, {"ExFreePool", XAIR_SYM_MODEL_FREE},
-    {"ProbeForRead", XAIR_SYM_MODEL_DRIVER_INPUT}, {"ProbeForWrite", XAIR_SYM_MODEL_DRIVER_INPUT},
+    {"ProbeForRead", XAIR_SYM_MODEL_DRIVER_PROBE}, {"ProbeForWrite", XAIR_SYM_MODEL_DRIVER_PROBE},
     {"IoCompleteRequest", XAIR_SYM_MODEL_DRIVER_COMPLETE}
 };
 
@@ -267,6 +267,7 @@ static xair_sym_status environment_call_model(xair_sym_state *state, xair_op_id 
     xair_op_attributes attributes;
     xair_sym_model_kind kind;
     uint64_t args[16], result_value = 0;
+    int has_scalar_result = 1;
     size_t count = 0;
     const char *call_name;
     xair_sym_registered_model *registered;
@@ -467,8 +468,20 @@ static xair_sym_status environment_call_model(xair_sym_state *state, xair_op_id 
         status = XAIR_SYM_OK;
         break;
     }
-    case XAIR_SYM_MODEL_NO_RETURN:
+    case XAIR_SYM_MODEL_DRIVER_PROBE:
+        /* A successful probe does not replace bytes in caller storage.
+         * The exception path and address validity remain unmodeled. */
+        state->unresolved_operations++;
+        state->completeness = XAIR_SYM_INCOMPLETE;
+        has_scalar_result = 0;
+        status = XAIR_SYM_OK;
+        break;
     case XAIR_SYM_MODEL_DRIVER_COMPLETE:
+        /* Completing an IRP can update external state and may return to the
+         * caller. Preserve the continuation and conservatively havoc memory. */
+        state->context->stats.unknown_calls++;
+        return unknown_call_fallback(state, op, &attributes);
+    case XAIR_SYM_MODEL_NO_RETURN:
         state->terminate_requested = 1;
         status = XAIR_SYM_OK;
         break;
@@ -477,7 +490,7 @@ static xair_sym_status environment_call_model(xair_sym_state *state, xair_op_id 
         break;
     }
     if (status != XAIR_SYM_OK) return status;
-    return set_call_results(state, op, 1, result_value);
+    return set_call_results(state, op, has_scalar_result, result_value);
 }
 
 xair_sym_status xair_sym_environment_clone_builtin(const xair_sym_environment *source,
@@ -861,7 +874,9 @@ xair_sym_status xair_sym_environment_model_info(
     for (i = 0; i < sizeof(builtin_models) / sizeof(builtin_models[0]); ++i) {
         if (strcmp(name, builtin_models[i].name) == 0) {
             out_info->kind = builtin_models[i].kind;
-            out_info->version_major = 1;
+            out_info->version_major =
+                (builtin_models[i].kind == XAIR_SYM_MODEL_DRIVER_PROBE ||
+                 builtin_models[i].kind == XAIR_SYM_MODEL_DRIVER_COMPLETE) ? 2 : 1;
             out_info->version_minor = 0;
             return XAIR_SYM_OK;
         }

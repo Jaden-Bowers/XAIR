@@ -108,8 +108,31 @@ xair_sym_status xair_sym_state_set_value(xair_sym_state *state, xair_value_id va
 }
 
 xair_sym_status xair_sym_state_get_value(const xair_sym_state *state, xair_value_id value, xair_sym_expr_id *out_expr) {
-    if (state == NULL || out_expr == NULL || value >= state->value_count || !state->defined[value]) return XAIR_SYM_ERR_BAD_ARG;
-    *out_expr = state->values[value]; return XAIR_SYM_OK;
+    xair_op_id definition;
+    xair_op_view op;
+    xair_type type;
+    if (state == NULL || out_expr == NULL || value >= state->value_count)
+        return XAIR_SYM_ERR_BAD_ARG;
+    if (state->defined[value]) {
+        *out_expr = state->values[value];
+        return XAIR_SYM_OK;
+    }
+    /* IR permits constants to be shared across blocks. Their defining op
+     * need not have executed on this path, but the literal is path-invariant. */
+    if (xair_value_definition(state->module, value, &definition) != XAIR_OK ||
+        xair_module_get_op(state->module, definition, &op) != XAIR_OK ||
+        op.dst != value)
+        return XAIR_SYM_ERR_BAD_ARG;
+    type = xair_value_type(state->module, value);
+    if (op.opcode == XAIR_OP_CONST_U64)
+        return xair_sym_const(state->context, type.bits, op.immediate, out_expr);
+    if (op.opcode == XAIR_OP_CONST_WIDE) {
+        uint64_t lo, hi;
+        if (xair_op_immediate_wide(state->module, definition, &lo, &hi) != XAIR_OK)
+            return XAIR_SYM_ERR_BAD_ARG;
+        return xair_sym_const_wide(state->context, type.bits, lo, hi, out_expr);
+    }
+    return XAIR_SYM_ERR_BAD_ARG;
 }
 
 void xair_sym_state_set_call_model(
@@ -220,6 +243,27 @@ static xair_sym_status execute_memory(xair_sym_state *state, xair_op_id op_id,
         }
         if (address_is_concrete) {
             status = xair_sym_memory_validate_range(state, address, bytes, 1u);
+            if (status == XAIR_SYM_ERR_RANGE) {
+                xair_sym_expr_id external;
+                xair_sym_taint_id taint;
+                char name[96];
+                /* The image does not describe this address. Keep the value
+                 * unconstrained and the path incomplete, including the
+                 * possibility that the access faults at runtime. */
+                (void)snprintf(name, sizeof(name), "external_read_%u_%zu",
+                    (unsigned)op_id, state->context->expression_count);
+                status = xair_sym_symbol(state->context, out_type.bits, name, &external);
+                if (status != XAIR_SYM_OK) return status;
+                status = xair_sym_taint_source(state->context, "external_memory", &taint);
+                if (status != XAIR_SYM_OK) return status;
+                status = xair_sym_state_set_value(state, op->dst, external);
+                if (status != XAIR_SYM_OK) return status;
+                status = xair_sym_state_set_taint(state, op->dst, taint);
+                if (status != XAIR_SYM_OK) return status;
+                state->unresolved_operations++;
+                state->completeness = XAIR_SYM_INCOMPLETE;
+                return XAIR_SYM_OK;
+            }
             if (status != XAIR_SYM_OK) return status;
         }
         for (i = 0; i < bytes; ++i) {

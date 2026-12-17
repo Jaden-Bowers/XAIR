@@ -23,8 +23,7 @@ if(NOT TARGET libz3 AND NOT TARGET z3::libz3)
         include(FetchContent)
         FetchContent_Declare(z3
             GIT_REPOSITORY https://github.com/Z3Prover/z3.git
-            GIT_TAG z3-5.0.0
-            GIT_SHALLOW TRUE)
+            GIT_TAG 8e3402b215a810a4154eb183a7dfc4e853eb2f52)
         FetchContent_MakeAvailable(z3)
     endif()
 endif()

@@ -24,6 +24,19 @@ static const xair_binary_symbol *find_symbol(const xair_binary_view *binary,
   return NULL;
 }
 
+static const xair_binary_symbol *find_import_symbol(
+    const xair_binary_view *binary, uint64_t va) {
+  size_t i;
+  for (i = 0; i < binary->symbol_count; ++i) {
+    const xair_binary_symbol *symbol = &binary->symbols[i];
+    if (symbol->va == va &&
+        (symbol->flags & (XAIR_BINARY_SYMBOL_IMPORT | XAIR_BINARY_SYMBOL_EXTERNAL)) ==
+            (XAIR_BINARY_SYMBOL_IMPORT | XAIR_BINARY_SYMBOL_EXTERNAL))
+      return symbol;
+  }
+  return NULL;
+}
+
 static uint64_t indirect_slot_for_source(const xair_cfg *cfg,
                                          xair_cfg_node_id source) {
   size_t i;
@@ -212,7 +225,10 @@ xair_status xair_cfg_recover_call_sites(const xair_binary_view *binary,
       identity_va = site->target != 0
                         ? site->target
                         : indirect_slot_for_source(cfg, site->node);
-      symbol = find_symbol(binary, identity_va);
+      /* Import metadata takes precedence over a local alias at the same slot. */
+      symbol = find_import_symbol(binary, identity_va);
+      if (symbol == NULL)
+        symbol = find_symbol(binary, identity_va);
       if (symbol != NULL) {
         if ((symbol->flags &
              (XAIR_BINARY_SYMBOL_IMPORT | XAIR_BINARY_SYMBOL_EXTERNAL)) != 0) {

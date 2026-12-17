@@ -398,11 +398,6 @@ static int analyze_binary(
         unique_instructions += node_instructions;
         opaque_instructions += node_opaque;
         exact_instructions += node_instructions - node_opaque;
-        if (cache_hit) {
-            stats.instructions_decoded += node->instruction_count;
-            stats.bytes_decoded += node->end - node->start;
-            if (node->semantic_coverage != XAIR_CFG_SEMANTICS_EXACT) ++stats.unsupported_blocks;
-        }
     }
     stats.call_sites = xair_cfg_call_site_count(cfg);
     decoded_attempts = stats.instructions_decoded;
@@ -410,7 +405,7 @@ static int analyze_binary(
         failed_instructions =
             unique_instructions - exact_instructions - opaque_instructions;
     }
-    if (decoded_attempts > unique_instructions) {
+    if (!cache_hit && decoded_attempts > unique_instructions) {
         skipped_instructions = decoded_attempts - unique_instructions;
         analyzed_instruction_population = decoded_attempts;
     } else {
@@ -435,9 +430,7 @@ static int analyze_binary(
             "\"analysis_incomplete\":%s,\"cache_hit\":%s,"
             "\"semantic_coverage\":{\"exact_instructions\":%llu,"
             "\"opaque_instructions\":%llu,\"failed_instructions\":%llu,"
-            "\"skipped_instructions\":%llu,\"unique_instructions\":%llu,"
-            "\"decoded_attempts\":%llu,\"analyzed_instruction_population\":%llu},"
-            "\"opaque_families\":{",
+            "\"unique_instructions\":%llu,",
             xair_binary_format_name(binary.format), xair_arch_name(binary.arch),
             (unsigned long long)binary.entry, (unsigned long long)binary.image_base,
             (unsigned long long)xair_cfg_stored_fingerprint(cfg),
@@ -450,10 +443,18 @@ static int analyze_binary(
             (unsigned long long)exact_instructions,
             (unsigned long long)opaque_instructions,
             (unsigned long long)failed_instructions,
-            (unsigned long long)skipped_instructions,
-            (unsigned long long)unique_instructions,
-            (unsigned long long)decoded_attempts,
-            (unsigned long long)analyzed_instruction_population);
+            (unsigned long long)unique_instructions);
+        if (cache_hit) {
+            printf("\"skipped_instructions\":null,\"decoded_attempts\":null,"
+                   "\"analyzed_instruction_population\":null},");
+        } else {
+            printf("\"skipped_instructions\":%llu,\"decoded_attempts\":%llu,"
+                   "\"analyzed_instruction_population\":%llu},",
+                   (unsigned long long)skipped_instructions,
+                   (unsigned long long)decoded_attempts,
+                   (unsigned long long)analyzed_instruction_population);
+        }
+        printf("\"opaque_families\":{");
         for (i = 0; i < family_count; ++i) {
             if (i != 0) putchar(',');
             print_json_string(families[i].name);
@@ -463,23 +464,29 @@ static int analyze_binary(
             printf("%s\"other\":%llu", family_count == 0 ? "" : ",",
                 (unsigned long long)family_overflow);
         }
-        printf(
-            "},\"stats\":{\"instructions_decoded\":%llu,\"bytes_decoded\":%llu,"
-            "\"decoded_attempts\":%llu,\"unique_instructions\":%llu,"
-            "\"skipped_instructions\":%llu,\"failed_instructions\":%llu,"
-            "\"analyzed_instruction_population\":%llu,"
-            "\"unsupported_blocks\":%llu,\"call_sites\":%llu,"
-            "\"peak_memory_bytes\":%llu}}\n",
-            (unsigned long long)stats.instructions_decoded,
-            (unsigned long long)stats.bytes_decoded,
-            (unsigned long long)decoded_attempts,
-            (unsigned long long)unique_instructions,
-            (unsigned long long)skipped_instructions,
-            (unsigned long long)failed_instructions,
-            (unsigned long long)analyzed_instruction_population,
-            (unsigned long long)stats.unsupported_blocks,
-            (unsigned long long)stats.call_sites,
-            (unsigned long long)stats.peak_memory_bytes);
+        printf("},\"stats\":{\"unique_instructions\":%llu,"
+               "\"failed_instructions\":%llu,\"call_sites\":%llu,",
+               (unsigned long long)unique_instructions,
+               (unsigned long long)failed_instructions,
+               (unsigned long long)stats.call_sites);
+        if (cache_hit) {
+            printf("\"instructions_decoded\":null,\"bytes_decoded\":null,"
+                   "\"decoded_attempts\":null,\"skipped_instructions\":null,"
+                   "\"analyzed_instruction_population\":null,"
+                   "\"unsupported_blocks\":null,\"peak_memory_bytes\":null}}\n");
+        } else {
+            printf("\"instructions_decoded\":%llu,\"bytes_decoded\":%llu,"
+                   "\"decoded_attempts\":%llu,\"skipped_instructions\":%llu,"
+                   "\"analyzed_instruction_population\":%llu,"
+                   "\"unsupported_blocks\":%llu,\"peak_memory_bytes\":%llu}}\n",
+                   (unsigned long long)stats.instructions_decoded,
+                   (unsigned long long)stats.bytes_decoded,
+                   (unsigned long long)decoded_attempts,
+                   (unsigned long long)skipped_instructions,
+                   (unsigned long long)analyzed_instruction_population,
+                   (unsigned long long)stats.unsupported_blocks,
+                   (unsigned long long)stats.peak_memory_bytes);
+        }
     } else {
         printf("format=%s arch=%s entry=0x%llx\n", xair_binary_format_name(binary.format),
             xair_arch_name(binary.arch), (unsigned long long)binary.entry);
@@ -488,14 +495,23 @@ static int analyze_binary(
             (unsigned long long)xair_cfg_node_count(cfg),
             (unsigned long long)xair_cfg_edge_count(cfg),
             (unsigned long long)analyzed_instruction_population);
-        printf("exact=%llu opaque=%llu failed=%llu skipped=%llu decoded_attempts=%llu complete=%s fingerprint=0x%llx\n",
-            (unsigned long long)exact_instructions,
-            (unsigned long long)opaque_instructions,
-            (unsigned long long)failed_instructions,
-            (unsigned long long)skipped_instructions,
-            (unsigned long long)decoded_attempts,
-            completeness != NULL && completeness->complete ? "yes" : "no",
-            (unsigned long long)xair_cfg_stored_fingerprint(cfg));
+        if (cache_hit) {
+            printf("exact=%llu opaque=%llu failed=%llu skipped=unavailable decoded_attempts=unavailable complete=%s fingerprint=0x%llx\n",
+                (unsigned long long)exact_instructions,
+                (unsigned long long)opaque_instructions,
+                (unsigned long long)failed_instructions,
+                completeness != NULL && completeness->complete ? "yes" : "no",
+                (unsigned long long)xair_cfg_stored_fingerprint(cfg));
+        } else {
+            printf("exact=%llu opaque=%llu failed=%llu skipped=%llu decoded_attempts=%llu complete=%s fingerprint=0x%llx\n",
+                (unsigned long long)exact_instructions,
+                (unsigned long long)opaque_instructions,
+                (unsigned long long)failed_instructions,
+                (unsigned long long)skipped_instructions,
+                (unsigned long long)decoded_attempts,
+                completeness != NULL && completeness->complete ? "yes" : "no",
+                (unsigned long long)xair_cfg_stored_fingerprint(cfg));
+        }
         printf("packing=unassessed writable_executable=%d duplicate_names=%d overlaps=%d\n",
             layout.writable_executable, layout.duplicate_names, layout.overlaps);
         if (completeness != NULL)

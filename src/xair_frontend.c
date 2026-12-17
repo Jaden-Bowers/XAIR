@@ -137,7 +137,7 @@ const char *xair_x86_mnemonic_name(xair_x86_mnemonic mnemonic) {
         "rol", "ror", "mul", "imul", "div", "idiv", "bt", "bts", "btr", "btc", "bsf",
         "bsr", "tzcnt", "lzcnt", "popcnt", "bswap", "cmpxchg", "xadd", "call", "jmp", "jcc",
         "loop", "loope", "loopne", "jcxz", "jecxz", "jrcxz", "setcc", "cmovcc", "ret", "ud2", "int", "int3", "syscall", "cpuid", "rdtsc",
-        "rdtscp", "xgetbv", "endbr64", "lfence", "mfence", "sfence",
+        "rdtscp", "xgetbv", "endbr64", "lfence", "mfence", "sfence", "pause",
         "string", "vector_move", "vector_xor",
         "vector_compare", "vector", "movbe", "cbw", "cwde", "cdqe", "cwd", "cdq", "cqo",
         "shlx", "shrx", "sarx", "rorx"
@@ -2305,6 +2305,7 @@ static xair_status x86_lift_one(x86_lift_state *state, int *out_done) {
 
     switch (inst.mnemonic) {
     case XAIR_X86_MNEMONIC_NOP:
+    case XAIR_X86_MNEMONIC_PAUSE:
         status = XAIR_OK;
         break;
     case XAIR_X86_MNEMONIC_MOV:

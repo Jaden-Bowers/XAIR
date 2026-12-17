@@ -1,6 +1,9 @@
 name: Build and test
 
 on:
+  push:
+    branches: [master]
+  pull_request:
   workflow_dispatch:
   workflow_call:
 
@@ -11,10 +14,10 @@ jobs:
       matrix:
         build_type: [Debug, Release]
         toolchain:
-          - { os: ubuntu-latest, name: gcc, cc: gcc, cxx: g++ }
-          - { os: ubuntu-latest, name: clang, cc: clang, cxx: clang++ }
-          - { os: windows-latest, name: msvc, cc: cl, cxx: cl }
-          - { os: windows-latest, name: clang-cl, cc: clang-cl, cxx: clang-cl }
+          - { os: ubuntu-24.04, name: gcc, cc: gcc, cxx: g++ }
+          - { os: ubuntu-24.04, name: clang, cc: clang, cxx: clang++ }
+          - { os: windows-2022, name: msvc, cc: cl, cxx: cl }
+          - { os: windows-2022, name: clang-cl, cc: clang-cl, cxx: clang-cl }
     runs-on: ${{ matrix.toolchain.os }}
     name: ${{ matrix.toolchain.os }} / ${{ matrix.toolchain.name }} / ${{ matrix.build_type }}
     steps:
@@ -42,6 +45,16 @@ jobs:
           -DXAIR_BUILD_FUZZERS=OFF
           -DXAIR_STRICT_WARNINGS=ON
           -DXAIR_STATIC_MSVC_RUNTIME=ON
+      - name: Check pinned dependencies and license files
+        shell: bash
+        run: |
+          deps="${RUNNER_TEMP}/xair-${{ matrix.toolchain.name }}-${{ matrix.build_type }}/_deps"
+          test "$(git -C "$deps/zydis-src" rev-parse HEAD)" = 4dccded0896c210b605fad30e14548870aa27ff3
+          test "$(git -C "$deps/zydis-src/dependencies/zycore" rev-parse HEAD)" = 958804c4e26e72d40ac328f8a11fe3dd043fb74f
+          test "$(git -C "$deps/z3-src" rev-parse HEAD)" = 8e3402b215a810a4154eb183a7dfc4e853eb2f52
+          test -f "$deps/zydis-src/LICENSE"
+          test -f "$deps/zydis-src/dependencies/zycore/LICENSE"
+          test -f "$deps/z3-src/LICENSE.txt"
       - name: Build
         shell: bash
         run: cmake --build "${RUNNER_TEMP}/xair-${{ matrix.toolchain.name }}-${{ matrix.build_type }}" --parallel 4
@@ -51,7 +64,7 @@ jobs:
           ctest --test-dir "${RUNNER_TEMP}/xair-${{ matrix.toolchain.name }}-${{ matrix.build_type }}" --output-on-failure
 
   thread-sanitizer:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Check out xair
         uses: actions/checkout@v4

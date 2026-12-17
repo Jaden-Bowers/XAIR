@@ -81,8 +81,8 @@ if(XAIR_USE_ZYDIS)
             include(FetchContent)
             FetchContent_Declare(zydis
                 GIT_REPOSITORY https://github.com/zyantific/zydis.git
-                GIT_TAG v5.0.0
-                GIT_SHALLOW TRUE)
+                # Upstream reports 5.0.0 but has no v5.0.0 tag.
+                GIT_TAG 4dccded0896c210b605fad30e14548870aa27ff3)
             FetchContent_MakeAvailable(zydis)
             set(XAIR_ZYDIS_ROOT "${zydis_SOURCE_DIR}")
             set(XAIR_HAVE_ZYDIS_TARGET ON)
@@ -298,6 +298,15 @@ if(XAIR_BUILD_ALL AND XAIR_BUILD_TOOLS)
                 "$<TARGET_FILE:xair_cli>")
     endif()
     install(TARGETS xair_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    add_executable(xair_binary_verify tools/xair_binary_verify.c)
+    target_link_libraries(xair_binary_verify PRIVATE xair_sym)
+    xair_apply_warnings(xair_binary_verify)
+    install(TARGETS xair_binary_verify RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    if(BUILD_TESTING AND XAIR_BUILD_TESTS)
+        add_test(NAME xair_binary_verify_oracle
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/binary_verify.py"
+                "$<TARGET_FILE:xair_binary_verify>")
+    endif()
 endif()
 
 install(FILES

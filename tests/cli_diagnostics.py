@@ -52,6 +52,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert cached['cache_hit']
     for key in ('layout', 'analysis_incomplete', 'analysis_incomplete_reasons', 'completeness'):
         assert cached[key] == graph[key]
+    for key in ('instructions_decoded', 'bytes_decoded', 'decoded_attempts',
+                'skipped_instructions', 'analyzed_instruction_population',
+                'unsupported_blocks', 'peak_memory_bytes'):
+        assert cached['stats'][key] is None
+    for key in ('decoded_attempts', 'skipped_instructions',
+                'analyzed_instruction_population'):
+        assert cached['semantic_coverage'][key] is None
 
     for op, kind in ((b'\xff\xd0\xc3', 'calls'), (b'\xff\xe0', 'jumps')):
         data = image(False)
@@ -67,3 +74,6 @@ with tempfile.TemporaryDirectory() as tmp:
         assert cold['stats']['call_sites'] == warm['stats']['call_sites']
         for key in ('unresolved_transfers', 'instruction_accounting', 'completeness'):
             assert cold[key] == warm[key]
+        for key in ('exact_instructions', 'opaque_instructions', 'unique_instructions'):
+            assert cold['semantic_coverage'][key] == warm['semantic_coverage'][key]
+        assert warm['semantic_coverage']['decoded_attempts'] is None

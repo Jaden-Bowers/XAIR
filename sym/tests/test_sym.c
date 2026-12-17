@@ -505,7 +505,7 @@ static void test_process_environment_and_models(void) {
     require_sym(xair_sym_environment_model(environment, "read", &kind)); assert(kind == XAIR_SYM_MODEL_INPUT);
     require_sym(xair_sym_environment_model(environment, "ExAllocatePoolWithTag", &kind)); assert(kind == XAIR_SYM_MODEL_ALLOC);
     require_sym(xair_sym_environment_model_info(environment, "ProbeForRead", &model_info));
-    assert(model_info.kind == XAIR_SYM_MODEL_DRIVER_INPUT && model_info.version_major == 1);
+    assert(model_info.kind == XAIR_SYM_MODEL_DRIVER_PROBE && model_info.version_major == 2);
     memset(&call_attributes, 0, sizeof(call_attributes)); memset(&calloc_terminal, 0, sizeof(calloc_terminal));
     call_attributes.kind = XAIR_ATTR_CALL; call_attributes.call_kind = XAIR_CALL_DIRECT_EXTERNAL;
     call_attributes.calling_convention = XAIR_CC_SYSV_X64; call_attributes.import_name = "calloc";
@@ -1399,7 +1399,97 @@ static void test_phase6_random_concrete_symbolic_equivalence(void) {
     xair_sym_context_destroy(context); xair_module_destroy(module);
 }
 
+static void test_global_constant_from_unvisited_block(void) {
+    xair_module *module = NULL;
+    xair_block_id definition_block, entry_block;
+    xair_value_id one, wide, result;
+    xair_sym_context *context = NULL;
+    xair_sym_state *state = NULL;
+    xair_sym_expr_id expression;
+    xair_sym_expr_view wide_view;
+    uint8_t wide_bytes[16] = {0x34u, 0x12u};
+    uint64_t value;
+    require_xair(xair_module_create(&module));
+    require_xair(xair_block_create(module, "definition", &definition_block));
+    require_xair(xair_build_const_u64(module, definition_block, xair_type_i(1), 1,
+        "one", &one));
+    require_xair(xair_build_const_wide(module, definition_block, xair_type_i(128),
+        wide_bytes, sizeof(wide_bytes), "wide", &wide));
+    require_xair(xair_set_return(module, definition_block, NULL, 0));
+    require_xair(xair_block_create(module, "entry", &entry_block));
+    require_xair(xair_build_binary(module, entry_block, XAIR_OP_XOR, xair_type_i(1),
+        one, one, "zero", &result));
+    require_xair(xair_set_return(module, entry_block, &result, 1));
+    require_xair(xair_module_freeze(module));
+    require_sym(xair_sym_context_create(&context));
+    require_sym(xair_sym_state_create(context, module, entry_block, &state));
+    require_sym(xair_sym_state_get_value(state, one, &expression));
+    require_sym(xair_sym_model_u64(state, expression, &value));
+    assert(value == 1);
+    require_sym(xair_sym_state_get_value(state, wide, &expression));
+    require_sym(xair_sym_expr_get(context, expression, &wide_view));
+    assert(wide_view.bits == 128);
+    require_sym(xair_sym_explore(state, 2, 2, NULL, NULL));
+    xair_sym_state_destroy(state);
+    xair_sym_context_destroy(context);
+    xair_module_destroy(module);
+}
+
+typedef struct {
+    xair_value_id loaded;
+    size_t calls;
+} external_read_check;
+
+static xair_sym_status check_external_read(xair_sym_state *state, void *user) {
+    external_read_check *check = (external_read_check *)user;
+    xair_sym_expr_id expression;
+    xair_sym_taint_id taint;
+    require_sym(xair_sym_state_get_value(state, check->loaded, &expression));
+    require_sym(xair_sym_state_get_taint(state, check->loaded, &taint));
+    assert(expression != XAIR_SYM_INVALID_ID && taint != XAIR_SYM_TAINT_NONE);
+    ++check->calls;
+    return XAIR_SYM_OK;
+}
+
+static void test_unmapped_external_read_is_incomplete(void) {
+    xair_module *module = NULL;
+    xair_block_id entry;
+    xair_value_id memory, address, loaded;
+    xair_sym_context *context = NULL;
+    xair_sym_state *state = NULL;
+    xair_sym_explore_options options;
+    xair_sym_explore_result result;
+    xair_diagnostic diagnostic;
+    external_read_check check;
+    memset(&check, 0, sizeof(check));
+    require_xair(xair_module_create(&module));
+    require_xair(xair_block_create(module, "entry", &entry));
+    require_xair(xair_block_add_param(module, entry, xair_type_mem(0, 64),
+        "memory", &memory));
+    require_xair(xair_build_const_u64(module, entry, xair_type_addr(64),
+        UINT64_C(0xfffff78000000320), "external_address", &address));
+    require_xair(xair_build_load(module, entry, xair_type_i(8), memory,
+        address, XAIR_ENDIAN_LE, "loaded", &loaded));
+    require_xair(xair_set_return(module, entry, &loaded, 1));
+    require_xair(xair_module_freeze(module));
+    require_sym(xair_sym_context_create(&context));
+    require_sym(xair_sym_state_create(context, module, entry, &state));
+    check.loaded = loaded;
+    xair_sym_explore_options_init(&options);
+    options.max_states = 2;
+    options.max_block_steps = 2;
+    require_sym(xair_sym_explore_detailed(state, &options, check_external_read,
+        &check, &result, &diagnostic));
+    assert(check.calls == 1 && result.completion_reason == XAIR_SYM_INCOMPLETE &&
+        result.unresolved_operations == 1);
+    xair_sym_state_destroy(state);
+    xair_sym_context_destroy(context);
+    xair_module_destroy(module);
+}
+
 int main(void) {
+    test_global_constant_from_unvisited_block();
+    test_unmapped_external_read_is_incomplete();
     test_phase6_opcode_capability_table_is_complete();
     test_phase6_public_expression_shape_validation();
     test_phase6_sparse_paged_memory_and_overlap();

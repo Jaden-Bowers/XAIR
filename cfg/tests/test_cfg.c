@@ -1468,7 +1468,7 @@ static void test_indirect_jump_resolves_rip_relative_memory_slot(void) {
 
 static void test_indirect_call_resolves_external_import_slot(void) {
   uint8_t bytes[0x20];
-  xair_binary_symbol symbols[1];
+  xair_binary_symbol symbols[2];
   xair_binary_segment segment;
   xair_binary_view view;
   xair_cfg_stats stats;
@@ -1476,6 +1476,7 @@ static void test_indirect_call_resolves_external_import_slot(void) {
   xair_cfg_node_id entry;
   const xair_cfg_edge *edge;
   const xair_indirect_resolution *resolution;
+  const xair_cfg_call_site *site;
   const uint64_t *candidates;
   size_t candidate_count = 99;
 
@@ -1490,12 +1491,15 @@ static void test_indirect_call_resolves_external_import_slot(void) {
   bytes[6] = 0xc3;
   symbols[0].va = 0xd008;
   symbols[0].size = 8;
-  symbols[0].flags = XAIR_BINARY_SYMBOL_IMPORT | XAIR_BINARY_SYMBOL_EXTERNAL;
-  symbols[0].name = "extern_func";
+  symbols[0].name = "local_alias";
+  symbols[1].va = 0xd008;
+  symbols[1].size = 8;
+  symbols[1].flags = XAIR_BINARY_SYMBOL_IMPORT | XAIR_BINARY_SYMBOL_EXTERNAL;
+  symbols[1].name = "extern_func";
 
   init_view(&view, &segment, bytes, sizeof(bytes), 0xd000, 0xd000);
   view.symbols = symbols;
-  view.symbol_count = 1;
+  view.symbol_count = 2;
   cfg = build_default_from_roots(&view, NULL, 0, &stats);
   entry = xair_cfg_find_node_start(cfg, 0xd000);
   assert(entry != XAIR_CFG_INVALID_ID);
@@ -1514,6 +1518,10 @@ static void test_indirect_call_resolves_external_import_slot(void) {
   assert(candidates == NULL);
   assert(candidate_count == 0);
   assert(stats.indirect_candidate_edges == 0);
+  assert(xair_cfg_call_site_count(cfg) == 1);
+  site = xair_cfg_get_call_site(cfg, 0);
+  assert(site != NULL && (site->flags & XAIR_CALL_SITE_IMPORT) != 0);
+  assert(site->import_name != NULL && strcmp(site->import_name, "extern_func") == 0);
   xair_cfg_destroy(cfg);
 }
 

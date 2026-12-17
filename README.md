@@ -62,6 +62,17 @@ blocks. The legacy `failed_instructions` field is an accounting remainder,
 not a measured count of lift failures. On cache hits, `build_stats_available`
 is false because the original decode attempts and peak memory are unavailable.
 
+The `xair_binary_verify` tool accepts a binary, an SSA value name or
+`#VALUE_ID`, `eq`, and an unsigned value. It asks whether that value can equal
+the constant at a terminal state. Use `--entry VA` to start at a known
+function address, including a dispatch callback. It returns `possible` or `impossible` only
+when the CFG and bounded symbolic exploration are complete. Otherwise it
+returns `unknown` with the phase and completion status. This is a narrow
+binary query interface. It does not yet support arbitrary program locations,
+memory effects, concrete witness replay, or kernel callback scheduling.
+Build-only counters are `null` on cache hits. Stable graph and instruction
+counts remain available.
+
 With Visual Studio, use `build/Release/xair.exe`. For an embedded application,
 link the CMake targets `XAIR::xair`, `XAIR::cfg`, and `XAIR::sym`. The optional
 [`XAIR::verify` target](verify/README.md) provides a C API and C++ wrapper.

@@ -60,6 +60,79 @@ static xair_sym_status count_terminal(xair_sym_state *state, void *user) {
     return XAIR_SYM_OK;
 }
 
+typedef struct {
+    uint64_t address;
+    size_t count;
+} probe_check;
+
+static xair_sym_status check_probe_terminal(xair_sym_state *state, void *user) {
+    probe_check *check = (probe_check *)user;
+    xair_sym_expr_id byte;
+    uint64_t value;
+    require_sym(xair_sym_memory_load8(state, check->address, &byte));
+    require_sym(xair_sym_model_u64(state, byte, &value));
+    assert(value == 0x5au);
+    ++check->count;
+    return XAIR_SYM_OK;
+}
+
+static void test_driver_probe_does_not_replace_caller_bytes(void) {
+    static const char *names[] = {"ProbeForRead", "ProbeForWrite"};
+    size_t index;
+    for (index = 0; index < 2; ++index) {
+        xair_module *module = NULL;
+        xair_block_id block;
+        xair_value_id inputs[2];
+        xair_op_attributes attributes;
+        xair_sym_context *context = NULL;
+        xair_sym_state *state = NULL;
+        xair_sym_environment *environment = NULL;
+        xair_sym_expr_id constant, byte;
+        xair_sym_explore_options options;
+        xair_sym_explore_result result;
+        xair_diagnostic diagnostic;
+        uint64_t address;
+        probe_check check;
+        memset(&attributes, 0, sizeof(attributes));
+        memset(&check, 0, sizeof(check));
+        require_xair(xair_module_create(&module));
+        require_xair(xair_block_create(module, "probe", &block));
+        require_xair(xair_block_add_param(module, block, xair_type_i(64), "address", &inputs[0]));
+        require_xair(xair_block_add_param(module, block, xair_type_i(64), "length", &inputs[1]));
+        attributes.kind = XAIR_ATTR_CALL;
+        attributes.call_kind = XAIR_CALL_DIRECT_EXTERNAL;
+        attributes.import_name = names[index];
+        require_xair(xair_build_call(module, block, inputs, 2, NULL, NULL, 0,
+            &attributes, NULL));
+        require_xair(xair_set_return(module, block, NULL, 0));
+        require_xair(xair_module_freeze(module));
+        require_sym(xair_sym_context_create(&context));
+        require_sym(xair_sym_state_create(context, module, block, &state));
+        require_sym(xair_sym_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64,
+            XAIR_CC_WIN64, UINT64_C(0x10000), UINT64_C(0x70000000), 0x1000,
+            UINT64_C(0x40000000), &environment));
+        require_sym(xair_sym_environment_allocate(environment, state, 8, &address));
+        check.address = address;
+        require_sym(xair_sym_const(context, 8, 0x5au, &byte));
+        require_sym(xair_sym_memory_store8(state, address, byte));
+        require_sym(xair_sym_const(context, 64, address, &constant));
+        require_sym(xair_sym_state_set_value(state, inputs[0], constant));
+        require_sym(xair_sym_const(context, 64, 1u, &constant));
+        require_sym(xair_sym_state_set_value(state, inputs[1], constant));
+        require_sym(xair_sym_state_attach_environment(state, environment));
+        xair_sym_environment_destroy(environment);
+        xair_sym_explore_options_init(&options);
+        options.max_states = 4;
+        require_sym(xair_sym_explore_detailed(state, &options, check_probe_terminal,
+            &check, &result, &diagnostic));
+        assert(check.count == 1 && result.completion_reason == XAIR_SYM_INCOMPLETE &&
+            result.unresolved_operations == 1);
+        xair_sym_state_destroy(state);
+        xair_sym_context_destroy(context);
+        xair_module_destroy(module);
+    }
+}
+
 static xair_sym_status noop_model(xair_sym_state *state, xair_op_id op, void *user) {
     (void)state; (void)op; (void)user;
     return XAIR_SYM_OK;
@@ -575,7 +648,7 @@ static void test_unknown_environment_call(void) {
 
 static void test_builtin_environment_calls(void) {
     static const char *names[] = {"malloc", "calloc", "memset", "memcpy",
-        "strlen", "read", "ProbeForRead", "free", "IoCompleteRequest"};
+        "strlen", "read", "IoCompleteRequest", "ProbeForRead", "free"};
     xair_module *module = NULL;
     xair_block_id block;
     xair_value_id arguments[3], calloc_inputs[2], call_result, returns[1];
@@ -643,7 +716,8 @@ static void test_builtin_environment_calls(void) {
     options.max_states = 4; options.max_block_steps = 32;
     require_sym(xair_sym_explore_detailed(state, &options, count_terminal,
         &terminals, &result, &diagnostic));
-    assert(terminals == 1 && result.completion_reason == XAIR_SYM_COMPLETED);
+    assert(terminals == 1 && result.completion_reason == XAIR_SYM_INCOMPLETE &&
+        result.unresolved_operations == 2);
     xair_sym_state_destroy(state); xair_sym_context_destroy(context);
     xair_module_destroy(module);
 }
@@ -658,6 +732,7 @@ int main(void) {
     test_memory_edges(module, block);
     test_snapshot_edges(module, block, value);
     test_environment_parallel_and_cancel(module, block, value);
+    test_driver_probe_does_not_replace_caller_bytes();
     test_operator_and_folding_matrix(module, block);
     test_unknown_environment_call();
     test_builtin_environment_calls();
