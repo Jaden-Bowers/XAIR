@@ -31,6 +31,7 @@ typedef struct {
     uint8_t known;
     uint8_t width;
   } memory[XAIR_CFG_MAX_TRACKED_MEMORY];
+  uint8_t memory_havoc;
   uint64_t index_limits[XAIR_CFG_MAX_TRACKED_REGS];
   uint8_t have_index_limit[XAIR_CFG_MAX_TRACKED_REGS];
   uint64_t pending_cmp_imm;
@@ -129,7 +130,8 @@ static int context_equal(const xair_indirect_context *lhs,
         lhs->memory[i].address != rhs->memory[i].address ||
         lhs->memory[i].value != rhs->memory[i].value) return 0;
   }
-  return lhs->have_pending_cmp == rhs->have_pending_cmp &&
+  return lhs->memory_havoc == rhs->memory_havoc &&
+         lhs->have_pending_cmp == rhs->have_pending_cmp &&
          lhs->pending_cmp_reg == rhs->pending_cmp_reg &&
          lhs->pending_cmp_imm == rhs->pending_cmp_imm;
 }
@@ -175,17 +177,51 @@ static int context_meet_into(xair_indirect_context *dst,
       }
     }
   }
-  for (i = 0; i < XAIR_CFG_MAX_TRACKED_MEMORY; ++i) {
-    if (dst->memory[i].used != src->memory[i].used ||
-        dst->memory[i].known != src->memory[i].known ||
-        dst->memory[i].width != src->memory[i].width ||
-        dst->memory[i].address != src->memory[i].address ||
-        dst->memory[i].value != src->memory[i].value) {
-      if (dst->memory[i].used || dst->memory[i].known ||
-          dst->memory[i].address || dst->memory[i].value) {
-        memset(&dst->memory[i], 0, sizeof(dst->memory[i]));
+  if (src->memory_havoc && !dst->memory_havoc) {
+    dst->memory_havoc = 1;
+    memset(dst->memory, 0, sizeof(dst->memory));
+    changed = 1;
+  }
+  {
+    for (i = 0; i < XAIR_CFG_MAX_TRACKED_MEMORY; ++i) {
+      size_t j;
+      int same = 0;
+      if (!dst->memory[i].used) continue;
+      for (j = 0; j < XAIR_CFG_MAX_TRACKED_MEMORY; ++j) {
+        if (src->memory[j].used &&
+            dst->memory[i].address == src->memory[j].address &&
+            dst->memory[i].width == src->memory[j].width &&
+            dst->memory[i].known == src->memory[j].known &&
+            dst->memory[i].value == src->memory[j].value) { same = 1; break; }
+      }
+      if (!same && (dst->memory[i].known || dst->memory[i].value)) {
+        dst->memory[i].known = 0;
+        dst->memory[i].value = 0;
         changed = 1;
       }
+    }
+    for (i = 0; i < XAIR_CFG_MAX_TRACKED_MEMORY; ++i) {
+      size_t j, free_slot = XAIR_CFG_MAX_TRACKED_MEMORY;
+      int found = 0;
+      if (!src->memory[i].used) continue;
+      for (j = 0; j < XAIR_CFG_MAX_TRACKED_MEMORY; ++j) {
+        if (!dst->memory[j].used && free_slot == XAIR_CFG_MAX_TRACKED_MEMORY)
+          free_slot = j;
+        if (dst->memory[j].used &&
+            dst->memory[j].address == src->memory[i].address &&
+            dst->memory[j].width == src->memory[i].width) found = 1;
+      }
+      if (found) continue;
+      if (free_slot == XAIR_CFG_MAX_TRACKED_MEMORY) {
+        dst->memory_havoc = 1;
+        memset(dst->memory, 0, sizeof(dst->memory));
+        changed = 1;
+        break;
+      }
+      dst->memory[free_slot] = src->memory[i];
+      dst->memory[free_slot].known = 0;
+      dst->memory[free_slot].value = 0;
+      changed = 1;
     }
   }
   if (dst->have_pending_cmp != src->have_pending_cmp ||
@@ -274,7 +310,6 @@ static void set_reg_const(xair_indirect_context *context, uint8_t reg,
     context->regs[reg].value = value;
     context->regs[reg].addend = 0;
     context->regs[reg].index_reg = 0;
-    context->regs[reg].index_reg = 0;
   }
 }
 
@@ -310,7 +345,6 @@ static void set_reg_external_slot(xair_indirect_context *context, uint8_t reg,
     context->regs[reg].kind = XAIR_INDIRECT_REG_EXTERNAL_SLOT;
     context->regs[reg].value = slot;
     context->regs[reg].addend = 0;
-    context->regs[reg].index_reg = 0;
     context->regs[reg].index_reg = 0;
   }
 }
@@ -453,7 +487,10 @@ static void context_memory_write(xair_indirect_context *context,
   size_t i, free_slot = XAIR_CFG_MAX_TRACKED_MEMORY;
   if (!address_valid || width == 0 || width > 8u ||
       address > UINT64_MAX - width) {
-    memset(context->memory, 0, sizeof(context->memory));
+    for (i = 0; i < XAIR_CFG_MAX_TRACKED_MEMORY; ++i) {
+      context->memory[i].known = 0;
+      context->memory[i].value = 0;
+    }
     return;
   }
   for (i = 0; i < XAIR_CFG_MAX_TRACKED_MEMORY; ++i) {
@@ -473,12 +510,24 @@ static void context_memory_write(xair_indirect_context *context,
       }
     }
   }
-  if (free_slot == XAIR_CFG_MAX_TRACKED_MEMORY) return;
+  if (free_slot == XAIR_CFG_MAX_TRACKED_MEMORY) {
+    memset(context->memory, 0, sizeof(context->memory));
+    context->memory_havoc = 1;
+    return;
+  }
   context->memory[free_slot].address = address;
   context->memory[free_slot].value = known ? value : 0;
   context->memory[free_slot].used = 1;
   context->memory[free_slot].known = known ? 1 : 0;
   context->memory[free_slot].width = (uint8_t)width;
+}
+
+static void context_memory_invalidate_tracked(xair_indirect_context *context) {
+  size_t i;
+  for (i = 0; i < XAIR_CFG_MAX_TRACKED_MEMORY; ++i) {
+    context->memory[i].known = 0;
+    context->memory[i].value = 0;
+  }
 }
 
 static int context_memory_read(const xair_indirect_context *context,
@@ -498,7 +547,7 @@ static int context_memory_read(const xair_indirect_context *context,
       return -1;
     }
   }
-  return 0;
+  return context->memory_havoc ? -1 : 0;
 }
 
 static void copy_reg_state(xair_indirect_context *context, uint8_t dst,
@@ -562,7 +611,7 @@ static void update_context_for_mov(const xair_binary_view *binary,
                                          &value);
         if (stored > 0) {
           set_reg_const(context, dst, value);
-        } else if (stored == 0 && address_is_external_slot(imports, address)) {
+        } else if (address_is_external_slot(imports, address)) {
           set_reg_external_slot(context, dst, address);
         } else if (stored == 0 &&
                    read_pointer(binary, arch, address, &value) == XAIR_OK) {
@@ -864,12 +913,12 @@ static void update_context_for_inst(const xair_binary_view *binary,
       inst->opcode != 0x8bu && inst->opcode != 0x8du &&
       inst->opcode != 0x89u && inst->opcode != 0xc7u) {
     /* A memory operand with unmodeled effects may alias a tracked store. */
-    memset(context->memory, 0, sizeof(context->memory));
+    context_memory_invalidate_tracked(context);
   }
   if ((inst->opcode >= 0x50u && inst->opcode <= 0x57u) ||
       inst->opcode == 0x68u || inst->opcode == 0x6au ||
       inst->opcode == 0x9cu || inst->opcode == 0xa3u) {
-    memset(context->memory, 0, sizeof(context->memory));
+    context_memory_invalidate_tracked(context);
   }
 }
 
@@ -1386,20 +1435,20 @@ static xair_status recover_candidates_from_context(
   {
     int stored = context_memory_read(context, address,
                                      pointer_width(arch), &target);
-    if (stored != 0) {
-      if (stored > 0 && target_is_executable(binary, target)) {
-        *out_used_abstract = 1;
-        return append_candidate(candidates, candidate_count, candidate_cap,
-                                target);
-      }
+    if (stored > 0 && target_is_executable(binary, target)) {
+      *out_used_abstract = 1;
+      return append_candidate(candidates, candidate_count, candidate_cap,
+                              target);
+    }
+    if (address_is_external_slot(imports, address)) {
+      *out_external = 1;
+      *out_external_slot = address;
+      *out_used_abstract = 1;
       return XAIR_OK;
     }
-  }
-  if (address_is_external_slot(imports, address)) {
-    *out_external = 1;
-    *out_external_slot = address;
-    *out_used_abstract = 1;
-    return XAIR_OK;
+    if (stored != 0) {
+      return XAIR_OK;
+    }
   }
   status = read_pointer(binary, arch, address, &target);
   if (status != XAIR_OK || !target_is_executable(binary, target)) {

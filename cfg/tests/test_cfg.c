@@ -2296,6 +2296,37 @@ static void test_indirect_call_uses_concrete_local_memory_store(void) {
   xair_cfg_destroy(cfg);
 }
 
+static void test_indirect_call_join_keeps_memory_uncertain(void) {
+  uint8_t bytes[0x120];
+  xair_binary_segment segment;
+  xair_binary_view view;
+  xair_cfg_stats stats;
+  xair_cfg *cfg;
+  size_t candidate_count = 0;
+
+  memset(bytes, 0xcc, sizeof(bytes));
+  /* One branch writes 0x8100 to the slot. The other retains its image
+   * value 0x8110. A single static-image candidate would miss a target. */
+  bytes[0] = 0x83; bytes[1] = 0xf9; bytes[2] = 0;
+  bytes[3] = 0x75; bytes[4] = 0x1b;
+  bytes[5] = 0x48; bytes[6] = 0x8d; bytes[7] = 0x05;
+  put_le32(bytes, 8, 0xf4);
+  bytes[12] = 0x48; bytes[13] = 0x89; bytes[14] = 0x05;
+  put_le32(bytes, 15, 0x2d);
+  bytes[19] = 0xeb; bytes[20] = 0x0b;
+  bytes[0x20] = 0xff; bytes[0x21] = 0x15;
+  put_le32(bytes, 0x22, 0x1a);
+  bytes[0x26] = 0xc3;
+  put_le64(bytes, 0x40, 0x8110);
+  bytes[0x100] = 0xc3; bytes[0x110] = 0xc3;
+  init_view(&view, &segment, bytes, sizeof(bytes), 0x8000, 0x8000);
+  cfg = build_default_from_roots(&view, NULL, 0, &stats);
+  assert(xair_cfg_indirect_count(cfg) == 1);
+  (void)xair_cfg_indirect_candidates(cfg, 0, &candidate_count);
+  assert(candidate_count == 0);
+  xair_cfg_destroy(cfg);
+}
+
 static void test_indirect_jump_resolves_mov_imm_register_target(void) {
   uint8_t bytes[0x130];
   xair_binary_segment segment;
@@ -4825,6 +4856,7 @@ int main(void) {
   test_indirect_jump_reads_address_before_overwriting_base();
   test_relative_table_preserves_base_with_known_index();
   test_indirect_call_uses_concrete_local_memory_store();
+  test_indirect_call_join_keeps_memory_uncertain();
   test_indirect_jump_resolves_mov_imm_register_target();
   test_indirect_jump_resolves_c7_register_target();
   test_indirect_jump_can_skip_candidate_expansion();
