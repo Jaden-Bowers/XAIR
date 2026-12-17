@@ -741,7 +741,7 @@ static xair_sym_status initialize_entry_parameters(
             } else if (name != NULL && strcmp(name, "gs_base") == 0) {
                 status = xair_sym_const(context, type.bits, state->gs_base, &value);
             } else {
-                char symbol_name[80];
+                char symbol_name[128];
                 const char *role = "initial";
                 if (state->abi == XAIR_CC_WIN64 && name != NULL) {
                     if (strcmp(name, "rcx") == 0 || strcmp(name, "rdx") == 0 ||
@@ -754,8 +754,9 @@ static xair_sym_status initialize_entry_parameters(
                     else if (strcmp(name, "r10") == 0 || strcmp(name, "r11") == 0) role = "win64_caller_saved";
                     else if (type.kind == XAIR_TYPE_FLAGS) role = "win64_unknown_flags";
                 }
-                (void)snprintf(symbol_name, sizeof(symbol_name), "%s_%s_%u", role,
-                    name == NULL ? "value" : name, (unsigned)parameter);
+                (void)snprintf(symbol_name, sizeof(symbol_name), "%s_%.32s_%u_%llu", role,
+                    name == NULL ? "value" : name, (unsigned)parameter,
+                    (unsigned long long)context->expression_count);
                 status = xair_sym_symbol(context, type.bits, symbol_name, &value);
             }
         } else {
@@ -766,6 +767,50 @@ static xair_sym_status initialize_entry_parameters(
         if (status != XAIR_SYM_OK) return status;
     }
     return XAIR_SYM_OK;
+}
+
+xair_sym_status xair_sym_environment_prepare_reentry(
+    xair_sym_state *state, xair_block_id entry) {
+    xair_sym_environment *environment;
+    xair_sym_object_id object;
+    uint64_t stack_pointer;
+    size_t i, shadow;
+    uint32_t permissions = 0;
+    xair_sym_status status;
+    if (state == NULL) return XAIR_SYM_ERR_BAD_ARG;
+    environment = state->environment;
+    if (environment == NULL) return XAIR_SYM_OK;
+    shadow = environment->abi == XAIR_CC_WIN64 ? 40u : 8u;
+    if (environment->stack_size < shadow + 16u ||
+        environment->stack_base > UINT64_MAX - environment->stack_size)
+        return XAIR_SYM_ERR_UNSUPPORTED;
+    for (i = 0; i < state->memory->count; ++i) {
+        const xair_sym_object *candidate = &state->memory->objects[i];
+        if (candidate->base == environment->stack_base &&
+            candidate->size == environment->stack_size) {
+            permissions = candidate->permissions;
+            break;
+        }
+    }
+    if (i == state->memory->count || (permissions & 3u) != 3u)
+        return XAIR_SYM_ERR_UNSUPPORTED;
+    status = xair_sym_object_remove_containing(state, environment->stack_base);
+    if (status == XAIR_SYM_OK)
+        status = xair_sym_object_add(state, environment->stack_base,
+            environment->stack_size, permissions, &object);
+    if (status != XAIR_SYM_OK) return status;
+    (void)object;
+    stack_pointer = (environment->stack_base + environment->stack_size) & ~UINT64_C(15);
+    if (stack_pointer < environment->stack_base + shadow) return XAIR_SYM_ERR_UNSUPPORTED;
+    stack_pointer -= shadow;
+    for (i = 0; i < shadow; ++i) {
+        xair_sym_expr_id zero;
+        status = xair_sym_const(state->context, 8, 0, &zero);
+        if (status == XAIR_SYM_OK)
+            status = xair_sym_memory_store8(state, stack_pointer + i, zero);
+        if (status != XAIR_SYM_OK) return status;
+    }
+    return initialize_entry_parameters(state->context, state, entry, stack_pointer);
 }
 
 static xair_sym_status initialize_postdominators(xair_sym_context *context, const xair_cfg *cfg) {

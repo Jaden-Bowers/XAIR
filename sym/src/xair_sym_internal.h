@@ -296,6 +296,8 @@ xair_sym_status xair_sym_environment_create_builtin_snapshot(
     xair_sym_context *context, xair_arch arch, xair_calling_convention abi,
     uint64_t model_version, uint64_t stack_base, size_t stack_size,
     uint64_t heap_next, xair_sym_environment **out_environment);
+xair_sym_status xair_sym_environment_prepare_reentry(
+    xair_sym_state *state, xair_block_id entry);
 void xair_sym_environment_attach_builtin(
     xair_sym_state *state, xair_sym_environment *environment);
 

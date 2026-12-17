@@ -85,6 +85,35 @@ xair_sym_status xair_sym_state_clone(const xair_sym_state *source, xair_sym_stat
     state->context->stats.states_created++; *out_state = state; return XAIR_SYM_OK;
 }
 
+xair_sym_status xair_sym_state_reenter(const xair_sym_state *source,
+    xair_block_id entry, xair_sym_state **out_state) {
+    xair_sym_state *state = NULL;
+    xair_sym_status status;
+    if (out_state != NULL) *out_state = NULL;
+    if (source == NULL || out_state == NULL || source->module == NULL ||
+        entry >= xair_module_block_count(source->module)) return XAIR_SYM_ERR_BAD_ARG;
+    status = xair_sym_state_clone(source, &state);
+    if (status != XAIR_SYM_OK) return status;
+    if (!xair_sym_detach_values(state)) {
+        xair_sym_state_destroy(state);
+        return XAIR_SYM_ERR_OOM;
+    }
+    memset(state->defined, 0, state->value_count);
+    memset(state->value_taints, 0, state->value_count * sizeof(*state->value_taints));
+    state->block = entry;
+    state->depth = 0;
+    state->control_scope_count = 0;
+    state->terminate_requested = 0;
+    state->model_output_confidence = XAIR_CONFIDENCE_UNKNOWN;
+    status = xair_sym_environment_prepare_reentry(state, entry);
+    if (status != XAIR_SYM_OK) {
+        xair_sym_state_destroy(state);
+        return status;
+    }
+    *out_state = state;
+    return XAIR_SYM_OK;
+}
+
 void xair_sym_state_destroy(xair_sym_state *state) {
     if (state == NULL) return;
     xair_sym_environment_release(state->environment);

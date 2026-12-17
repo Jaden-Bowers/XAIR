@@ -100,6 +100,110 @@ static void test_method(unsigned method, unsigned extension_length,
     xair_module_destroy(module);
 }
 
+static void test_dispatch_state_handoff(void) {
+    xair_module *module = NULL;
+    xair_block_id setup, dispatch;
+    xair_value_id setup_value, setup_rsp, rcx, rdx, dispatch_rsp;
+    xair_sym_context *context = NULL;
+    xair_sym_state *initial = NULL, *continued = NULL, *alternate = NULL;
+    xair_sym_environment *environment = NULL;
+    xair_sym_wdm_request_options options;
+    xair_sym_wdm_request request;
+    xair_sym_expr_id value, condition, loaded, first_arg, second_arg;
+    xair_sym_taint_id taint, actual_taint;
+    xair_sym_object_id object;
+    assert(xair_module_create(&module) == XAIR_OK);
+    assert(xair_block_create(module, "setup", &setup) == XAIR_OK);
+    assert(xair_block_add_param(module, setup, xair_type_i(64),
+        "setup_value", &setup_value) == XAIR_OK);
+    assert(xair_block_add_param(module, setup, xair_type_addr(64),
+        "rsp", &setup_rsp) == XAIR_OK);
+    assert(xair_set_return(module, setup, NULL, 0) == XAIR_OK);
+    assert(xair_block_create(module, "dispatch", &dispatch) == XAIR_OK);
+    assert(xair_block_add_param(module, dispatch, xair_type_addr(64), "rcx", &rcx) == XAIR_OK);
+    assert(xair_block_add_param(module, dispatch, xair_type_addr(64), "rdx", &rdx) == XAIR_OK);
+    assert(xair_block_add_param(module, dispatch, xair_type_addr(64),
+        "rsp", &dispatch_rsp) == XAIR_OK);
+    assert(xair_set_return(module, dispatch, NULL, 0) == XAIR_OK);
+    assert(xair_module_freeze(module) == XAIR_OK);
+    assert(xair_sym_context_create(&context) == XAIR_SYM_OK);
+    assert(xair_sym_state_create(context, module, setup, &initial) == XAIR_SYM_OK);
+    initial->abi = XAIR_CC_WIN64;
+    assert(xair_sym_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64,
+        XAIR_CC_WIN64, XAIR_SYM_BUILTIN_MODEL_VERSION, UINT64_C(0x70000000),
+        0x1000u, UINT64_C(0x90000000), &environment) == XAIR_SYM_OK);
+    assert(xair_sym_state_attach_environment(initial, environment) == XAIR_SYM_OK);
+    xair_sym_environment_destroy(environment);
+    assert(xair_sym_object_add(initial, UINT64_C(0x70000000), 0x1000u, 3u,
+        &object) == XAIR_SYM_OK);
+    assert(xair_sym_const(context, 8, 0x77u, &value) == XAIR_SYM_OK);
+    assert(xair_sym_memory_store8(initial, UINT64_C(0x70000f00), value) == XAIR_SYM_OK);
+    assert(xair_sym_const(context, 64, 7u, &value) == XAIR_SYM_OK);
+    assert(xair_sym_state_set_value(initial, setup_value, value) == XAIR_SYM_OK);
+    assert(xair_sym_taint_source(context, "setup_input", &taint) == XAIR_SYM_OK);
+    assert(xair_sym_state_set_taint(initial, setup_value, taint) == XAIR_SYM_OK);
+    assert(xair_sym_symbol(context, 1, "setup_condition", &condition) == XAIR_SYM_OK);
+    assert(xair_sym_state_assume(initial, condition) == XAIR_SYM_OK);
+    assert(xair_sym_object_add(initial, UINT64_C(0x50000000), 16u, 3u, &object) == XAIR_SYM_OK);
+    assert(xair_sym_const(context, 8, 0x5au, &value) == XAIR_SYM_OK);
+    assert(xair_sym_memory_store8(initial, UINT64_C(0x50000000), value) == XAIR_SYM_OK);
+    initial->completeness = XAIR_SYM_INCOMPLETE;
+    initial->unresolved_operations = 2;
+    initial->depth = 12;
+    initial->terminate_requested = 1;
+    initial->control_taint = taint;
+    initial->control_scope_count = 1;
+    assert(xair_sym_state_reenter(initial, (xair_block_id)xair_module_block_count(module),
+        &continued) == XAIR_SYM_ERR_BAD_ARG && continued == NULL);
+    assert(xair_sym_state_reenter(initial, dispatch, &continued) == XAIR_SYM_OK);
+    assert(xair_sym_state_reenter(initial, dispatch, &alternate) == XAIR_SYM_OK);
+    assert(xair_sym_state_get_value(continued, rcx, &first_arg) == XAIR_SYM_OK);
+    assert(xair_sym_state_get_value(alternate, rcx, &second_arg) == XAIR_SYM_OK);
+    assert(first_arg != second_arg);
+    xair_sym_state_destroy(alternate);
+    assert(continued->block == dispatch && continued->depth == 0 &&
+        continued->terminate_requested == 0 && continued->control_scope_count == 0 &&
+        continued->control_taint == taint);
+    assert(continued->completeness == XAIR_SYM_INCOMPLETE &&
+        continued->unresolved_operations == 2 &&
+        continued->constraints == initial->constraints);
+    assert(xair_sym_state_get_value(continued, setup_value, &value) == XAIR_SYM_ERR_BAD_ARG);
+    assert(xair_sym_state_get_value(continued, dispatch_rsp, &value) == XAIR_SYM_OK);
+    {
+        xair_sym_expr_view view;
+        assert(xair_sym_expr_get(context, value, &view) == XAIR_SYM_OK);
+        assert(view.kind == XAIR_SYM_EXPR_CONST && view.immediate == UINT64_C(0x70000fd8));
+    }
+    assert(xair_sym_memory_load8(continued, UINT64_C(0x70000f00), &loaded) == XAIR_SYM_ERR_RANGE);
+    assert(read_integer(context, initial, UINT64_C(0x70000f00), 1u) == 0x77u);
+    assert(xair_sym_state_get_taint(continued, setup_value, &actual_taint) == XAIR_SYM_OK &&
+        actual_taint == XAIR_SYM_TAINT_NONE);
+    assert(xair_sym_state_get_value(initial, setup_value, &value) == XAIR_SYM_OK);
+    assert(xair_sym_state_get_taint(initial, setup_value, &actual_taint) == XAIR_SYM_OK &&
+        actual_taint == taint);
+    assert(read_integer(context, continued, UINT64_C(0x50000000), 1u) == 0x5au);
+    assert(xair_sym_const(context, 8, 0xa5u, &value) == XAIR_SYM_OK);
+    assert(xair_sym_memory_store8(continued, UINT64_C(0x50000000), value) == XAIR_SYM_OK);
+    assert(read_integer(context, initial, UINT64_C(0x50000000), 1u) == 0x5au);
+    xair_sym_wdm_request_options_init(&options);
+    options.layout = XAIR_SYM_WDM_LAYOUT_X64_28000;
+    options.ioctl_code = 0x222000u;
+    options.input_length = 4u;
+    options.output_length = 8u;
+    assert(xair_sym_wdm_dispatch_initialize(context, continued, module, dispatch,
+        &options, &request) == XAIR_SYM_OK);
+    assert(read_integer(context, continued, request.io_stack + 0x18u, 4u) ==
+        options.ioctl_code);
+    assert(xair_sym_state_get_value(continued, rcx, &loaded) == XAIR_SYM_OK);
+    assert(xair_sym_state_get_value(continued, rdx, &loaded) == XAIR_SYM_OK);
+    assert(continued->completeness == XAIR_SYM_INCOMPLETE &&
+        continued->unresolved_operations == 2);
+    xair_sym_state_destroy(continued);
+    xair_sym_state_destroy(initial);
+    xair_sym_context_destroy(context);
+    xair_module_destroy(module);
+}
+
 int main(void) {
     unsigned method;
     xair_sym_process_options process;
@@ -111,6 +215,7 @@ int main(void) {
     for (method = 0; method < 4; ++method) test_method(method, 4096, 4, 8);
     test_method(0, 0, 4, 8);
     test_method(1, 4096, 0, 0);
+    test_dispatch_state_handoff();
     puts("wdm request layout tests passed");
     return 0;
 }

@@ -258,7 +258,7 @@ typedef struct {
     uint8_t enable_minimal_process_environment;
 } xair_sym_process_options;
 
-#define XAIR_SYM_BUILTIN_MODEL_VERSION UINT64_C(0x00010001)
+#define XAIR_SYM_BUILTIN_MODEL_VERSION UINT64_C(0x00010002)
 
 typedef enum {
     XAIR_SYM_MODEL_UNKNOWN = 0,
@@ -393,6 +393,11 @@ xair_sym_status xair_sym_state_create(
     xair_sym_context *context, const xair_module *module, xair_block_id entry,
     xair_sym_state **out_state);
 xair_sym_status xair_sym_state_clone(const xair_sym_state *state, xair_sym_state **out_state);
+/* Start a new entry in the same module from an existing path. Retains heap and
+ * global memory, constraints, path taint, and completeness. Process states get
+ * a fresh stack and entry registers; other states must bind their own inputs. */
+xair_sym_status xair_sym_state_reenter(
+    const xair_sym_state *source, xair_block_id entry, xair_sym_state **out_state);
 void xair_sym_state_destroy(xair_sym_state *state);
 xair_sym_status xair_sym_state_set_value(
     xair_sym_state *state, xair_value_id value, xair_sym_expr_id expr);

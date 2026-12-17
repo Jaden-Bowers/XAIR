@@ -15,6 +15,7 @@ static int force_unknown_solver;
  * driven deterministically without changing the public API. */
 #define xair_sym_state_create xair_sym_test_state_create
 #define xair_sym_state_clone xair_sym_test_state_clone
+#define xair_sym_state_reenter xair_sym_test_state_reenter
 #define xair_sym_state_destroy xair_sym_test_state_destroy
 #define xair_sym_state_set_value xair_sym_test_state_set_value
 #define xair_sym_state_get_value xair_sym_test_state_get_value
@@ -30,6 +31,7 @@ static int force_unknown_solver;
 #include "../src/xair_sym_exec.c"
 #undef xair_sym_state_create
 #undef xair_sym_state_clone
+#undef xair_sym_state_reenter
 #undef xair_sym_state_destroy
 #undef xair_sym_state_set_value
 #undef xair_sym_state_get_value

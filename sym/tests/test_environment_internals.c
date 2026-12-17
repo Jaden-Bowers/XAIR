@@ -41,6 +41,7 @@ xair_sym_status test_environment_copy(xair_sym_environment *environment,
 #define xair_sym_environment_allocate test_environment_allocate
 #define xair_sym_environment_input test_environment_input
 #define xair_sym_environment_copy test_environment_copy
+#define xair_sym_environment_prepare_reentry test_environment_prepare_reentry
 #include "../src/xair_sym_environment.c"
 #undef xair_sym_model_call_get
 #undef xair_sym_model_call_argument_get
@@ -66,6 +67,7 @@ xair_sym_status test_environment_copy(xair_sym_environment *environment,
 #undef xair_sym_environment_allocate
 #undef xair_sym_environment_input
 #undef xair_sym_environment_copy
+#undef xair_sym_environment_prepare_reentry
 
 static void test_text_and_builtin_lookup(void) {
     char *copy;
@@ -177,6 +179,8 @@ static void test_builtin_environment_edges(void) {
         7u, 0x70000000u, 4096u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
     assert(test_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64, XAIR_CC_WIN64,
         UINT64_C(0x00010000), 0x70000000u, 4096u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
+    assert(test_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64, XAIR_CC_WIN64,
+        UINT64_C(0x00010001), 0x70000000u, 4096u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
     assert(test_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64, XAIR_CC_WIN64,
         XAIR_SYM_BUILTIN_MODEL_VERSION, 0x70000000u, 0u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
     assert(test_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64, XAIR_CC_WIN64,
