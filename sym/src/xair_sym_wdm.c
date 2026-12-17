@@ -11,10 +11,10 @@
 #define WDM_MAX_BUFFER_SIZE 65536u
 
 static xair_sym_status map_symbolic_object(xair_sym_context *context,
-    xair_sym_state *state, uint64_t base, size_t size) {
+    xair_sym_state *state, uint64_t base, size_t size, uint32_t permissions) {
     xair_sym_object_id object;
     size_t i;
-    xair_sym_status status = xair_sym_object_add(state, base, size, 3u, &object);
+    xair_sym_status status = xair_sym_object_add(state, base, size, permissions, &object);
     if (status != XAIR_SYM_OK) return status;
     (void)object;
     for (i = 0; i < size; ++i) {
@@ -22,7 +22,7 @@ static xair_sym_status map_symbolic_object(xair_sym_context *context,
         xair_sym_expr_id value;
         (void)snprintf(name, sizeof(name), "wdm_%016" PRIx64 "_%zu", base, i);
         status = xair_sym_symbol(context, 8, name, &value);
-        if (status == XAIR_SYM_OK) status = xair_sym_memory_store8(state, base + i, value);
+        if (status == XAIR_SYM_OK) status = xair_sym_memory_initialize8(state, base + i, value);
         if (status != XAIR_SYM_OK) return status;
     }
     return XAIR_SYM_OK;
@@ -56,7 +56,7 @@ static xair_sym_status taint_input(xair_sym_context *context,
     status = xair_sym_taint_source_ex(context, "wdm_ioctl_input", &details, &taint);
     if (status != XAIR_SYM_OK) return status;
     for (i = 0; i < size; ++i) {
-        status = xair_sym_memory_store_taint8(state, address + i, taint);
+        status = xair_sym_memory_initialize_taint8(state, address + i, taint);
         if (status != XAIR_SYM_OK) return status;
     }
     return XAIR_SYM_OK;
@@ -154,20 +154,21 @@ xair_sym_status xair_sym_wdm_dispatch_initialize(
     if (system_size == 0) r.system_buffer = 0;
     if (type3_size == 0) r.type3_input = 0;
     if (user_size == 0) r.user_buffer = 0;
-    status = map_symbolic_object(context, state, r.device_object, 0x200u);
+    status = map_symbolic_object(context, state, r.device_object, 0x200u, 3u);
     if (status == XAIR_SYM_OK && r.device_extension != 0)
         status = map_symbolic_object(context, state, r.device_extension,
-            options->device_extension_length);
-    if (status == XAIR_SYM_OK) status = map_symbolic_object(context, state, r.irp, 0x200u);
-    if (status == XAIR_SYM_OK) status = map_symbolic_object(context, state, r.io_stack, 0x80u);
+            options->device_extension_length, 3u);
+    if (status == XAIR_SYM_OK) status = map_symbolic_object(context, state, r.irp, 0x200u, 3u);
+    if (status == XAIR_SYM_OK) status = map_symbolic_object(context, state, r.io_stack, 0x80u, 3u);
     if (status == XAIR_SYM_OK && r.mdl != 0)
-        status = map_symbolic_object(context, state, r.mdl, 0x80u);
+        status = map_symbolic_object(context, state, r.mdl, 0x80u, 3u);
     if (status == XAIR_SYM_OK && system_size != 0)
-        status = map_symbolic_object(context, state, r.system_buffer, system_size);
+        status = map_symbolic_object(context, state, r.system_buffer, system_size, 3u);
     if (status == XAIR_SYM_OK && type3_size != 0)
-        status = map_symbolic_object(context, state, r.type3_input, type3_size);
+        status = map_symbolic_object(context, state, r.type3_input, type3_size, 3u);
     if (status == XAIR_SYM_OK && user_size != 0)
-        status = map_symbolic_object(context, state, r.user_buffer, user_size);
+        status = map_symbolic_object(context, state, r.user_buffer, user_size,
+            method == 1u ? 1u : 3u);
     if (status != XAIR_SYM_OK) return status;
     status = store_integer(context, state, r.device_object + 0x40u, r.device_extension, 8u);
     if (status == XAIR_SYM_OK) status = store_integer(context, state, r.irp + 0x08u, r.mdl, 8u);
@@ -184,6 +185,8 @@ xair_sym_status xair_sym_wdm_dispatch_initialize(
         status = store_integer(context, state, r.io_stack + 0x20u, r.type3_input, 8u);
     if (status == XAIR_SYM_OK) status = taint_input(context, state,
         method == 3u ? r.type3_input : r.system_buffer, input_size);
+    if (status == XAIR_SYM_OK && (method == 1u || method == 2u))
+        status = taint_input(context, state, r.user_buffer, user_size);
     if (status == XAIR_SYM_OK) status = bind_argument(context, state, module, entry,
         "rcx", "arg0", r.device_object);
     if (status == XAIR_SYM_OK) status = bind_argument(context, state, module, entry,

@@ -45,6 +45,11 @@ with tempfile.TemporaryDirectory() as temp:
     result = json.loads(p.stdout)
     assert p.returncode == 0 and result['verdict'] == 'possible', (p, result)
     assert result['query_point'] == 'block_entry' and result['query_states'] == 1
+    p = subprocess.run([sys.argv[1], str(file), 'mem:0x140001000', 'eq', '440',
+                        '--at', '0x140001000'],
+                       capture_output=True, text=True, timeout=15)
+    result = json.loads(p.stdout)
+    assert p.returncode == 0 and result['verdict'] == 'impossible', (p, result)
     p = subprocess.run([sys.argv[1], str(file), 'mem:0xffffa10000020040', 'eq', '1',
                         '--entry', '0x140001000', '--at', '0x140001000',
                         '--wdm-layout', 'x64-28000', '--wdm-ioctl', '0x222000',

@@ -88,6 +88,13 @@ static void test_method(unsigned method, unsigned extension_length,
             method == 3u ? request.type3_input : request.system_buffer, &taint) == XAIR_SYM_OK);
         assert(taint != XAIR_SYM_TAINT_NONE);
     }
+    if ((method == 1u || method == 2u) && output_length != 0) {
+        assert(xair_sym_memory_load_taint8(state, request.user_buffer, &taint) == XAIR_SYM_OK);
+        assert(taint != XAIR_SYM_TAINT_NONE);
+        assert(xair_sym_memory_validate_range(state, request.user_buffer, 1u, 1u) == XAIR_SYM_OK);
+        assert(xair_sym_memory_validate_range(state, request.user_buffer, 1u, 2u) ==
+            (method == 1u ? XAIR_SYM_ERR_RANGE : XAIR_SYM_OK));
+    }
     xair_sym_state_destroy(state);
     xair_sym_context_destroy(context);
     xair_module_destroy(module);

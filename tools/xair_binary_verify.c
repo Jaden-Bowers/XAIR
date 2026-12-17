@@ -46,7 +46,16 @@ static xair_sym_status check_predicate(xair_sym_state *state, query *q) {
         return XAIR_SYM_OK;
     }
     if (xair_sym_expr_get(q->context, expression, &view) != XAIR_SYM_OK ||
-        view.bits == 0 || view.bits > 64 ||
+        view.bits == 0 || view.bits > 64) {
+        fprintf(stderr, "query feasibility unavailable at terminal\n");
+        ++q->unknowns;
+        return XAIR_SYM_OK;
+    }
+    /* Reject integers outside the queried bit width before constructing a
+     * bitvector constant, which would otherwise silently truncate them. */
+    if (view.bits < 64 && (q->value >> view.bits) != 0)
+        return XAIR_SYM_OK;
+    if (
         xair_sym_const(q->context, view.bits, q->value, &constant) != XAIR_SYM_OK ||
         xair_sym_binary(q->context, XAIR_OP_EQ, 1, expression, constant, &equal) != XAIR_SYM_OK ||
         xair_sym_check_full(state, equal, &sat, NULL, 0, NULL, NULL) != XAIR_SYM_OK) {
