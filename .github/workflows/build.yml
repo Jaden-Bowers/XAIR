@@ -1,0 +1,79 @@
+name: Build and test
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+jobs:
+  clean-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [Debug, Release]
+        toolchain:
+          - { os: ubuntu-latest, name: gcc, cc: gcc, cxx: g++ }
+          - { os: ubuntu-latest, name: clang, cc: clang, cxx: clang++ }
+          - { os: windows-latest, name: msvc, cc: cl, cxx: cl }
+          - { os: windows-latest, name: clang-cl, cc: clang-cl, cxx: clang-cl }
+    runs-on: ${{ matrix.toolchain.os }}
+    name: ${{ matrix.toolchain.os }} / ${{ matrix.toolchain.name }} / ${{ matrix.build_type }}
+    steps:
+      - name: Check out xair
+        uses: actions/checkout@v4
+        with:
+          path: suite/xair
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Enter MSVC developer environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Configure from an empty directory
+        shell: bash
+        run: >-
+          cmake -S suite/xair -B "${RUNNER_TEMP}/xair-${{ matrix.toolchain.name }}-${{ matrix.build_type }}"
+          -G Ninja
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DCMAKE_C_COMPILER=${{ matrix.toolchain.cc }}
+          -DCMAKE_CXX_COMPILER=${{ matrix.toolchain.cxx }}
+          -DXAIR_BUILD_ALL=ON
+          -DXAIR_BUILD_TESTS=ON
+          -DXAIR_BUILD_TOOLS=ON
+          -DXAIR_BUILD_FUZZERS=OFF
+          -DXAIR_STRICT_WARNINGS=ON
+          -DXAIR_STATIC_MSVC_RUNTIME=ON
+      - name: Build
+        shell: bash
+        run: cmake --build "${RUNNER_TEMP}/xair-${{ matrix.toolchain.name }}-${{ matrix.build_type }}" --parallel 4
+      - name: Test
+        shell: bash
+        run: |
+          ctest --test-dir "${RUNNER_TEMP}/xair-${{ matrix.toolchain.name }}-${{ matrix.build_type }}" --output-on-failure
+
+  thread-sanitizer:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out xair
+        uses: actions/checkout@v4
+        with:
+          path: suite/xair
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Configure ThreadSanitizer from an empty directory
+        run: >-
+          cmake -S suite/xair -B "${RUNNER_TEMP}/xair-tsan"
+          -G Ninja
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_CXX_COMPILER=clang++
+          -DXAIR_BUILD_ALL=ON
+          -DXAIR_BUILD_TESTS=ON
+          -DXAIR_BUILD_TOOLS=OFF
+          -DXAIR_BUILD_FUZZERS=OFF
+          -DXAIR_STRICT_WARNINGS=ON
+          -DXAIR_ENABLE_THREAD_SANITIZER=ON
+      - name: Build and test with ThreadSanitizer
+        run: |
+          cmake --build "${RUNNER_TEMP}/xair-tsan" --parallel 4
+          ctest --test-dir "${RUNNER_TEMP}/xair-tsan" --output-on-failure

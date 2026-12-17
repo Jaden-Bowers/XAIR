@@ -1,0 +1,6 @@
+{
+  "queries": [
+    {"function": "score", "taint": "all", "inputs": {"0": 4, "1": 2}, "returns": [14, 15]},
+    {"function": "first_letter", "taint": "all", "inputs": {"0": 2}, "memory": {"1": ["demo", "ok", null]}, "returns": [111, 0]}
+  ]
+}

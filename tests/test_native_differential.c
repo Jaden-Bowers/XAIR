@@ -15,7 +15,7 @@
 #include <unistd.h>
 #endif
 
-enum { CASES_PER_FAMILY = 10000, FAMILY_COUNT = 9 };
+enum { CASES_PER_FAMILY = 10000 };
 enum { FLAG_CF = 0, FLAG_PF, FLAG_AF, FLAG_ZF, FLAG_SF, FLAG_OF };
 
 typedef struct {
@@ -29,10 +29,10 @@ typedef struct {
     uint8_t opcode[4];
     uint8_t opcode_size;
     uint32_t compared_flags;
-    uint8_t uses_count;
+    uint8_t count_mask;
 } family;
 
-static const family families[FAMILY_COUNT] = {
+static const family families[] = {
     {"add",  {0x48,0x01,0xd0,0}, 3, 0x8d5u, 0},
     {"sub",  {0x48,0x29,0xd0,0}, 3, 0x8d5u, 0},
     {"adc",  {0x48,0x11,0xd0,0}, 3, 0x8d5u, 0},
@@ -40,9 +40,29 @@ static const family families[FAMILY_COUNT] = {
     {"and",  {0x48,0x21,0xd0,0}, 3, 0x8c5u, 0},
     {"or",   {0x48,0x09,0xd0,0}, 3, 0x8c5u, 0},
     {"xor",  {0x48,0x31,0xd0,0}, 3, 0x8c5u, 0},
-    {"shl",  {0x48,0xd3,0xe0,0}, 3, 0x8c5u, 1},
+    {"shl",  {0x48,0xd3,0xe0,0}, 3, 0x8c5u, 63},
     {"imul", {0x48,0x0f,0xaf,0xc2}, 4, 0x801u, 0},
+    {"shr",  {0x48,0xd3,0xe8,0}, 3, 0x8c5u, 63},
+    {"sar",  {0x48,0xd3,0xf8,0}, 3, 0x8c5u, 63},
+    {"rol",  {0x48,0xd3,0xc0,0}, 3, 0x801u, 63},
+    {"ror",  {0x48,0xd3,0xc8,0}, 3, 0x801u, 63},
+    {"neg",  {0x48,0xf7,0xd8,0}, 3, 0x8d5u, 0},
+    {"bswap32", {0x0f,0xc8,0,0}, 2, 0, 0},
+    {"bswap64", {0x48,0x0f,0xc8,0}, 3, 0, 0},
+    /* Exercise partial writes and carry/borrow at each narrower width. */
+    {"adc8",  {0x10,0xd0,0,0}, 2, 0x8d5u, 0},
+    {"adc16", {0x66,0x11,0xd0,0}, 3, 0x8d5u, 0},
+    {"adc32", {0x11,0xd0,0,0}, 2, 0x8d5u, 0},
+    {"sbb8",  {0x18,0xd0,0,0}, 2, 0x8d5u, 0},
+    {"sbb16", {0x66,0x19,0xd0,0}, 3, 0x8d5u, 0},
+    {"sbb32", {0x19,0xd0,0,0}, 2, 0x8d5u, 0},
+    {"shl32", {0xd3,0xe0,0,0}, 2, 0x8c5u, 31},
+    {"shr32", {0xd3,0xe8,0,0}, 2, 0x8c5u, 31},
+    {"sar32", {0xd3,0xf8,0,0}, 2, 0x8c5u, 31},
+    {"rol32", {0xd3,0xc0,0,0}, 2, 0x801u, 31},
+    {"ror32", {0xd3,0xc8,0,0}, 2, 0x801u, 31},
 };
+enum { FAMILY_COUNT = sizeof(families) / sizeof(families[0]) };
 
 static uint64_t next_random(uint64_t *state) {
     uint64_t value = *state;
@@ -64,6 +84,15 @@ static native_case make_case(size_t family_index, size_t iteration) {
         static const uint64_t edges[8] = {0,1,UINT64_MAX,UINT64_C(0x7fffffffffffffff),
             UINT64_C(0x8000000000000000),2,UINT64_C(0xffffffff),UINT64_C(0x100000000)};
         result.a = edges[iteration]; result.b = edges[7u - iteration]; result.count = iteration;
+    }
+    if (iteration >= 8u && iteration < 16u) {
+        /* ADC(min, -1, CF=1) and SBB(max, -1, CF=1) must
+           preserve their signed operands without asserting OF. */
+        static const unsigned widths[] = {8, 16, 32, 64};
+        uint64_t sign = UINT64_C(1) << (widths[(iteration - 8u) / 2u] - 1u);
+        result.a = sign - (iteration & 1u);
+        result.b = UINT64_MAX;
+        result.input_flags |= 1u;
     }
     return result;
 }
@@ -208,9 +237,9 @@ static int run_arithmetic_family(FILE *input, size_t family_index) {
             for (flag = 0; flag < families[family_index].opcode_size; ++flag) fprintf(stderr, " %02x", bytes[flag]);
             fprintf(stderr, "\n"); xair_exec_state_destroy(state); xair_module_destroy(module); return 0;
         }
+        if ((native.count & families[family_index].count_mask) > 1u) active_flags &= ~(1u << 11);
         for (flag = 0; flag < 6; ++flag) {
             xair_value_id id; uint64_t bit_mask = flag_mask_for_index((uint8_t)flag);
-            if (families[family_index].uses_count && (native.count & 63u) > 1u) active_flags &= ~(1u << 11);
             if ((active_flags & bit_mask) == 0) continue;
             id = find_output_flag(&lift, (uint8_t)flag);
             if (id == XAIR_INVALID_ID || xair_exec_get_value(state, id, &value) != XAIR_OK) return 0;

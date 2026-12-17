@@ -1,4 +1,5 @@
 #include "xair/xair_frontend.h"
+#include "xair/xair_bits.h"
 #include "xair/xair_platform.h"
 
 #include "xair_x86_decode.h"
@@ -137,7 +138,8 @@ const char *xair_x86_mnemonic_name(xair_x86_mnemonic mnemonic) {
         "bsr", "tzcnt", "lzcnt", "popcnt", "bswap", "cmpxchg", "xadd", "call", "jmp", "jcc",
         "loop", "loope", "loopne", "jcxz", "jecxz", "jrcxz", "setcc", "cmovcc", "ret", "ud2", "int", "int3", "syscall", "cpuid", "rdtsc",
         "rdtscp", "xgetbv", "endbr64", "string", "vector_move", "vector_xor",
-        "vector_compare", "vector"
+        "vector_compare", "vector", "movbe", "cbw", "cwde", "cdqe", "cwd", "cdq", "cqo",
+        "shlx", "shrx", "sarx", "rorx"
     };
     return (unsigned)mnemonic < sizeof(names) / sizeof(names[0]) ? names[mnemonic] : "invalid";
 }
@@ -419,7 +421,7 @@ static xair_status x86_write_register(
     }
     {
         xair_value_id parent, widened, shifted = XAIR_INVALID_ID, mask_value, cleared, merged;
-        uint64_t low_mask = reg->width == 64 ? UINT64_MAX : ((UINT64_C(1) << reg->width) - 1u);
+        uint64_t low_mask = xair_low_mask(reg->width);
         uint64_t field_mask = low_mask << reg->bit_offset;
         status = x86_ensure_reg(state, reg->parent, &parent);
         if (status != XAIR_OK) return status;
@@ -1456,17 +1458,19 @@ static xair_status x86_lift_alu_decoded(x86_lift_state *state, const xair_x86_de
         status = xair_build_unary(state->module, state->block, XAIR_OP_FLAGS_LOGIC, xair_type_flags(6), value,
             "carry_result_flags", &logic_flags); if (status != XAIR_OK) return status;
         status = x86_set_zf_from_flags(state, logic_flags); if (status != XAIR_OK) return status;
-#define MERGE_CARRY_FLAG(flag_index, extract_opcode, label) do { \
+        /* The two stages can overflow in opposite signed directions.
+           In that case their wraps cancel. CF and AF propagate instead. */
+#define MERGE_CARRY_FLAG(flag_index, extract_opcode, merge_opcode, label) do { \
         status = xair_build_unary(state->module, state->block, (extract_opcode), xair_type_i(1), first_flags, #label "0", &first_##label); \
         if (status != XAIR_OK) return status; \
         status = xair_build_unary(state->module, state->block, (extract_opcode), xair_type_i(1), carry_flags, #label "1", &second_##label); \
         if (status != XAIR_OK) return status; \
-        status = xair_build_binary(state->module, state->block, XAIR_OP_OR, xair_type_i(1), first_##label, second_##label, #label, &state->flag_values[(flag_index)]); \
+        status = xair_build_binary(state->module, state->block, (merge_opcode), xair_type_i(1), first_##label, second_##label, #label, &state->flag_values[(flag_index)]); \
         if (status != XAIR_OK) return status; \
     } while (0)
-        MERGE_CARRY_FLAG(X86_FLAG_CF, XAIR_OP_FLAG_CF, cf);
-        MERGE_CARRY_FLAG(X86_FLAG_OF, XAIR_OP_FLAG_OF, of);
-        MERGE_CARRY_FLAG(X86_FLAG_AF, XAIR_OP_FLAG_AF, af);
+        MERGE_CARRY_FLAG(X86_FLAG_CF, XAIR_OP_FLAG_CF, XAIR_OP_OR, cf);
+        MERGE_CARRY_FLAG(X86_FLAG_OF, XAIR_OP_FLAG_OF, XAIR_OP_XOR, of);
+        MERGE_CARRY_FLAG(X86_FLAG_AF, XAIR_OP_FLAG_AF, XAIR_OP_OR, af);
 #undef MERGE_CARRY_FLAG
         return x86_write_operand(state, dst, state->pc + inst->length, value);
     }
@@ -1886,25 +1890,101 @@ static xair_status x86_lift_vector_binary(
     return x86_write_operand(state, &inst->operands[0], next_pc, result);
 }
 
+/* Accumulator widening writes only the destination alias. For the pair
+ * forms, extend just the sign bit into DX/EDX/RDX and preserve the source. */
+static xair_status x86_lift_accumulator_extension(
+    x86_lift_state *state, const xair_x86_decoded_inst *inst) {
+    xair_value_id source, result;
+    xair_x86_register input, output;
+    uint16_t bits;
+    int pair = 0;
+    xair_status status;
+    if (inst->visible_operand_count) return XAIR_ERR_UNSUPPORTED;
+    switch (inst->mnemonic) {
+    case XAIR_X86_MNEMONIC_CBW: bits = 16; break;
+    case XAIR_X86_MNEMONIC_CWDE: bits = 32; break;
+    case XAIR_X86_MNEMONIC_CDQE: bits = 64; break;
+    case XAIR_X86_MNEMONIC_CWD: bits = 16; pair = 1; break;
+    case XAIR_X86_MNEMONIC_CDQ: bits = 32; pair = 1; break;
+    case XAIR_X86_MNEMONIC_CQO: bits = 64; pair = 1; break;
+    default: return XAIR_ERR_UNSUPPORTED;
+    }
+    if (bits > state->reg_bits) return XAIR_ERR_UNSUPPORTED;
+    input = x86_gpr_alias(XAIR_X86_RAX, pair ? 1 : bits / 2, pair ? bits - 1 : 0);
+    output = x86_gpr_alias(pair ? XAIR_X86_RDX : XAIR_X86_RAX, bits, 0);
+    status = x86_read_register(state, &input, &source);
+    if (status != XAIR_OK) return status;
+    status = x86_resize_value(state, source, input.width, bits, 1, &result);
+    if (status != XAIR_OK) return status;
+    return x86_write_register(state, &output, result);
+}
+
+/* BMI2 shifts use a third operand for the count and do not modify flags. */
+static xair_status x86_lift_flagless_shift(
+    x86_lift_state *state, const xair_x86_decoded_inst *inst, uint64_t next_pc) {
+    const xair_x86_operand *ops = inst->operands;
+    const uint16_t bits = ops[0].size_bits;
+    xair_value_id data, count, mask, result;
+    xair_opcode opcode;
+    xair_status status;
+    if (inst->visible_operand_count != 3 || (bits != 32 && bits != 64) || bits > state->reg_bits ||
+        ops[0].kind != XAIR_X86_OPERAND_REGISTER || ops[1].size_bits != bits ||
+        (ops[1].kind != XAIR_X86_OPERAND_REGISTER && ops[1].kind != XAIR_X86_OPERAND_MEMORY))
+        return XAIR_ERR_UNSUPPORTED;
+    switch (inst->mnemonic) {
+    case XAIR_X86_MNEMONIC_SHLX: opcode = XAIR_OP_SHL; break;
+    case XAIR_X86_MNEMONIC_SHRX: opcode = XAIR_OP_LSHR; break;
+    case XAIR_X86_MNEMONIC_SARX: opcode = XAIR_OP_ASHR; break;
+    case XAIR_X86_MNEMONIC_RORX: opcode = XAIR_OP_ROR; break;
+    default: return XAIR_ERR_UNSUPPORTED;
+    }
+    if (opcode == XAIR_OP_ROR) {
+        if (ops[2].kind != XAIR_X86_OPERAND_IMMEDIATE || ops[2].size_bits != 8) return XAIR_ERR_UNSUPPORTED;
+    } else if (ops[2].kind != XAIR_X86_OPERAND_REGISTER || ops[2].size_bits != bits)
+        return XAIR_ERR_UNSUPPORTED;
+    status = x86_read_operand(state, &ops[1], next_pc, &data);
+    if (status != XAIR_OK) return status;
+    status = x86_read_operand(state, &ops[2], next_pc, &count);
+    if (status != XAIR_OK) return status;
+    status = x86_resize_value(state, count, ops[2].size_bits, bits, 0, &count);
+    if (status != XAIR_OK) return status;
+    status = xair_build_const_u64(state->module, state->block, xair_type_i(bits), bits - 1u, "count_mask", &mask);
+    if (status != XAIR_OK) return status;
+    status = xair_build_binary(state->module, state->block, XAIR_OP_AND, xair_type_i(bits),
+        count, mask, "masked_count", &count);
+    if (status != XAIR_OK) return status;
+    status = xair_build_binary(state->module, state->block, opcode, xair_type_i(bits),
+        data, count, xair_x86_mnemonic_name(inst->mnemonic), &result);
+    if (status != XAIR_OK) return status;
+    return x86_write_operand(state, &ops[0], next_pc, result);
+}
+
 static xair_status x86_lift_bswap(
     x86_lift_state *state, const xair_x86_decoded_inst *inst, uint64_t next_pc) {
     xair_value_id value, result = XAIR_INVALID_ID;
     uint16_t bits;
     unsigned i;
     xair_status status;
-    if (inst->visible_operand_count < 1) return XAIR_ERR_UNSUPPORTED;
+    const unsigned source = inst->mnemonic == XAIR_X86_MNEMONIC_MOVBE ? 1u : 0u;
+    if (inst->visible_operand_count != source + 1u) return XAIR_ERR_UNSUPPORTED;
     bits = inst->operands[0].size_bits;
-    if (bits != 32 && bits != 64) return XAIR_ERR_UNSUPPORTED;
-    status = x86_read_operand(state, &inst->operands[0], next_pc, &value); if (status != XAIR_OK) return status;
+    if (bits != 32 && bits != 64 && !(source && bits == 16)) return XAIR_ERR_UNSUPPORTED;
+    if (source && (inst->operands[1].size_bits != bits ||
+        !((inst->operands[0].kind == XAIR_X86_OPERAND_REGISTER &&
+           inst->operands[1].kind == XAIR_X86_OPERAND_MEMORY) ||
+          (inst->operands[0].kind == XAIR_X86_OPERAND_MEMORY &&
+           inst->operands[1].kind == XAIR_X86_OPERAND_REGISTER)))) return XAIR_ERR_UNSUPPORTED;
+    status = x86_read_operand(state, &inst->operands[source], next_pc, &value); if (status != XAIR_OK) return status;
     for (i = 0; i < bits / 8u; ++i) {
         xair_value_id byte;
-        status = xair_build_extract(state->module, state->block, xair_type_i(8), value, (uint16_t)(i * 8u), "byte", &byte);
+        status = xair_build_extract(state->module, state->block, xair_type_i(8), value,
+            (uint16_t)xair_reverse_byte_shift(bits, i), "byte", &byte);
         if (status != XAIR_OK) return status;
         if (result == XAIR_INVALID_ID) result = byte;
         else {
             xair_value_id combined;
             status = xair_build_binary(state->module, state->block, XAIR_OP_CONCAT, xair_type_i((uint16_t)((i + 1u) * 8u)),
-                result, byte, "bswap", &combined); if (status != XAIR_OK) return status;
+                byte, result, "bswap", &combined); if (status != XAIR_OK) return status;
             result = combined;
         }
     }
@@ -2256,7 +2336,22 @@ static xair_status x86_lift_one(x86_lift_state *state, int *out_done) {
     case XAIR_X86_MNEMONIC_POPCNT:
         status = x86_lift_bit_count(state, &inst, next_pc);
         break;
+    case XAIR_X86_MNEMONIC_CBW:
+    case XAIR_X86_MNEMONIC_CWDE:
+    case XAIR_X86_MNEMONIC_CDQE:
+    case XAIR_X86_MNEMONIC_CWD:
+    case XAIR_X86_MNEMONIC_CDQ:
+    case XAIR_X86_MNEMONIC_CQO:
+        status = x86_lift_accumulator_extension(state, &inst);
+        break;
+    case XAIR_X86_MNEMONIC_SHLX:
+    case XAIR_X86_MNEMONIC_SHRX:
+    case XAIR_X86_MNEMONIC_SARX:
+    case XAIR_X86_MNEMONIC_RORX:
+        status = x86_lift_flagless_shift(state, &inst, next_pc);
+        break;
     case XAIR_X86_MNEMONIC_BSWAP:
+    case XAIR_X86_MNEMONIC_MOVBE:
         status = x86_lift_bswap(state, &inst, next_pc);
         break;
     case XAIR_X86_MNEMONIC_MUL:

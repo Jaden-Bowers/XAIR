@@ -1,0 +1,17 @@
+# Required project symbol, callback slot, typedef, operation, arity, canonical signature
+# libxml/xmlmemory.h
+xmlMemSetup	xmlMalloc	xmlMallocFunc	malloc	1	void *(*)(size_t)
+xmlMemSetup	xmlMallocAtomic	xmlMallocFunc	malloc	1	void *(*)(size_t)
+xmlMemSetup	xmlFree	xmlFreeFunc	free	1	void (*)(void *)
+xmlMemSetup	xmlRealloc	xmlReallocFunc	realloc	2	void *(*)(void *, size_t)
+xmlMemSetup	xmlMemStrdup	xmlStrdupFunc	strdup	1	char *(*)(const char *)
+# lcms2_plugin.h
+_cmsMalloc	MallocPtr	_cmsMallocFnPtrType	malloc	2	void *(*)(cmsContext, cmsUInt32Number)
+_cmsMalloc	MallocZeroPtr	_cmsMalloZerocFnPtrType	calloc	2	void *(*)(cmsContext, cmsUInt32Number)
+_cmsMalloc	CallocPtr	_cmsCallocFnPtrType	calloc	3	void *(*)(cmsContext, cmsUInt32Number, cmsUInt32Number)
+_cmsMalloc	FreePtr	_cmsFreeFnPtrType	free	2	void (*)(cmsContext, void *)
+_cmsMalloc	ReallocPtr	_cmsReallocFnPtrType	realloc	3	void *(*)(cmsContext, void *, cmsUInt32Number)
+_cmsMalloc	DupPtr	_cmsDupFnPtrType	memdup	3	void *(*)(cmsContext, const void *, cmsUInt32Number)
+# zlib.h
+zlibVersion	zalloc	alloc_func	calloc	3	voidpf (*)(voidpf, uInt, uInt)
+zlibVersion	zfree	free_func	free	2	void (*)(voidpf, voidpf)

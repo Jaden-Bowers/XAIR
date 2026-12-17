@@ -1,35 +1,72 @@
 # XAIR
 
-XAIR is a C library and intermediate representation for binary analysis. It
-lifts x86 and x86-64 instructions into typed SSA values with explicit memory,
-control flow, flags, effects, and source provenance.
+XAIR is a program analysis library and command-line toolkit for C and C++ source
+and x86 or x86-64 binaries. It helps you trace where a value came from, follow
+it across function calls, and check whether a program can reach a particular state.
 
-## Build
+## Capabilities
 
-XAIR uses CMake and can build with MSVC, Clang, or GCC. By default it uses
-Zydis for x86 decoding.
-
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
-```
-
-Set `XAIR_ZYDIS_ROOT` when Zydis is not available in one of the automatically
-detected sibling locations.
+- Read PE and ELF binaries and recover [control-flow graphs](cfg/README.md).
+- Parse C and C++ with Clang and export [program graphs](python/README.md) for
+  Python queries or downstream tools.
+- Track data dependencies, memory operations, and path constraints with
+  [XAIR Symbolic](sym/README.md).
+- [Check candidate states](verify/README.md) and reuse source snapshots across
+  queries and edits.
 
 ## How it works
 
-The binary loader maps PE or ELF segments and metadata into an
-`xair_binary_view`. The canonical decoder turns machine instructions into
-normalized operands and control-flow facts. The frontend then lifts each block
-into XAIR operations, values, block parameters, and terminators. Frozen modules
-can be verified, formatted, executed concretely, or consumed by CFG and
-symbolic-analysis components.
+XAIR lifts machine instructions into an intermediate representation of values,
+operations, and control transfers. The source frontend uses Clang to recover
+types, expressions, and control flow. Both can export a common program graph.
 
-The command-line tools can lift raw bytes or a binary entry point:
+The optional source verifier checks a condition under the supplied input bounds
+and memory assumptions. A **reachable** result includes a concrete witness.
+**Unreachable** means the model excludes the condition. **Unknown** means the
+analysis could not decide, for example because a call was unresolved or a
+resource limit was reached.
+
+## Quick start
+
+Use CMake, Python 3, and a C/C++ compiler. The default build fetches pinned
+Zydis and Z3 sources if local copies are unavailable.
 
 ```sh
-build/Release/xair_lift_raw <raw-binary> <base> <entry>
-build/Release/xair_lift_bin <pe-or-elf> [entry-address]
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
 ```
+
+Analyze a binary or generate a graph from the included C example. The source
+command requires Clang on your path.
+
+```sh
+./build/xair analyze --json --fast --graph-only ./build/xair_case_run
+cd python
+python -m xair examples/main.c examples/helper.c -o graph.json -- -std=c11
+```
+
+With Visual Studio, use `build/Release/xair.exe`. For an embedded application,
+link the CMake targets `XAIR::xair`, `XAIR::cfg`, and `XAIR::sym`. The optional
+[`XAIR::verify` target](verify/README.md) provides a C API and C++ wrapper.
+
+## Attribution
+
+XAIR uses [Zydis](https://github.com/zyantific/zydis) and
+[Zycore](https://github.com/zyantific/zycore) for decoding and
+[Z3](https://github.com/Z3Prover/z3) for constraint solving. The source tools
+also use [Clang and LLVM](https://github.com/llvm/llvm-project),
+[RapidJSON](https://github.com/Tencent/rapidjson), and [SQLite](https://sqlite.org/).
+
+These projects informed XAIR's independent implementations.
+
+| Reference and reviewed revision | Technique used in XAIR |
+|---|---|
+| [Infer Pulse](https://github.com/meta/infer/tree/2fb6404fb9/infer/src/pulse) | [Ordered procedure effects and argument substitution](verify/summary.hpp) |
+| [SeaHorn](https://github.com/seahorn/seahorn/tree/89278017/lib/seahorn) | [Integer procedure relations](verify/horn.cpp) and [checked unsatisfiable cores](verify/cores.hpp) |
+| [CBMC](https://github.com/diffblue/cbmc/tree/231236a902/src/pointer-analysis) | [Guarded memory alternatives](verify/memory.hpp) and optional standalone [test comparisons](verify/tests/contracts.c) |
+| [IKOS](https://github.com/NASA-SW-VnV/ikos/tree/ac7f7c1/core/include/ikos/core) | [Strided intervals](verify/stride.hpp) and [loop invariant proposals](verify/fixpoint.hpp) |
+| [VeriFast](https://github.com/verifast/verifast/blob/0a83dba4/bin/string.h) | [Byte-range preconditions and overlap rules](verify/contracts.hpp) |
+| [ESILSolve](https://github.com/radareorg/esilsolve/tree/b232e06/esilsolve) | [Copy-on-write symbolic value storage](sym/src/xair_sym_core.c) |
+
+[License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.txt)

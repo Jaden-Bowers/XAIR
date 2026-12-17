@@ -1,0 +1,43 @@
+cmake_minimum_required(VERSION 3.16)
+string(RANDOM LENGTH 12 suffix)
+set(work "@CMAKE_CURRENT_BINARY_DIR@/consumer-${suffix}")
+set(prefix "${work}/relocated package")
+file(MAKE_DIRECTORY "${work}")
+function(run)
+    execute_process(COMMAND ${ARGV} WORKING_DIRECTORY "${work}" RESULT_VARIABLE status)
+    if(NOT "${status}" STREQUAL "0")
+        message(FATAL_ERROR "Command failed (${status}) in ${work}: ${ARGV}")
+    endif()
+endfunction()
+
+set(generator -G "@CMAKE_GENERATOR@")
+if(NOT "@CMAKE_GENERATOR_PLATFORM@" STREQUAL "")
+    list(APPEND generator -A "@CMAKE_GENERATOR_PLATFORM@")
+endif()
+if(NOT "@CMAKE_GENERATOR_TOOLSET@" STREQUAL "")
+    list(APPEND generator -T "@CMAKE_GENERATOR_TOOLSET@")
+endif()
+if(config)
+    set(build_config --config "${config}")
+    set(test_config -C "${config}")
+endif()
+run("@CMAKE_COMMAND@" --install "@PROJECT_BINARY_DIR@" ${build_config} --prefix "${work}/stage")
+file(RENAME "${work}/stage" "${prefix}")
+if(NOT EXISTS "${prefix}/@verify_cmake_dir@/XAIRVerifyConfig.cmake")
+    message(FATAL_ERROR "Missing verifier package in ${prefix}")
+endif()
+run("${prefix}/@CMAKE_INSTALL_BINDIR@/xair_graph@CMAKE_EXECUTABLE_SUFFIX@"
+    lift "@CMAKE_CURRENT_SOURCE_DIR@/tests/oracle.cpp" oracle.xvi --partial)
+run("${prefix}/@CMAKE_INSTALL_BINDIR@/xair_check@CMAKE_EXECUTABLE_SUFFIX@"
+    oracle.xvi swap32 "$return" "$result" eq 16777216 --graph --input x 1 1)
+run("@CMAKE_COMMAND@" ${generator} -S "@CMAKE_CURRENT_SOURCE_DIR@/tests/consumer" -B .
+    "-DCMAKE_PREFIX_PATH=${prefix}"
+    "-DXAIRVerify_DIR=${prefix}/@verify_cmake_dir@"
+    "-DCMAKE_BUILD_TYPE=${config}"
+    "-DCMAKE_C_COMPILER=@CMAKE_C_COMPILER@" "-DCMAKE_CXX_COMPILER=@CMAKE_CXX_COMPILER@"
+    "-DCMAKE_MSVC_RUNTIME_LIBRARY=@CMAKE_MSVC_RUNTIME_LIBRARY@"
+    "-DZ3_DIR=@consumer_z3_dir@" "-DLLVM_DIR=@LLVM_DIR@"
+    "-DSQLite3_INCLUDE_DIR=@SQLite3_INCLUDE_DIR@" "-DSQLite3_LIBRARY=@SQLite3_LIBRARY@")
+run("@CMAKE_COMMAND@" --build . ${build_config})
+run("@CMAKE_CTEST_COMMAND@" ${test_config} --output-on-failure)
+file(REMOVE_RECURSE "${work}")

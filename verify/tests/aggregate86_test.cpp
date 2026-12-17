@@ -1,0 +1,74 @@
+#include "xair_verify.hpp"
+#include <cassert>
+#include <filesystem>
+
+void test_aggregate86(const std::filesystem::path &sourceDir) {
+    auto path = (sourceDir / "aggregate86.c").string();
+    const char *file = path.c_str();
+    const char *flag = "--partial";
+    xv_config cfg{};
+    cfg.files = &file;
+    cfg.file_count = 1;
+    cfg.flags = &flag;
+    cfg.flag_count = 1;
+    cfg.heap_objects = 2;
+    xv_request q{};
+    q.target = {"$return", "$result", XV_EQ, 42};
+    q.replay_only = 1;
+    uint64_t value = 40;
+    q.witness = &value;
+    q.witness_count = 1;
+    cfg.entry = "copy_pair86";
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_ACCEPTED);
+    cfg.entry = "copy_record86";
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_ACCEPTED);
+    value = 21;
+    cfg.entry = "safe_order86";
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_ACCEPTED);
+    cfg.entry = "ambiguous_order86";
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_INCOMPLETE);
+    cfg.entry = "incomplete_pair86";
+    value = 42;
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_INCOMPLETE);
+    cfg.entry = "read_union86";
+    value = 1;
+    q.target.value = 0x3ff00000;
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_ACCEPTED);
+    value = 0;
+    q.target.value = 0;
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_INCOMPLETE);
+    cfg.entry = "write_overlay86";
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_INCOMPLETE);
+    cfg.entry = "integer_overlay86";
+    value = 0x00140002;
+    q.target.value = 42;
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_ACCEPTED);
+    cfg.entry = "store_large86";
+    q = {};
+    q.target = {"$exit", "$changed", XV_EQ, 1};
+    auto result = xair::verify::Session(cfg).check(q);
+    assert(result.verdict == XV_REACHABLE);
+    q.replay_only = 1;
+    q.witness = result.witness.data();
+    q.witness_count = result.witness.size();
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_ACCEPTED);
+    uint64_t indices[2] = {0, 1};
+    q = {};
+    q.target = {"$return", "$result", XV_EQ, 42};
+    q.replay_only = 1;
+    q.witness = indices;
+    q.witness_count = 2;
+    cfg.entry = "dispatch86";
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_ACCEPTED);
+    indices[1] = 0;
+    q.target.value = 22;
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_ACCEPTED);
+    indices[0] = 2;
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_INCOMPLETE);
+    indices[0] = 0;
+    indices[1] = 2;
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_INCOMPLETE);
+    indices[1] = 1;
+    cfg.entry = "mutable86";
+    assert(xair::verify::Session(cfg).check(q).proposal == XV_INCOMPLETE);
+}

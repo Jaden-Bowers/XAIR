@@ -686,9 +686,3 @@ static const xair_x86_decoder_backend xair_x86_stub_decoder_backend = {
 const xair_x86_decoder_backend *xair_x86_stub_decoder(void) {
     return &xair_x86_stub_decoder_backend;
 }
-
-#if !XAIR_HAVE_ZYDIS
-const xair_x86_decoder_backend *xair_x86_zydis_decoder(void) {
-    return NULL;
-}
-#endif

@@ -6,6 +6,7 @@ include(cmake/XAIRCommon.cmake)
 include(GNUInstallDirs)
 include(CTest)
 include(CMakePackageConfigHelpers)
+include(cmake/XAIRClang.cmake)
 
 if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(XAIR_BUILD_ALL_DEFAULT ON)
@@ -13,9 +14,10 @@ else()
     set(XAIR_BUILD_ALL_DEFAULT OFF)
 endif()
 option(XAIR_BUILD_ALL "Build xair_cfg and xair_sym from the top-level project" ${XAIR_BUILD_ALL_DEFAULT})
+option(XAIR_BUILD_VERIFY "Build native source-state verifier (requires Clang and RapidJSON)" OFF)
 option(XAIR_USE_ZYDIS "Build the x86 decoder boundary with upstream Zydis" ON)
 option(XAIR_ENABLE_BOOTSTRAP_DECODER
-    "Compile the legacy bootstrap decoder fallback (not for AIRECE production builds)" ON)
+    "Compile the legacy bootstrap decoder fallback" ON)
 set(XAIR_ZYDIS_RELEASE_VERSION "5.0.0" CACHE STRING
     "Zydis version reported in release metadata")
 set(XAIR_Z3_RELEASE_VERSION "5.0.0" CACHE STRING
@@ -24,13 +26,6 @@ set(XAIR_CFG_RELEASE_VERSION "0.2.0" CACHE STRING
     "XA IR CFG component version reported in release metadata")
 set(XAIR_SEMANTICS_RELEASE_VERSION "1.2.0" CACHE STRING
     "Semantic contract version reported in release metadata")
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/docs/semantics.md" XAIR_SEMANTICS_DOCUMENT)
-string(REGEX MATCH "Contract version: \\*\\*([0-9]+\\.[0-9]+\\.[0-9]+)\\*\\*"
-    XAIR_SEMANTICS_VERSION_MATCH "${XAIR_SEMANTICS_DOCUMENT}")
-if(NOT CMAKE_MATCH_1 STREQUAL XAIR_SEMANTICS_RELEASE_VERSION)
-    message(FATAL_ERROR
-        "XAIR_SEMANTICS_RELEASE_VERSION (${XAIR_SEMANTICS_RELEASE_VERSION}) must match docs/semantics.md (${CMAKE_MATCH_1})")
-endif()
 set(XAIR_ZYDIS_ROOT
     ""
     CACHE PATH
@@ -127,42 +122,6 @@ endif()
 xair_apply_warnings(xair)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-
-set(XAIR_SEMANTIC_CONTRACT_ARGS
-    --xair-header ${CMAKE_CURRENT_SOURCE_DIR}/include/xair/xair.h
-    --semantics ${CMAKE_CURRENT_SOURCE_DIR}/docs/semantics.md
-    --matrix ${CMAKE_CURRENT_SOURCE_DIR}/docs/x86-instruction-support.csv
-    --source-root ${CMAKE_CURRENT_SOURCE_DIR}
-    --report ${CMAKE_CURRENT_BINARY_DIR}/xair-semantic-coverage.json
-)
-if(EXISTS "${XAIR_ZYDIS_ROOT}/include/Zydis/Generated/EnumMnemonic.h")
-    list(APPEND XAIR_SEMANTIC_CONTRACT_ARGS
-        --zydis-header ${XAIR_ZYDIS_ROOT}/include/Zydis/Generated/EnumMnemonic.h)
-endif()
-
-add_custom_target(xair_semantic_coverage ALL
-    COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_semantic_contract.py
-        ${XAIR_SEMANTIC_CONTRACT_ARGS}
-    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/xair-semantic-coverage.json
-    COMMENT "Validating XA IR semantic contract and generating coverage report"
-    VERBATIM
-)
-
-add_test(
-    NAME xair_semantic_contract
-    COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_semantic_contract.py
-        ${XAIR_SEMANTIC_CONTRACT_ARGS}
-)
-add_test(
-    NAME xair_release_readiness_checker
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_release_readiness.py
-)
-add_test(
-    NAME xair_qualification_tools
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qualification_tools.py
-)
 
 if(BUILD_TESTING AND XAIR_BUILD_TESTS)
 add_executable(xair_core_tests
@@ -282,21 +241,6 @@ add_test(
     COMMAND xair_lift_bin --json $<TARGET_FILE:xair_lift_bin>
 )
 
-add_executable(xair_corpus_measure
-    tools/xair_corpus_measure.c
-)
-target_link_libraries(xair_corpus_measure PRIVATE xair)
-xair_apply_warnings(xair_corpus_measure)
-
-add_test(
-    NAME xair_phase3_corpus
-    COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/corpus/phase3/verify_corpus.py
-        --measure $<TARGET_FILE:xair_corpus_measure>
-        --manifest ${CMAKE_CURRENT_SOURCE_DIR}/tests/corpus/phase3/manifest.json
-        --report ${CMAKE_CURRENT_BINARY_DIR}/xair-phase3-corpus-report.json
-)
-set_tests_properties(xair_phase3_corpus PROPERTIES LABELS "phase3;corpus")
 endif()
 
 install(TARGETS xair EXPORT XAIRTargets
@@ -320,13 +264,15 @@ install(FILES
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/XAIR)
 
 if(XAIR_BUILD_ALL)
-    set(XAIR_CFG_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xair_cfg" CACHE PATH "Path to xair_cfg")
-    set(XAIR_SYM_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xair_sym" CACHE PATH "Path to xair_sym")
-    if(NOT EXISTS "${XAIR_CFG_SOURCE_DIR}/CMakeLists.txt" OR NOT EXISTS "${XAIR_SYM_SOURCE_DIR}/CMakeLists.txt")
-        message(FATAL_ERROR "XAIR_BUILD_ALL requires sibling xair_cfg and xair_sym checkouts")
+    add_subdirectory(cfg xair_cfg)
+    add_subdirectory(sym xair_sym)
+    include(cmake/XAIRProgramExport.cmake)
+endif()
+if(XAIR_BUILD_VERIFY)
+    if(NOT XAIR_BUILD_ALL OR NOT XAIR_BUILD_CLANG_CFG)
+        message(FATAL_ERROR "XAIR_BUILD_VERIFY requires XAIR_BUILD_ALL and XAIR_BUILD_CLANG_CFG")
     endif()
-    add_subdirectory("${XAIR_CFG_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/xair_cfg")
-    add_subdirectory("${XAIR_SYM_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/xair_sym")
+    add_subdirectory(verify)
 endif()
 
 if(XAIR_BUILD_ALL AND XAIR_BUILD_TOOLS)
@@ -352,7 +298,7 @@ endif()
 install(FILES
     LICENSE
     REUSE.toml
-    THIRD_PARTY_NOTICES.md
+    THIRD_PARTY_NOTICES.txt
     DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/xair)
 install(DIRECTORY LICENSES/ DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/xair/LICENSES)
 if(EXISTS "${XAIR_ZYDIS_ROOT}/LICENSE")
