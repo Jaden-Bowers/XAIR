@@ -1,5 +1,20 @@
 # Native and cross-frontend qualification
 
+## Functional accuracy
+
+The [four functional suites](benchmarks/README.md) passed in the Linux Release
+build. The original 640 libxml2 predicates retained all 448 prior decisions
+and resolved 103 positive and 89 negative unknowns. The final counts were
+349 true positives and 291 true negatives. The separate fixed-input suite
+resolved 5,120 unknowns across 14,336 queries. Both suites use the same
+eight classifiers and partly overlapping inputs.
+
+All 34 upstream checks and 3,072 compiler comparisons also passed. Each suite
+had zero observed false positives, false negatives, unknowns and invalid
+witnesses. These results describe the fixed functional samples only.
+
+## Earlier checks
+
 These results were obtained on x86-64 Ubuntu under WSL, using a Release build with Zydis, Clang 21 and the optional verifier. Follow the [build instructions](README.md#build-and-try-it), then run the checks with CTest.
 
 ```sh

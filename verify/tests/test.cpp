@@ -75,6 +75,29 @@ int main(int argc, char **argv) {
         assert(r.verdict == verdict && r.proposal == status && r.functions && r.ir_bytes);
         return r;
     };
+    auto immutable = dir / "immutable_records.c";
+    auto savedRecords = tmp / "immutable.xvi";
+    {
+        xv::Store db(savedRecords.string(), true);
+        db.lift(immutable.string(), {"--partial"});
+    }
+    for (bool saved : {false, true}) {
+        auto input = saved ? savedRecords : immutable;
+        open("indexed", false, saved, input, false, 0, 0, !saved);
+        uint64_t row = 1;
+        q.witness = &row;
+        q.witness_count = q.replay_only = 1;
+        check(XV_REACHABLE, XV_ACCEPTED);
+        row = 0;
+        check(XV_UNKNOWN, XV_REJECTED);
+        row = 3;
+        check(XV_UNKNOWN, XV_INCOMPLETE);
+        open("unbound", false, saved, input, false, 0, 0, !saved);
+        row = 0;
+        q.witness = &row;
+        q.witness_count = q.replay_only = 1;
+        check(XV_UNKNOWN, XV_INCOMPLETE);
+    }
     auto domains = dir / "domains.c";
     open("visit_states", false, false, domains);
     xv_predicate visits[] = {{"point", "n", XV_EQ, 3}, {"point", "total", XV_EQ, 5}};

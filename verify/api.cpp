@@ -1990,7 +1990,16 @@ void Run::check() {
                       s.program.abi.find(":idle-mutex-v1") != std::string::npos ||
                       s.program.abi.find(":pointer-tag-v1") != std::string::npos ||
                       s.program.abi.find(":record-array-v1") != std::string::npos;
-    if (!q.replay_only && !replayHeap && (cyclic || !small || combinations > 1)) {
+    // A fully specified scalar loop has one concrete execution. Use the same
+    // finite replay as for a straight-line singleton before spending its time
+    // budget on Horn search. Incomplete executions cannot prove exclusion.
+    bool scalarSingleton = small && combinations == 1 && !effect && !environment &&
+        std::none_of(f.slots.begin(), f.slots.end(), [](const Slot &s) { return s.pointer || s.fp; }) &&
+        std::none_of(f.code.begin(), f.code.end(), [](const Inst &i) {
+            return i.op == Op::call || i.op == Op::indirect || i.op == Op::choose ||
+                   i.op == Op::unsupported;
+        });
+    if (!q.replay_only && !replayHeap && ((cyclic && !scalarSingleton) || !small || combinations > 1)) {
         Answer ans;
         {
             SolverSlot lease;

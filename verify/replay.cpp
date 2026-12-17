@@ -54,6 +54,7 @@ struct Machine {
         return recordArrays.at(slot)->args.size() - 1;
     }
     std::map<Word, std::map<std::string, Word>> members;
+    std::map<Word, Word> immutableStride;
     std::unordered_set<Word> rawAccess;
     unsigned attempts = 0;
     Word failures = 0;
@@ -207,6 +208,16 @@ struct Machine {
     }
     Word access(Word token, const Slot &type, bool store, Word value = 0) {
         auto p = pointers.at(token);
+        if (!p.fieldPath.empty() && immutableStride.count(p.object)) {
+            auto row = immutableStride.at(p.object);
+            auto column = pointers.at(members.at(p.object).at(p.fieldPath));
+            auto &data = deref(column);
+            require(!store && p.offset % row == 0 &&
+                        p.offset / row < data.elements.size() &&
+                        type.bits == data.type->bits && type.pointer == data.type->pointer &&
+                        !type.fp && type.count == 1, "unsupported constant field access");
+            return data.elements.at(p.offset / row);
+        }
         auto &c = deref(p);
         require(!opaque.count(c.id), "opaque global access");
         require(!store || (!p.readOnly && !readonly.count(c.id)), "write to read-only storage");
@@ -743,7 +754,7 @@ struct Machine {
                         source = (op.imm >> 2) ? op.dst : op.a;
                     else if (op.op == Op::copy || op.op == Op::view || op.op == Op::cast)
                         source = origin(op.a);
-                    else if (op.op == Op::load) {
+                    else if (op.op == Op::load && !immutableStride.count(pointers.at(get(op.a)).object)) {
                         auto &ptr = pointers.at(get(op.a));
                         auto &src = deref(ptr);
                         if (src.type->count > 1) {
@@ -911,6 +922,14 @@ struct Machine {
             }
             case Op::field: {
                 auto p = pointers.at(get(op.a));
+                if (immutableStride.count(p.object)) {
+                    require(p.fieldPath.empty() && op.imm == immutableStride.at(p.object) &&
+                                !(p.offset % op.imm) && p.offset < deref(p).elements.size() &&
+                                members.at(p.object).count(op.name), "invalid constant record field");
+                    p.fieldPath = op.name;
+                    put(ptr(std::move(p)));
+                    break;
+                }
                 if (p.offset && !p.frame && recordArrays.count(p.slot)) {
                     auto count = recordCount(p.slot, op.imm);
                     require(p.offset % op.imm == 0 && p.offset / op.imm < count,
@@ -1165,6 +1184,32 @@ struct Machine {
                     std::vector<Word> actual;
                     for (auto id : op.args)
                         actual.push_back(get(id));
+                    if (name.rfind("@immutable:", 0) == 0) {
+                        auto &token = constants[name];
+                        require(op.imm && op.imm <= 4096, "invalid constant record extent");
+                        if (!token) {
+                            token = storage({"", 8, false, Id(op.imm)}, false);
+                            auto &p = pointers.at(token);
+                            p.readOnly = true;
+                            opaque.insert(p.object);
+                            readonly.insert(p.object);
+                        }
+                        put(token);
+                        break;
+                    }
+                    if (name.rfind("@column:", 0) == 0) {
+                        auto &p = pointers.at(actual.at(0));
+                        auto &col = pointers.at(actual.at(1));
+                        require(op.imm && op.imm <= 4096 && opaque.count(p.object) &&
+                                    readonly.count(p.object) && readonly.count(col.object) &&
+                                    deref(p).elements.size() == op.imm * deref(col).elements.size(),
+                                "invalid constant record column");
+                        auto row = immutableStride.emplace(p.object, op.imm);
+                        auto data = members[p.object].emplace(name.substr(8), actual.at(1));
+                        require(row.first->second == op.imm && data.first->second == actual.at(1),
+                                "inconsistent constant record");
+                        break;
+                    }
                     if (name.rfind("@format:", 0) == 0) {
                         put(formatOutput(*this, op, fn, actual));
                         break;

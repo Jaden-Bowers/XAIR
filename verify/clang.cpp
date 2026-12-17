@@ -645,6 +645,9 @@ class Lower {
             scalar(e->getType());
         if (auto *r = dyn_cast<DeclRefExpr>(e)) {
             auto *v = dyn_cast<VarDecl>(r->getDecl());
+            if (v && units.partial && !ctx.getLangOpts().CPlusPlus && v->hasGlobalStorage() &&
+                v->getType().isConstQualified() && v->getType()->isRecordType())
+                return {none, immutableRecords(v, v->getType(), 1)};
             if (v && v->hasGlobalStorage() && units.globalInputs && v->getType()->isRecordType() &&
                 !v->getType().isVolatileQualified() && !v->getType().isConstQualified() &&
                 !v->isWeak() && !v->hasAttr<AliasAttr>() && !v->hasAttr<AsmLabelAttr>() &&
@@ -1190,6 +1193,76 @@ class Lower {
         f.code.back().name = std::move(key);
         return id;
     }
+    // Store immutable C records as typed columns. Preserve the original row
+    // stride and object identity, without inventing values for padding bytes.
+    Id immutableRecords(const VarDecl *v, QualType row, unsigned n) {
+        auto *record = recordOf(row);
+        const VarDecl *owner = nullptr;
+        auto *init = v->getAnyInitializer(owner);
+        if (!record || !row.isConstQualified() || !n || n > 4096 ||
+            !init || !owner->hasConstantInitialization() || !owner->hasGlobalStorage() ||
+            owner->isWeak() || owner->getTLSKind() != VarDecl::TLS_None ||
+            owner->hasAttr<AliasAttr>() || owner->hasAttr<AsmLabelAttr>())
+            reject("unsupported constant record");
+        auto bytes = ctx.getTypeSizeInChars(row).getQuantity();
+        auto *val = owner->evaluateValue();
+        bool array = owner->getType()->isArrayType();
+        if (!val || bytes <= 0 || bytes > 4096 / n ||
+            (array && (!val->isArray() || val->getArrayInitializedElts() != n)))
+            reject("unsupported constant record extent");
+        auto key = "@immutable:" + globalName(owner);
+        auto root = result(scalar(ctx.getPointerType(row)), Op::call, none, none, n * bytes);
+        f.code.back().name = key;
+        unsigned i = 0;
+        for (auto *field : record->fields()) {
+            auto type = field->getType();
+            auto layout = fieldKey(field);
+            auto column = key + ":" + layout;
+            Id data;
+            if (type->isIntegerType() && !type->isBooleanType() && !type->isBitIntType()) {
+                auto bits = scalar(type).bits;
+                column += ':';
+                for (unsigned j = 0; j < n; ++j) {
+                    auto &item = array ? val->getArrayInitializedElt(j) : *val;
+                    if (!item.isStruct() || i >= item.getStructNumFields() ||
+                        !item.getStructField(i).isInt())
+                        reject("unsupported constant record field");
+                    auto x = item.getStructField(i).getInt().extOrTrunc(bits).getZExtValue();
+                    for (unsigned k = 0; k < bits; k += 4)
+                        column += "0123456789abcdef"[(x >> k) & 15];
+                }
+                data = result(scalar(ctx.getPointerType(type)), Op::call, none, none, bits);
+                f.code.back().name = "@array:" + column;
+            } else if (!array && type->isPointerType() && type->getPointeeType().isConstQualified() &&
+                       recordOf(type->getPointeeType())) {
+                auto *list = dyn_cast<InitListExpr>(init->IgnoreParens());
+                if (!list || i >= list->getNumInits())
+                    reject("missing record table");
+                auto *expr = list->getInit(i);
+                Id value;
+                if (expr->isNullPointerConstant(ctx, Expr::NPC_NeverValueDependent) ||
+                    (val->isStruct() && i < val->getStructNumFields() &&
+                     val->getStructField(i).isLValue() && val->getStructField(i).isNullPointer()))
+                    value = result(scalar(type), Op::constant);
+                else {
+                    auto *cast = dyn_cast<ImplicitCastExpr>(expr->IgnoreParens());
+                    if (!cast || cast->getCastKind() != CK_ArrayToPointerDecay ||
+                        !ctx.hasSameType(cast->getType(), type))
+                        reject("unsupported record table pointer");
+                    value = dataAddress(cast->getSubExpr()->IgnoreParens(), type);
+                }
+                data = result(scalar(ctx.getPointerType(type)), Op::call);
+                f.code.back().name = "@table:" + column;
+                f.code.back().args = {value};
+            } else
+                reject("unsupported immutable field");
+            auto &op = f.code[emit(Op::call, none, none, none, bytes)];
+            op.name = "@column:" + layout;
+            op.args = {root, data};
+            ++i;
+        }
+        return root;
+    }
     Id dataAddress(const Expr *expr, QualType pointer) {
         if (auto *predefined = dyn_cast<PredefinedExpr>(expr);
             predefined && predefined->getFunctionName() && !ctx.getLangOpts().CPlusPlus)
@@ -1228,6 +1301,9 @@ class Lower {
         if (!a)
             reject("nonconstant array extent");
         auto n = a->getSize().getLimitedValue(4097);
+        if (units.partial && !ctx.getLangOpts().CPlusPlus && decl && !linked &&
+            array->getElementType().isConstQualified() && recordOf(array->getElementType()))
+            return immutableRecords(decl, array->getElementType(), unsigned(n));
         auto elem = scalar(array->getElementType());
         if (!n || n > 4096 || elem.bits < 8)
             reject("unsupported constant array");

@@ -96,6 +96,22 @@ static void compare(const char *file, bool indexed) {
 #endif
     auto program = openEntry(file, "transform", indexed);
     auto loops = openEntry(file, "condition_loop", indexed);
+    {
+        xv_range only{"x", 15, 15};
+        xv_request fixed{};
+        fixed.ranges = &only;
+        fixed.range_count = fixed.max_cases = 1;
+        fixed.target = {"$return", "$result", XV_EQ, condition_loop(15)};
+        // A truncated loop does not prove exclusion, even on a singleton.
+        fixed.max_steps = 1;
+        assert(loops.check(fixed).verdict == XV_UNKNOWN);
+        fixed.max_steps = 0;
+        auto hit = loops.check(fixed);
+        assert(hit.verdict == XV_REACHABLE && hit.witness.size() == 1 && hit.witness[0] == 15);
+        fixed.target.value ^= 1;
+        auto miss = loops.check(fixed);
+        assert(miss.verdict == XV_UNREACHABLE && miss.cases == 1 && !miss.solver_us);
+    }
     xv_request q{};
     q.target = {"$return", "$result", XV_EQ, 0};
     std::set<unsigned> observed;

@@ -38,6 +38,10 @@ write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/XAIRVerifyConfigVe
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/XAIRVerifyConfig.cmake"
               "${CMAKE_CURRENT_BINARY_DIR}/XAIRVerifyConfigVersion.cmake"
         DESTINATION "${verify_cmake_dir}")
+option(XAIR_BUILD_ACCURACY "Build functional accuracy drivers (requires GCC and Clang)" OFF)
+if(XAIR_BUILD_ACCURACY)
+    add_subdirectory(benchmarks)
+endif()
 if(BUILD_TESTING)
     # Exercise a standalone downstream build without inheriting instrumentation.
     if(NOT CMAKE_CROSSCOMPILING AND NOT XAIR_ENABLE_SANITIZERS
