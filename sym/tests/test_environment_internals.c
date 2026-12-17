@@ -182,6 +182,8 @@ static void test_builtin_environment_edges(void) {
     assert(test_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64, XAIR_CC_WIN64,
         UINT64_C(0x00010001), 0x70000000u, 4096u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
     assert(test_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64, XAIR_CC_WIN64,
+        UINT64_C(0x00010002), 0x70000000u, 4096u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
+    assert(test_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64, XAIR_CC_WIN64,
         XAIR_SYM_BUILTIN_MODEL_VERSION, 0x70000000u, 0u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
     assert(test_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64, XAIR_CC_WIN64,
         XAIR_SYM_BUILTIN_MODEL_VERSION, UINT64_MAX - 3u, 8u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);

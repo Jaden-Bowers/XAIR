@@ -88,6 +88,12 @@ the selected IOCTL transfer method. This is a conditional request model:
 the CLI reports `unknown` as its overall verdict and a `model_verdict` for
 the selected request assumptions. The C library exposes the initializer in
 [`xair_sym_wdm.h`](sym/include/xair_sym/xair_sym_wdm.h).
+Library consumers can seed `DriverEntry` with
+`xair_sym_wdm_driver_entry_initialize`, read a concrete `MajorFunction` slot
+with `xair_sym_wdm_dispatch_target`, then use `xair_sym_state_reenter` and
+`xair_sym_wdm_dispatch_initialize` to analyze a request from that path.
+Symbolic callback pointers remain unresolved; the CLI does not automate this
+handoff.
 
 With Visual Studio, use `build/Release/xair.exe`. For an embedded application,
 link the CMake targets `XAIR::xair`, `XAIR::cfg`, and `XAIR::sym`. The optional

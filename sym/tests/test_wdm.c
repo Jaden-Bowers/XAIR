@@ -103,21 +103,29 @@ static void test_method(unsigned method, unsigned extension_length,
 static void test_dispatch_state_handoff(void) {
     xair_module *module = NULL;
     xair_block_id setup, dispatch;
-    xair_value_id setup_value, setup_rsp, rcx, rdx, dispatch_rsp;
+    xair_value_id setup_value, setup_rsp, setup_rcx, setup_rdx;
+    xair_value_id rcx, rdx, dispatch_rsp;
     xair_sym_context *context = NULL;
     xair_sym_state *initial = NULL, *continued = NULL, *alternate = NULL;
     xair_sym_environment *environment = NULL;
     xair_sym_wdm_request_options options;
     xair_sym_wdm_request request;
+    xair_sym_wdm_driver_options driver_options;
+    xair_sym_wdm_driver_entry driver;
     xair_sym_expr_id value, condition, loaded, first_arg, second_arg;
     xair_sym_taint_id taint, actual_taint;
     xair_sym_object_id object;
+    uint64_t target;
     assert(xair_module_create(&module) == XAIR_OK);
     assert(xair_block_create(module, "setup", &setup) == XAIR_OK);
     assert(xair_block_add_param(module, setup, xair_type_i(64),
         "setup_value", &setup_value) == XAIR_OK);
     assert(xair_block_add_param(module, setup, xair_type_addr(64),
         "rsp", &setup_rsp) == XAIR_OK);
+    assert(xair_block_add_param(module, setup, xair_type_addr(64),
+        "rcx", &setup_rcx) == XAIR_OK);
+    assert(xair_block_add_param(module, setup, xair_type_addr(64),
+        "rdx", &setup_rdx) == XAIR_OK);
     assert(xair_set_return(module, setup, NULL, 0) == XAIR_OK);
     assert(xair_block_create(module, "dispatch", &dispatch) == XAIR_OK);
     assert(xair_block_add_param(module, dispatch, xair_type_addr(64), "rcx", &rcx) == XAIR_OK);
@@ -134,6 +142,29 @@ static void test_dispatch_state_handoff(void) {
         0x1000u, UINT64_C(0x90000000), &environment) == XAIR_SYM_OK);
     assert(xair_sym_state_attach_environment(initial, environment) == XAIR_SYM_OK);
     xair_sym_environment_destroy(environment);
+    xair_sym_wdm_driver_options_init(&driver_options);
+    driver_options.layout = XAIR_SYM_WDM_LAYOUT_X64_28000;
+    assert(xair_sym_wdm_driver_entry_initialize(context, initial, module, setup,
+        &driver_options, &driver) == XAIR_SYM_OK);
+    assert(xair_sym_state_get_value(initial, setup_rcx, &value) == XAIR_SYM_OK);
+    assert(xair_sym_state_get_value(initial, setup_rdx, &value) == XAIR_SYM_OK);
+    assert(xair_sym_wdm_dispatch_target(initial, driver_options.layout,
+        driver.driver_object, 0x0eu, &target) == XAIR_SYM_ERR_UNSUPPORTED);
+    assert(xair_sym_wdm_dispatch_target(initial, driver_options.layout,
+        driver.driver_object, 0x1cu, &target) == XAIR_SYM_ERR_BAD_ARG);
+    {
+        size_t byte_i;
+        for (byte_i = 0; byte_i < 8u; ++byte_i) {
+            assert(xair_sym_const(context, 8,
+                (UINT64_C(0x140001000) >> (byte_i * 8u)) & 0xffu,
+                &value) == XAIR_SYM_OK);
+            assert(xair_sym_memory_store8(initial,
+                driver.driver_object + 0xe0u + byte_i, value) == XAIR_SYM_OK);
+        }
+    }
+    assert(xair_sym_wdm_dispatch_target(initial, driver_options.layout,
+        driver.driver_object, 0x0eu, &target) == XAIR_SYM_OK &&
+        target == UINT64_C(0x140001000));
     assert(xair_sym_object_add(initial, UINT64_C(0x70000000), 0x1000u, 3u,
         &object) == XAIR_SYM_OK);
     assert(xair_sym_const(context, 8, 0x77u, &value) == XAIR_SYM_OK);
@@ -167,6 +198,9 @@ static void test_dispatch_state_handoff(void) {
     assert(continued->completeness == XAIR_SYM_INCOMPLETE &&
         continued->unresolved_operations == 2 &&
         continued->constraints == initial->constraints);
+    assert(xair_sym_wdm_dispatch_target(continued, driver_options.layout,
+        driver.driver_object, 0x0eu, &target) == XAIR_SYM_OK &&
+        target == UINT64_C(0x140001000));
     assert(xair_sym_state_get_value(continued, setup_value, &value) == XAIR_SYM_ERR_BAD_ARG);
     assert(xair_sym_state_get_value(continued, dispatch_rsp, &value) == XAIR_SYM_OK);
     {

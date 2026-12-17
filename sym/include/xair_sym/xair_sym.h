@@ -258,7 +258,7 @@ typedef struct {
     uint8_t enable_minimal_process_environment;
 } xair_sym_process_options;
 
-#define XAIR_SYM_BUILTIN_MODEL_VERSION UINT64_C(0x00010002)
+#define XAIR_SYM_BUILTIN_MODEL_VERSION UINT64_C(0x00010003)
 
 typedef enum {
     XAIR_SYM_MODEL_UNKNOWN = 0,

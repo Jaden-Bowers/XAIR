@@ -33,8 +33,36 @@ typedef struct {
     uint64_t mdl;
 } xair_sym_wdm_request;
 
+typedef struct {
+    uint32_t struct_size;
+    uint32_t layout;
+    uint64_t driver_object_base;
+    uint64_t registry_path_base;
+} xair_sym_wdm_driver_options;
+
+typedef struct {
+    uint64_t driver_object;
+    uint64_t registry_path;
+} xair_sym_wdm_driver_entry;
+
 void xair_sym_wdm_request_options_init(xair_sym_wdm_request_options *options);
 void xair_sym_wdm_process_options_init(xair_sym_process_options *options);
+void xair_sym_wdm_driver_options_init(xair_sym_wdm_driver_options *options);
+
+/* Seed DriverEntry's DriverObject and RegistryPath arguments. Kernel-owned
+ * fields are symbolic until the caller or analyzed driver establishes them.
+ * On error, discard the partially initialized state. */
+xair_sym_status xair_sym_wdm_driver_entry_initialize(
+    xair_sym_context *context, xair_sym_state *state,
+    const xair_module *module, xair_block_id entry,
+    const xair_sym_wdm_driver_options *options,
+    xair_sym_wdm_driver_entry *out_entry);
+
+/* Read a literal dispatch pointer written to MajorFunction[major]. Returns
+ * unsupported when any byte is unknown or the slot is unavailable. */
+xair_sym_status xair_sym_wdm_dispatch_target(
+    xair_sym_state *state, uint32_t layout, uint64_t driver_object,
+    uint8_t major, uint64_t *out_target);
 
 /* Seed a dispatch entry for a user-mode DeviceIoControl request. The caller
  * retains ownership of state. On error, discard the partially initialized

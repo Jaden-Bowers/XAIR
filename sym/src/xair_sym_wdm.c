@@ -9,6 +9,9 @@
 #define WDM_DEFAULT_BASE UINT64_C(0xffffa10000000000)
 #define WDM_DEFAULT_USER_BASE UINT64_C(0x0000510000000000)
 #define WDM_MAX_BUFFER_SIZE 65536u
+#define WDM_DRIVER_OBJECT_SIZE 0x150u
+#define WDM_DRIVER_MAJOR_OFFSET 0x70u
+#define WDM_DRIVER_MAX_MAJOR 0x1bu
 
 static xair_sym_status map_symbolic_object(xair_sym_context *context,
     xair_sym_state *state, uint64_t base, size_t size, uint32_t permissions) {
@@ -20,7 +23,8 @@ static xair_sym_status map_symbolic_object(xair_sym_context *context,
     for (i = 0; i < size; ++i) {
         char name[96];
         xair_sym_expr_id value;
-        (void)snprintf(name, sizeof(name), "wdm_%016" PRIx64 "_%zu", base, i);
+        (void)snprintf(name, sizeof(name), "wdm_%016" PRIx64 "_%zu_%zu",
+            base, i, context->expression_count);
         status = xair_sym_symbol(context, 8, name, &value);
         if (status == XAIR_SYM_OK) status = xair_sym_memory_initialize8(state, base + i, value);
         if (status != XAIR_SYM_OK) return status;
@@ -102,6 +106,77 @@ void xair_sym_wdm_process_options_init(xair_sym_process_options *options) {
     options->stack_base = UINT64_C(0xffffa20000000000);
     options->gs_base = UINT64_C(0xffffa30000000000);
     options->heap_base = UINT64_C(0xffffa40000000000);
+}
+
+void xair_sym_wdm_driver_options_init(xair_sym_wdm_driver_options *options) {
+    if (options == NULL) return;
+    memset(options, 0, sizeof(*options));
+    options->struct_size = (uint32_t)sizeof(*options);
+}
+
+xair_sym_status xair_sym_wdm_driver_entry_initialize(
+    xair_sym_context *context, xair_sym_state *state,
+    const xair_module *module, xair_block_id entry,
+    const xair_sym_wdm_driver_options *options,
+    xair_sym_wdm_driver_entry *out_entry) {
+    xair_sym_wdm_driver_entry result = {0};
+    xair_sym_status status;
+    if (out_entry != NULL) memset(out_entry, 0, sizeof(*out_entry));
+    if (context == NULL || state == NULL || module == NULL || options == NULL ||
+        out_entry == NULL || options->struct_size != sizeof(*options) ||
+        options->layout != XAIR_SYM_WDM_LAYOUT_X64_28000 ||
+        state->context != context || state->module != module || state->block != entry ||
+        state->abi != XAIR_CC_WIN64) return XAIR_SYM_ERR_BAD_ARG;
+    result.driver_object = options->driver_object_base != 0 ?
+        options->driver_object_base : WDM_DEFAULT_BASE + 8u * WDM_SLOT_SIZE;
+    result.registry_path = options->registry_path_base != 0 ?
+        options->registry_path_base : WDM_DEFAULT_BASE + 9u * WDM_SLOT_SIZE;
+    if ((result.driver_object & (WDM_SLOT_SIZE - 1u)) != 0 ||
+        (result.registry_path & (WDM_SLOT_SIZE - 1u)) != 0 ||
+        result.driver_object < UINT64_C(0xffff800000000000) ||
+        result.registry_path < UINT64_C(0xffff800000000000) ||
+        result.driver_object > UINT64_MAX - WDM_DRIVER_OBJECT_SIZE ||
+        result.registry_path > UINT64_MAX - 16u)
+        return XAIR_SYM_ERR_BAD_ARG;
+    status = map_symbolic_object(context, state, result.driver_object,
+        WDM_DRIVER_OBJECT_SIZE, 3u);
+    if (status == XAIR_SYM_OK)
+        status = map_symbolic_object(context, state, result.registry_path, 16u, 3u);
+    if (status == XAIR_SYM_OK)
+        status = bind_argument(context, state, module, entry,
+            "rcx", "arg0", result.driver_object);
+    if (status == XAIR_SYM_OK)
+        status = bind_argument(context, state, module, entry,
+            "rdx", "arg1", result.registry_path);
+    if (status != XAIR_SYM_OK) return status;
+    *out_entry = result;
+    return XAIR_SYM_OK;
+}
+
+xair_sym_status xair_sym_wdm_dispatch_target(
+    xair_sym_state *state, uint32_t layout, uint64_t driver_object,
+    uint8_t major, uint64_t *out_target) {
+    uint64_t value = 0, address;
+    size_t i;
+    if (out_target != NULL) *out_target = 0;
+    if (state == NULL || out_target == NULL || state->abi != XAIR_CC_WIN64 ||
+        layout != XAIR_SYM_WDM_LAYOUT_X64_28000 || major > WDM_DRIVER_MAX_MAJOR ||
+        driver_object > UINT64_MAX - WDM_DRIVER_MAJOR_OFFSET -
+            (uint64_t)major * 8u - 7u) return XAIR_SYM_ERR_BAD_ARG;
+    address = driver_object + WDM_DRIVER_MAJOR_OFFSET + (uint64_t)major * 8u;
+    for (i = 0; i < 8u; ++i) {
+        xair_sym_expr_id byte;
+        const xair_sym_expr *expression;
+        if (xair_sym_memory_load8(state, address + i, &byte) != XAIR_SYM_OK)
+            return XAIR_SYM_ERR_UNSUPPORTED;
+        expression = state->context->expressions[byte];
+        if (expression->kind != XAIR_SYM_EXPR_CONST || expression->bits != 8)
+            return XAIR_SYM_ERR_UNSUPPORTED;
+        value |= (expression->immediate & UINT64_C(0xff)) << (i * 8u);
+    }
+    if (value == 0) return XAIR_SYM_ERR_UNSUPPORTED;
+    *out_target = value;
+    return XAIR_SYM_OK;
 }
 
 xair_sym_status xair_sym_wdm_dispatch_initialize(
