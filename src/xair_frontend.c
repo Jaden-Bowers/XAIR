@@ -748,10 +748,15 @@ static xair_status x86_emit_modeled_instruction(
     size_t input_count = 0, result_count = 0, written_count = 0, i;
     size_t memory_result_index = SIZE_MAX;
     char semantic[64];
+    const char *mnemonic = xair_x86_mnemonic_name(inst->mnemonic);
     xair_status status;
     memset(&attributes, 0, sizeof(attributes));
+    if (inst->mnemonic == XAIR_X86_MNEMONIC_OTHER) {
+        const char *decoded = xair_x86_decoder_mnemonic_name(inst->decoder_mnemonic);
+        if (strcmp(decoded, "unknown") != 0) mnemonic = decoded;
+    }
     (void)snprintf(semantic, sizeof(semantic), "x86.%s.%s", intrinsic ? "intrinsic" : "opaque",
-        xair_x86_mnemonic_name(inst->mnemonic));
+        mnemonic);
     attributes.kind = intrinsic ? XAIR_ATTR_INTRINSIC : XAIR_ATTR_OPAQUE;
     attributes.flag_reads = inst->flags_read;
     attributes.flag_writes = inst->flags_written | inst->flags_undefined;

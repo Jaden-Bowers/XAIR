@@ -72,7 +72,8 @@ It returns `possible` or `impossible` only
 when the CFG and bounded symbolic exploration are complete. Otherwise it
 returns `unknown` with the phase and completion status. This is a narrow
 binary query interface. It does not yet support instruction-level query points,
-memory effects, concrete witness replay, or kernel callback scheduling.
+memory effect queries, interprocedural binary calls, concrete witness replay, or
+kernel callback scheduling.
 The JSON reports processed states, forks, and budget hits so an incomplete
 query can be diagnosed. Sequential peak memory is unmeasured and reported
 as `null`. `MOVNTI` is lifted for
