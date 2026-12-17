@@ -1,5 +1,8 @@
 #pragma once
 #include "engine.hpp"
+#include <charconv>
+#include <cmath>
+#include <cstring>
 
 namespace xv {
 // A bounded, locale-independent subset of C vsnprintf. Never pass a modeled
@@ -85,6 +88,21 @@ Word formatOutput(Machine &m, const Inst &op, const Function &fn, const std::vec
                     value = string(take('s'), precision);
                 else
                     value += static_cast<char>(take('i') & 255);
+            } else if (spec == 'f') {
+                require(!length && !pad && index < types.size() && types[index] == 'd',
+                        "unsupported floating format");
+                auto id = 4 + index++;
+                require(slot(id).fp && slot(id).bits == 64 && !slot(id).pointer,
+                        "invalid floating argument");
+                double number;
+                static_assert(sizeof(number) == sizeof(Word));
+                std::memcpy(&number, &a[id], sizeof(number));
+                require(std::isfinite(number), "nonfinite floating argument");
+                char buffer[limit];
+                auto result = std::to_chars(buffer, buffer + limit, number,
+                                            std::chars_format::fixed, hasPrecision ? precision : 6);
+                require(result.ec == std::errc{}, "floating output limit");
+                value.assign(buffer, result.ptr);
             } else {
                 bool sign = spec == 'd' || spec == 'i';
                 require((sign || spec == 'u' || spec == 'x' || spec == 'X' || spec == 'o') &&

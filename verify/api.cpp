@@ -245,6 +245,11 @@ Program bindObjects(Program p, const xv_config &cfg) {
         for (const auto &op : fn.code) {
             if (op.op != Op::call)
                 continue;
+            if (op.name.rfind("@environment:", 0) == 0) {
+                globals.emplace(op.name, Slot{op.name, 1});
+                if (p.abi.find(":environment-v1") == std::string::npos)
+                    p.abi += ":environment-v1";
+            }
             if (op.name.rfind("@array-state:", 0) == 0 || op.name.rfind("@opaque:", 0) == 0) {
                 auto &type = fn.slots.at(op.dst).type;
                 auto [it, added] = owners.emplace(op.name, type);
@@ -322,8 +327,11 @@ Program bindObjects(Program p, const xv_config &cfg) {
         auto at = f.params;
         require(at <= f.slots.size(), "invalid allocator parameters");
         std::vector<Slot> extra;
-        for (auto &[key, s] : globals)
+        for (auto &[key, s] : globals) {
+            if (key.rfind("@pointer-state:@opaque:", 0) == 0 && p.callbackBodies.count(s.type))
+                s.bits = 8;
             extra.push_back(s);
+        }
         if (allocation)
             extra.push_back({"$alloc_fail", 32});
         f.slots.insert(f.slots.begin() + at, extra.begin(), extra.end());
@@ -454,6 +462,9 @@ void Run::check() {
         auto &v = f.slots[i];
         require(!v.pointer && v.count == 1, "entry requires scalar bindings");
         goal.inputs.push_back({i, 0, mask(v.bits)});
+        if (v.bits == 8 && v.name.rfind("@pointer-state:@opaque:", 0) == 0 &&
+            s.program.callbackBodies.count(v.type))
+            goal.inputs.back().hi = s.program.callbackBodies.at(v.type).size() + 1;
     }
     for (auto &op : f.code)
         if (op.op == Op::choose)
@@ -716,6 +727,21 @@ void Run::check() {
             // A failed probe is never an exclusion.
         }
     }
+    if (!q.replay_only && !small && s.program.abi.find(":environment-v1") != std::string::npos) {
+        for (auto &r : goal.inputs) {
+            if (limit < 32 || f.slots[r.slot].name.rfind("@environment:", 0) != 0 || !r.hi)
+                continue;
+            auto probe = args;
+            probe[r.slot] = 1;
+            --limit;
+            try {
+                if (replay(*this, probe, 16384)) {
+                    accept("replayed explicit environment");
+                    return;
+                }
+            } catch (const std::exception &) { /* A probe never proves exclusion. */ }
+        }
+    }
     if (!small && !q.replay_only && limit >= 32 &&
         s.program.abi.find(":member-alias(") != std::string::npos) {
         // A field-sized copy may need more space than the scalar buffer.
@@ -762,7 +788,14 @@ void Run::check() {
                     [](auto &v) { return v.name.rfind("@state:", 0) == 0; }))) {
         // Initial state is independent of the pointer graph and allocator
         // choices. Vary them together without relaxing any supplied ranges.
-        for (unsigned k = 0; k < 12; ++k) {
+        unsigned alternatives = 0;
+        for (auto &r : goal.inputs)
+            if (f.slots[r.slot].name.rfind("@pointer-state:@opaque:", 0) == 0 &&
+                s.program.callbackBodies.count(f.slots[r.slot].type))
+                alternatives = std::max(alternatives, unsigned(r.hi > 1 ? r.hi - 1 : 0));
+        // A null context may select a global callback table. Keep the
+        // other roots live so the selected callback can operate on them.
+        for (unsigned k = 0; k < 12 + std::min(16u, 2 * alternatives); ++k) {
             auto probe = args;
             for (auto &range : goal.inputs) {
                 auto &slot = f.slots[range.slot];
@@ -775,16 +808,19 @@ void Run::check() {
                     v = (k & 1) ? 1 : 0;
                 probe[range.slot] = std::clamp(v, range.lo, range.hi);
             }
-            if (k & 1)
+            if ((k & 1) || k >= 12)
                 for (auto &range : goal.inputs)
                     if (s.program.stateLinks.count(f.slots[range.slot].name) ||
                         (k >= 8 && f.slots[range.slot].name.rfind("@pointer-state:", 0) == 0 &&
                          f.slots[range.slot].type.rfind("@callback-zero:", 0) == 0))
-                        probe[range.slot] = range.hi;
+                        probe[range.slot] = std::clamp(Word(k >= 12 ? 2 + (k - 12) / 2 : 1),
+                                                       range.lo, range.hi);
             for (auto &op : f.code)
                 if (op.op == Op::choose) {
                     auto &r = goal.inputs.at(op.a);
-                    Word v = (k & 2) ? 1 : 0;
+                    Word v = ((k & 2) || k >= 12) ? 1 : 0;
+                    if (k >= 12 && (k & 1) && !op.a)
+                        v = 0;
                     if (k >= 8 && f.slots[op.a].name.find('[') != std::string::npos)
                         v = 0;
                     probe[op.a] = std::clamp(v, r.lo, r.hi);
@@ -817,6 +853,8 @@ void Run::check() {
                 return false;
             for (auto id : pointerStates)
                 probe[id] = goal.inputs[id].lo;
+            if (!valid(probe))
+                return false;
             --limit;
             try {
                 if (replay(*this, probe, slice)) {
@@ -832,13 +870,134 @@ void Run::check() {
         for (auto &i : f.code)
             if (i.op == Op::choose)
                 selectors.push_back(i.a);
+        if (effect && limit >= 48 &&
+            (s.program.abi.find(":record-array-v1") != std::string::npos ||
+             s.program.abi.find(":pointer-tag-v1") != std::string::npos)) {
+            // Try an empty first bucket followed by a populated record.
+            std::set<Id> heads, tails;
+            auto contiguous = [](const Inst &op) {
+                return op.op == Op::choose && op.name.empty() && !(op.imm >> 2) &&
+                       op.args.size() >= 3 && op.args.front() == op.args.back();
+            };
+            for (auto &op : f.code)
+                if (contiguous(op) && f.records.count(op.args.front()) && f.records.count(op.args[1])) {
+                    for (auto &[key, id] : f.records.at(op.args.front()))
+                        heads.insert(id);
+                    for (auto &[key, id] : f.records.at(op.args[1]))
+                        tails.insert(id);
+                }
+            // Identify scalar siblings of the table and the payload of
+            // its first live element. Keep optional filters null.
+            std::set<Id> counts, payload, tables;
+            bool callbackInput = false;
+            for (auto &op : f.code)
+                if (op.op == Op::choose && !op.args.empty()) {
+                    if (contiguous(op))
+                        tables.insert(op.dst);
+                    if (op.name.rfind("@callback-zero:", 0) == 0 &&
+                        f.slots[op.a].name.find('[') == std::string::npos)
+                        callbackInput = true;
+                    if (tails.count(op.dst) && f.records.count(op.args.front()))
+                        for (auto &[key, id] : f.records.at(op.args.front()))
+                            payload.insert(id);
+                }
+            for (auto &[root, fields] : f.records)
+                if (std::any_of(fields.begin(), fields.end(),
+                                [&](auto &item) { return tables.count(item.second); }))
+                    for (auto &[key, id] : fields)
+                        counts.insert(id);
+            unsigned retries = 20;
+            for (Word pick : {1u, 3u, 4u, 5u}) {
+                auto probe = args;
+                if (!tails.empty() && !counts.empty()) {
+                    for (auto &r : goal.inputs) {
+                        Word value = counts.count(r.slot) ? 2 : tails.count(r.slot) || payload.count(r.slot);
+                        probe[r.slot] = std::clamp(value, r.lo, r.hi);
+                    }
+                    for (auto &op : f.code)
+                        if (op.op == Op::choose && !op.args.empty()) {
+                            auto &r = goal.inputs.at(op.a);
+                            bool root = f.slots[op.a].name.find('[') == std::string::npos;
+                            Word value = 0;
+                            if (contiguous(op))
+                                value = op.args.size();
+                            else if (root && !op.name.empty())
+                                value = pick;
+                            else if ((root || tails.count(op.dst)) && f.records.count(op.args.front()))
+                                value = 1;
+                            probe[op.a] = std::clamp(value, r.lo, r.hi);
+                        }
+                    if (explore(probe, "replayed record payload"))
+                        return;
+                }
+                for (auto &r : goal.inputs) {
+                    auto &slot = f.slots[r.slot];
+                    Word value = heads.count(r.slot) ? 0 : 2;
+                    if (slot.bits == 8 && slot.name.size() >= 3 && slot.name.back() == ']')
+                        value = pick != 3 && slot.name.substr(slot.name.size() - 3) == "[0]";
+                    probe[r.slot] = std::clamp(value, r.lo, r.hi);
+                }
+                for (auto &op : f.code)
+                    if (op.op == Op::choose) {
+                        auto &r = goal.inputs[op.a];
+                        Word value = contiguous(op) ? op.args.size() : !heads.count(op.dst);
+                        if (value && op.name == "@opaque-tag")
+                            value = op.args.size();
+                        else if (value && !op.name.empty())
+                            value = pick == 3 ? op.args.size() : pick;
+                        else if (callbackInput && pick == 3 && !op.args.empty() &&
+                                 f.slots[op.a].name.find('[') == std::string::npos &&
+                                 f.slots.at(op.args.front()).bits == 8 &&
+                                 f.slots.at(op.args.front()).count > 1)
+                            value = 0;
+                        probe[op.a] = std::clamp(value, r.lo, r.hi);
+                    }
+                guide = true;
+                bool hit = explore(probe, "replayed sparse record array");
+                guide = false;
+                if (hit)
+                    return;
+                // Empty buckets and computed keys often occur together.
+                // Retry observed key comparisons with trailing links absent.
+                if (s.program.abi.find(":pointer-tag-v1") != std::string::npos) {
+                    auto first = hints;
+                    for (auto [id, value] : first) {
+                        if (!retries || !tails.count(id) || id >= f.params ||
+                            value <= 2 || value == probe[id])
+                            continue;
+                        auto next = probe;
+                        next[id] = value;
+                        --retries;
+                        if (explore(next, "replayed computed key"))
+                            return;
+                        for (auto &op : f.code)
+                            if (retries && op.op == Op::choose && tails.count(op.dst) &&
+                                op.name.empty() && !goal.inputs[op.a].lo) {
+                                --retries;
+                                next[op.a] = 0;
+                                if (explore(next, "replayed partial key"))
+                                    return;
+                                next[op.a] = probe[op.a];
+                            }
+                    }
+                }
+            }
+        }
         if (effect && limit >= 48 && !s.program.callbackBodies.empty()) {
             for (auto &[type, names] : s.program.callbackBodies)
                 for (size_t i = 0; i < names.size() && limit >= 2; ++i)
-                    for (Word seed : {1u, 0u}) {
+                    for (Word seed : {1u, 0u, 2u}) {
+                        if (!limit)
+                            break;
                         auto probe = args;
-                        for (auto &r : goal.inputs)
-                            probe[r.slot] = std::clamp(seed, r.lo, r.hi);
+                        for (auto &r : goal.inputs) {
+                            // An entry can request a nonempty batch of
+                            // records whose own element counts are zero.
+                            auto &name = f.slots[r.slot].name;
+                            Word value = seed == 2 ? Word(!name.empty() && name.front() != '$' &&
+                                                         name.find('[') == std::string::npos) : seed;
+                            probe[r.slot] = std::clamp(value, r.lo, r.hi);
+                        }
                         for (auto &op : f.code)
                             if (op.op == Op::choose) {
                                 auto &r = goal.inputs.at(op.a);
@@ -848,6 +1007,44 @@ void Run::check() {
                         if (explore(probe, "replayed source callback"))
                             return;
                     }
+            // An empty chain can still dispatch through its enclosing
+            // record. Supply the callback with at most one private link.
+            unsigned sparse = 12;
+            for (auto &[type, names] : s.program.callbackBodies)
+                for (size_t i = 0; i < names.size() && limit >= 16 && sparse; ++i) {
+                    auto probe = args;
+                    for (auto &r : goal.inputs)
+                        probe[r.slot] = std::clamp(Word(1), r.lo, r.hi);
+                    std::vector<Id> links;
+                    bool bound = false;
+                    for (auto &op : f.code)
+                        if (op.op == Op::choose) {
+                            auto &r = goal.inputs.at(op.a);
+                            if (op.name == type) {
+                                Word choice = op.args.size() - names.size() + i + 1;
+                                probe[op.a] = std::clamp(choice, r.lo, r.hi);
+                                bound |= probe[op.a] == choice;
+                            } else if (f.slots[op.a].name.find('[') != std::string::npos) {
+                                probe[op.a] = r.lo;
+                                if (op.name.empty() && r.hi && !r.lo && links.size() < 4)
+                                    links.push_back(op.a);
+                            }
+                        }
+                    if (!bound)
+                        continue;
+                    --sparse;
+                    if (explore(probe, "replayed sparse callback"))
+                        return;
+                    for (auto id : links) {
+                        if (!sparse)
+                            break;
+                        --sparse;
+                        probe[id] = 1;
+                        if (explore(probe, "replayed callback with data"))
+                            return;
+                        probe[id] = 0;
+                    }
+                }
         }
         if (effect && limit >= 48 &&
             s.program.abi.find(":callback-output-byte-v1") != std::string::npos &&
@@ -1204,6 +1401,22 @@ void Run::check() {
                     }
                     if (explore(probe, "replayed packed descriptor"))
                         return;
+                    unsigned callbacks = 12;
+                    for (auto &[type, names] : s.program.callbackBodies)
+                        for (size_t i = 0; i < names.size() && callbacks && limit >= 16; ++i) {
+                            auto selected = probe;
+                            for (auto &op : f.code)
+                                if (op.op == Op::choose && op.name == type) {
+                                    auto &r = goal.inputs[op.a];
+                                    Word choice = op.args.size() - names.size() + i + 1;
+                                    selected[op.a] = std::clamp(choice, r.lo, r.hi);
+                                }
+                            if (selected != probe) {
+                                --callbacks;
+                                if (explore(selected, "replayed packed callback"))
+                                    return;
+                            }
+                        }
                     // Disable one optional stage while preserving both
                     // descriptor values and all function inputs.
                     // Prefer direct fields of argument records. Unrelated
@@ -1769,8 +1982,15 @@ void Run::check() {
         }
         limit -= samples;
     }
-    bool boundedChars = s.program.abi.find(":bounded-chars-v1") != std::string::npos;
-    if (!q.replay_only && !boundedChars && (cyclic || !small || combinations > 1)) {
+    // A solver may still find a path that bypasses getenv entirely.
+    // Replay its candidate, but never derive exclusions from the two
+    // environment examples supplied by the partial input model.
+    bool environment = s.program.abi.find(":environment-v1") != std::string::npos;
+    bool replayHeap = s.program.abi.find(":bounded-chars-v1") != std::string::npos ||
+                      s.program.abi.find(":idle-mutex-v1") != std::string::npos ||
+                      s.program.abi.find(":pointer-tag-v1") != std::string::npos ||
+                      s.program.abi.find(":record-array-v1") != std::string::npos;
+    if (!q.replay_only && !replayHeap && (cyclic || !small || combinations > 1)) {
         Answer ans;
         {
             SolverSlot lease;
@@ -1784,7 +2004,7 @@ void Run::check() {
                 ans = horn_program(s.program, f, goal, available - reserve);
             }
         }
-        if (ans.kind == Answer::excluded) {
+        if (ans.kind == Answer::excluded && !environment) {
             exclude(ans);
             return;
         }
@@ -1828,7 +2048,7 @@ void Run::check() {
         }
         advance();
     }
-    if (small && complete && !boundedChars && s.program.stateLinks.empty() &&
+    if (small && complete && !environment && !replayHeap && s.program.stateLinks.empty() &&
         s.program.abi.find(":global-callback-zero-v1") == std::string::npos &&
         std::none_of(f.code.begin(), f.code.end(), [](auto &op) {
             return op.op == Op::choose && op.name.rfind("@callback-zero:", 0) == 0;
@@ -1912,8 +2132,16 @@ extern "C" const char *xair_verify_listing(xair_verify_session *handle) {
                 text << " objects";
                 auto bodies = s.program.callbackBodies.find(op.name);
                 auto n = bodies == s.program.callbackBodies.end() ? 0 : bodies->second.size();
-                for (size_t k = 0; k < op.args.size() - n; ++k)
-                    text << " " << (k + 1) << "=" << f.slots.at(op.args[k]).name;
+                for (size_t k = 0; k < op.args.size() - n; ++k) {
+                    text << " " << (k + 1) << "=";
+                    if (k + 1 == op.args.size() && op.name == "@opaque-tag")
+                        text << "(void*)1";
+                    else if (k >= 2 && k + 1 == op.args.size() && op.name.empty() &&
+                             op.args.front() == op.args.back())
+                        text << "array[" << k << "]";
+                    else
+                        text << f.slots.at(op.args[k]).name;
+                }
                 for (size_t k = 0; k < n; ++k)
                     text << " " << (op.args.size() - n + k + 1) << "=" << bodies->second[k];
             }

@@ -41,6 +41,18 @@ struct Machine {
     // Only enabled for a checked, read-only helper evaluated twice.
     std::pair<Word, Word> distinctLiterals{};
     std::map<Word, std::string> views;
+    // Array elements use a common allocation identity and byte offsets.
+    std::map<Id, const Inst *> recordArrays;
+    std::unordered_set<Id> separateRecords;
+    std::unordered_set<Word> destroyedMutexes;
+    size_t recordCount(Id slot, Word step) const {
+        auto &fn = *frames.front().fn;
+        auto &layout = fn.records.at(slot);
+        require(step && step <= UINT32_MAX && !layout.empty() && layout.begin()->first.rfind(
+                    fn.slots.at(slot).type + "@" + std::to_string(step * 8) + ":", 0) == 0,
+                "incompatible record stride");
+        return recordArrays.at(slot)->args.size() - 1;
+    }
     std::map<Word, std::map<std::string, Word>> members;
     std::unordered_set<Word> rawAccess;
     unsigned attempts = 0;
@@ -81,7 +93,9 @@ struct Machine {
                 r.s.program.abi.find(":global-callback-zero-v1") != std::string::npos) {
                 // Same typed zero-returning function as heap selector 1.
                 // This is a concrete global input, never an external binding.
-                initial = ptr({0, 0, 0, 0, type.type + "#1"});
+                auto name = initial == 1 ? type.type + "#1"
+                                         : r.s.program.callbackBodies.at(type.type).at(initial - 2);
+                initial = ptr({0, 0, 0, 0, name});
             } else if (type.pointer && initial) {
                 auto link = r.s.program.stateLinks.find(key);
                 require(link != r.s.program.stateLinks.end(), "unbound nonnull global pointer");
@@ -397,6 +411,7 @@ struct Machine {
             auto &block = deref(p);
             require(!p.offset, "interior allocation pointer");
             transferred = p.frame == 0 && owned.count(p.slot);
+            require(p.frame || !recordArrays.count(p.slot), "array ownership unsupported");
             if (transferred && r.s.program.abi.find(":member-alias(") != std::string::npos)
                 for (auto &[owner, fields] : r.s.fn.records)
                     for (auto &[key, field] : fields)
@@ -511,6 +526,12 @@ struct Machine {
         auto p = pointers.at(dst);
         auto capacity = [&](const Pointer &ptr) {
             auto &cell = deref(ptr);
+            // No representation bytes are accessed for an empty move.
+            // Record-array offsets were validated at pointer creation,
+            // including a live, non-null one-past source or destination.
+            if (name == "@memmove" && args.at(2) == 0 &&
+                !ptr.frame && recordArrays.count(ptr.slot))
+                return Word(0);
             // Transfer object representations, never convert a floating
             // value. Byte access checks each source byte's definedness.
             require(!cell.type->pointer && (!cell.type->fp || transferContract(name)) &&
@@ -854,6 +875,10 @@ struct Machine {
                     break;
                 }
                 auto id = op.args.at(selected - 1);
+                if (op.name == "@opaque-tag" && selected == op.args.size()) {
+                    put(ptr({0, 0, 0, 0, "@integer-token:1"}));
+                    break;
+                }
                 if (op.name.rfind("@callback-zero:", 0) == 0) {
                     auto &bodies = r.s.program.callbackBodies;
                     if (auto it = bodies.find(op.name); it != bodies.end()) {
@@ -868,6 +893,17 @@ struct Machine {
                 }
                 if (root && op.imm == 1)
                     owned.insert(id);
+                if (root && op.args.size() >= 3 && op.args.front() == op.args.back() &&
+                    fn.records.count(op.args.front())) {
+                    auto base = op.args.front();
+                    if (selected == op.args.size()) {
+                        require(!separateRecords.count(base), "conflicting record pool shapes");
+                        recordArrays[base] = &op;
+                    } else {
+                        require(!recordArrays.count(base), "conflicting record pool shapes");
+                        separateRecords.insert(base);
+                    }
+                }
                 auto &cell = f.cells.at(id);
                 require(cell.live, "expired input object");
                 put(ptr({frames.size() - 1, cell.id, id, 0, {}}));
@@ -875,6 +911,14 @@ struct Machine {
             }
             case Op::field: {
                 auto p = pointers.at(get(op.a));
+                if (p.offset && !p.frame && recordArrays.count(p.slot)) {
+                    auto count = recordCount(p.slot, op.imm);
+                    require(p.offset % op.imm == 0 && p.offset / op.imm < count,
+                            "field outside record array");
+                    p.slot = recordArrays.at(p.slot)->args.at(p.offset / op.imm);
+                    p.object = frames.front().cells.at(p.slot).id;
+                    p.offset = 0;
+                }
                 auto &block = deref(p, true);
                 require(!p.offset, "field outside object");
                 if (op.name.rfind("@sub:", 0) == 0) {
@@ -954,7 +998,10 @@ struct Machine {
                 auto &c = deref(p, b == 0);
                 require(op.imm && op.imm <= UINT32_MAX, "invalid stride");
                 auto off = __int128(p.offset) + b * op.imm;
-                require(off >= 0 && off <= c.type->count * stride(*c.type), "invalid pointer offset");
+                auto size = c.type->count * stride(*c.type);
+                if (!p.frame && recordArrays.count(p.slot))
+                    size = op.imm * recordCount(p.slot, op.imm);
+                require(off >= 0 && off <= size, "invalid pointer offset");
                 p.offset = Word(off);
                 put(ptr(p));
                 break;
@@ -1021,6 +1068,61 @@ struct Machine {
                             }
                         }
                         put(token);
+                        break;
+                    }
+                    if (name == "@mutex-destroy") {
+                        // Witness an initialized, unlocked private mutex with no
+                        // waiters. The operation ends its lifetime, not the
+                        // enclosing allocation. Never infer a memory write.
+                        auto p = pointers.at(get(op.args.at(0)));
+                        auto &cell = deref(p);
+                        require(r.goal.effect == Effect::released && !p.frame && !p.offset &&
+                                !p.readOnly && cell.type->type == "pthread_mutex_t" &&
+                                owned.count(p.slot) && r.s.fn.records.count(p.slot) &&
+                                r.s.fn.records.at(p.slot).empty() &&
+                                destroyedMutexes.insert(cell.id).second, "unsupported mutex state");
+                        put(0);
+                        break;
+                    }
+                    if (name.rfind("@environment:", 0) == 0) {
+                        auto &entry = r.s.fn;
+                        Id i = 0;
+                        while (i < entry.params && entry.slots.at(i).name != name)
+                            ++i;
+                        require(i < entry.params, "missing environment selector");
+                        auto &token = constants[name];
+                        if (!token && read(frames.front().cells.at(i))) {
+                            token = storage({"", 8, false, 2, false, false, "char"}, true);
+                            auto &cell = deref(pointers.at(token));
+                            cell.elements[0] = '1';
+                            readonly.insert(cell.id);
+                        }
+                        put(token);
+                        break;
+                    }
+                    if (name == "@scan-unsigned") {
+                        auto p = pointers.at(get(op.args.at(0)));
+                        auto out = get(op.args.at(1));
+                        require(p.object && p.object != pointers.at(out).object,
+                                "invalid or overlapping scan buffers");
+                        Word n = 0;
+                        for (unsigned j = 0;; ++j, ++p.offset) {
+                            auto c = access(ptr(p), Slot{"", 8}, false);
+                            if (!c && j)
+                                break;
+                            require(j < 10 && c >= '0' && c <= '9', "unsupported unsigned input");
+                            n = n * 10 + c - '0';
+                            require(n <= UINT32_MAX, "unsigned conversion overflow");
+                        }
+                        access(out, Slot{"", 32}, true, n);
+                        put(1);
+                        break;
+                    }
+                    if (name == "@pointer-tag") {
+                        auto token = get(op.args.at(0));
+                        require(!token || pointers.at(token).function == "@integer-token:1",
+                                "object address is not an integer tag");
+                        put(token ? 1 : 0);
                         break;
                     }
                     if (name == "@distance") {

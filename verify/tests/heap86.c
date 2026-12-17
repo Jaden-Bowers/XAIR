@@ -1,6 +1,33 @@
 #include <stdlib.h>
 #include <string.h>
 
+struct Cursor { unsigned value; };
+struct EnvelopeArg { void *data; };
+static void update_cursor(void *p) {
+    ((struct Cursor *)p)->value = 42;
+}
+static void invoke_cursor(struct EnvelopeArg *args, void (*fn)(void *)) {
+    fn(args->data);
+}
+void forward_cursor(void *p) {
+    struct EnvelopeArg args;
+    args.data = p;
+    invoke_cursor(&args, update_cursor);
+}
+void copy_next(struct Cursor *first, struct Cursor *alias, unsigned length) {
+    struct Cursor *end = first + length;
+    struct Cursor *next = first + 1;
+    if (next < end && next->value == 7 && alias == first)
+        first->value = 1;
+}
+void access_past(struct Cursor *first) {
+    first[2].value = 1;
+}
+void move_empty(struct Cursor *first, unsigned bytes) {
+    memmove(first + 1, first + 2, bytes);
+    first->value = 1;
+}
+
 static void reset(unsigned **table) {
     table[0] = NULL;
 }

@@ -14,6 +14,8 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
     if (std::none_of(f.slots.begin(), f.slots.begin() + f.params, [](auto &s) { return s.pointer; }))
         return;
     decltype(f.heap_types) models;
+    std::map<std::string, std::set<Word>> strides;
+    bool pointerTags = false;
     std::map<std::string, std::string> types;
     std::vector<std::string> work;
     // Only the outer frame takes selectors. All calls back to the entry
@@ -21,6 +23,18 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
     std::string inner = "$heap.body." + f.name;
     bool recursive = false;
     for (auto &[name, fn] : p.functions) {
+        for (auto &op : fn.code)
+            if (op.op == Op::call && op.name == "@mutex-destroy") {
+                models.try_emplace("pthread_mutex_t");
+                if (p.abi.find(":idle-mutex-v1") == std::string::npos)
+                    p.abi += ":idle-mutex-v1";
+            }
+        for (auto &op : fn.code)
+            pointerTags |= op.op == Op::call && op.name == "@pointer-tag";
+        if (partial && count > 1 && count < 255)
+            for (auto &op : fn.code)
+                if (op.op == Op::offset && op.a < fn.slots.size() && op.imm)
+                    strides[fn.slots[op.a].type].insert(op.imm);
         if (fn.entry < fn.code.size()) {
             auto &tag = fn.code[fn.entry];
             if (tag.op == Op::nop && tag.name.rfind("@callback-body:", 0) == 0)
@@ -60,6 +74,51 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
         require(added, "reserved heap body name");
         it->second.name = inner;
     }
+    // Concrete source callbacks can constrain the backing type of
+    // their arguments just like direct calls. Merge all candidate
+    // demands and leave conflicting types opaque.
+    using Origin = std::pair<const Function *, Id>;
+    std::map<std::string, std::set<std::string>> addressed;
+    std::map<Origin, std::string> localMembers;
+    std::map<std::string, std::vector<Origin>> memberReads;
+    if (partial)
+        for (auto &[name, body] : p.functions) {
+            for (auto &[obj, layout] : body.records)
+                for (auto &[key, id] : layout)
+                    if (body.slots.at(id).pointer)
+                        localMembers[{&body, id}] = key;
+            std::map<Id, std::string> fields;
+            std::map<Id, std::string> functions;
+            for (auto &op : body.code) {
+                if (op.op == Op::function && p.functions.count(op.name))
+                    functions.emplace(op.dst, op.name);
+                if (op.op == Op::call && p.functions.count(op.name)) {
+                    auto &callee = p.functions.at(op.name);
+                    for (Id i = 0; i < callee.params && i < op.args.size(); ++i)
+                        if (functions.count(op.args[i]) &&
+                            callee.slots.at(i).type.rfind("@callback-zero:", 0) == 0)
+                            addressed[callee.slots.at(i).type].insert(functions.at(op.args[i]));
+                }
+                if (op.op == Op::function && p.functions.count(op.name) &&
+                    op.dst < body.slots.size() &&
+                    body.slots[op.dst].type.rfind("@callback-zero:", 0) == 0)
+                    addressed[body.slots[op.dst].type].insert(op.name);
+                if (op.op == Op::field)
+                    fields.emplace(op.dst, op.name);
+                if (op.op == Op::load && fields.count(op.a) && body.slots.at(op.dst).pointer)
+                    memberReads[fields.at(op.a)].emplace_back(&body, op.dst);
+            }
+        }
+    auto eachTarget = [&](const Inst &op, auto visit) {
+        if (op.op == Op::call && p.functions.count(op.name))
+            visit(p.functions.at(op.name));
+        if (op.op == Op::indirect && p.callbackBodies.count(op.name))
+            for (auto &name : p.callbackBodies.at(op.name))
+                visit(p.functions.at(name));
+        if (op.op == Op::indirect && addressed.count(op.name) && addressed.at(op.name).size() <= 16)
+            for (auto &name : addressed.at(op.name))
+                visit(p.functions.at(name));
+    };
     for (Id j = 0; j < f.params; ++j)
         if (f.slots[j].pointer) {
             auto &s = f.slots[j];
@@ -71,6 +130,7 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
             bool recovered = false;
             if (partial && (s.type == "void" || byteInput)) {
                 std::string target;
+                std::string candidate;
                 // Collect candidate views across pointer copies and direct
                 // argument forwarding. Conflicting views stay opaque.
                 std::set<std::pair<const Function *, Id>> visited;
@@ -78,10 +138,17 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                 bool conflict = false;
                 size_t scanned = 0;
                 while (!queue.empty() && !conflict) {
-                    auto [body, id] = queue.front();
+                    auto body = queue.front().first;
+                    auto id = queue.front().second;
                     queue.pop_front();
                     if (!visited.emplace(body, id).second)
                         continue;
+                    // A callback adapter may forward a void* through a
+                    // local record. Match complete layout keys, never
+                    // infer a concrete backing type from a name alone.
+                    if (auto field = localMembers.find({body, id}); field != localMembers.end())
+                        for (auto use : memberReads[field->second])
+                            queue.push_back(use);
                     if ((scanned += body->code.size()) > 65536) {
                         conflict = true;
                         break;
@@ -97,6 +164,31 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                                     target = "unsigned char";
                                     continue;
                                 }
+                                // Distinct concrete callbacks may recover a
+                                // different type for the same input. Try a
+                                // data record before a callback adapter.
+                                auto adapter = [&](const std::string &type) {
+                                    return models.count(type) && std::any_of(
+                                        models.at(type).begin(), models.at(type).end(),
+                                        [](auto &entry) {
+                                            return entry.second.type.rfind("@callback-zero:", 0) == 0;
+                                        });
+                                };
+                                if (pointerTags && !p.callbackBodies.empty() &&
+                                    adapter(target) != adapter(op.name))
+                                    candidate = adapter(target) ? op.name : target;
+                                // The entry's own cast can precede every
+                                // callback. Keep its unique direct view as
+                                // a witness candidate when optional callees
+                                // disagree. Replay checks every later cast.
+                                if (candidate.empty() && body != &f && !p.callbackBodies.empty()) {
+                                    std::set<std::string> direct;
+                                    for (auto &inst : f.code)
+                                        if (inst.op == Op::view && inst.a == j)
+                                            direct.insert(inst.name);
+                                    if (direct.size() == 1)
+                                        candidate = *direct.begin();
+                                }
                                 conflict = true;
                                 break;
                             }
@@ -105,16 +197,15 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                         if (op.op == Op::copy && op.a == id && op.dst != none &&
                             body->slots.at(op.dst).pointer)
                             queue.emplace_back(body, op.dst);
-                        if (op.op != Op::call || !p.functions.count(op.name))
-                            continue;
-                        auto &callee = p.functions.at(op.name);
-                        for (Id k = 0; k < op.args.size() && k < callee.params; ++k)
-                            if (op.args[k] == id && callee.slots.at(k).pointer)
-                                queue.emplace_back(&callee, k);
+                        eachTarget(op, [&](const Function &callee) {
+                            for (Id k = 0; k < op.args.size() && k < callee.params; ++k)
+                                if (op.args[k] == id && callee.slots.at(k).pointer)
+                                    queue.emplace_back(&callee, k);
+                        });
                     }
                 }
                 if (conflict)
-                    target.clear();
+                    target = candidate;
                 if (!target.empty() && models.count(target) &&
                     (!byteInput ||
                      (models.at(target).count("") && models.at(target).at("").bits >= 8))) {
@@ -161,7 +252,8 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
             if (known.size() < 2 && known.insert(type).second)
                 views.emplace_back(slot, type);
         };
-        for (const auto &[name, body] : p.functions) {
+        for (const auto &entry : p.functions) {
+            auto &body = entry.second;
             std::map<Id, std::string> addresses;
             std::map<Id, Word> constants;
             for (const auto &op : body.code) {
@@ -179,12 +271,12 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
                     propagate({&body, op.a}, op.name);
                 else if (op.op == Op::copy && op.dst != none && body.slots.at(op.dst).pointer)
                     sources[{&body, op.dst}].emplace_back(&body, op.a);
-                else if (op.op == Op::call && p.functions.count(op.name)) {
-                    const auto &callee = p.functions.at(op.name);
-                    for (Id k = 0; k < op.args.size() && k < callee.params; ++k)
-                        if (callee.slots.at(k).pointer)
-                            sources[{&callee, k}].emplace_back(&body, op.args[k]);
-                }
+                else
+                    eachTarget(op, [&](const Function &callee) {
+                        for (Id k = 0; k < op.args.size() && k < callee.params; ++k)
+                            if (callee.slots.at(k).pointer)
+                                sources[{&callee, k}].emplace_back(&body, op.args[k]);
+                    });
             }
         }
         while (!views.empty()) {
@@ -466,6 +558,7 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
         for (auto &[key, id] : members)
             f.records[map.at(owner)][key] = map.at(id);
     std::map<std::string, std::vector<Id>> pools;
+    bool recordArray = false;
     for (auto &binding : pending) {
         if (binding.old != none)
             binding.old = map.at(binding.old);
@@ -548,6 +641,28 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
         op.a = binding.selector;
         op.dst = binding.old;
         op.args = pools.at(binding.type);
+        if (pointerTags && !compact && count < 255 && binding.type == "void" &&
+            models.at(binding.type).empty()) {
+            // A small integer converted to void* is an opaque token,
+            // never an address into a caller allocation.
+            op.name = "@opaque-tag";
+            auto placeholder = op.args.back();
+            op.args.push_back(placeholder);
+        }
+        // Group an existing pool into one contiguous array. Keep the
+        // original independent-object selectors and their numbering.
+        if (!compact && op.name.empty() && strides.count(binding.type) &&
+            op.args.size() == count && f.records.count(op.args.front())) {
+            auto &layout = f.records.at(op.args.front());
+            for (Word step : strides.at(binding.type))
+                if (!layout.empty() && step <= UINT32_MAX && layout.begin()->first.rfind(
+                        binding.type + "@" + std::to_string(step * 8) + ":", 0) == 0) {
+                    auto first = op.args.front();
+                    op.args.push_back(first);
+                    recordArray = true;
+                    break;
+                }
+        }
         if (auto it = aliases.find(binding.type); it != aliases.end() &&
             f.slots[op.a].name.find('[') == std::string::npos) {
             const auto &[record, key] = it->second;
@@ -567,6 +682,10 @@ inline void bind_heap(Program &p, Function &f, unsigned count, unsigned extent, 
     // permits cycles, shared pointees and independently null elements.
     f.code.insert(f.code.end(), initPointers.begin(), initPointers.end());
     f.code.back().next = entry;
+    if (recordArray)
+        p.abi += ":record-array-v1";
+    if (pointerTags)
+        p.abi += ":pointer-tag-v1";
     p.abi += ":typed-heap-" + std::to_string(count);
     if (extent > 1)
         p.abi += ":buffer-" + std::to_string(extent);

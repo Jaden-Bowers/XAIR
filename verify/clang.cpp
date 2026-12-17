@@ -54,6 +54,9 @@ struct Units {
     }
     std::map<std::string, std::vector<const FunctionDecl *>> definitions;
     std::map<std::string, std::vector<const FunctionDecl *>> callbackLeaves;
+    std::map<std::string, std::string> unionCallbacks;
+    std::set<const FunctionDecl *> initialCallbacks;
+    std::map<std::string, std::vector<const FunctionDecl *>> callbackTargets;
     std::map<std::string, std::vector<const VarDecl *>> externalArrays;
     std::map<std::string, const FunctionDecl *> pending;
     struct Tail {
@@ -67,6 +70,23 @@ struct Units {
                 if (fd->doesThisDeclarationHaveABody() && !fd->isDependentContext())
                     definitions[fd->getQualifiedNameAsString()].push_back(fd);
             } else if (auto *v = dyn_cast<VarDecl>(d)) {
+                if (partial && globalInputs && !callbackOutputs && v->isFileVarDecl() &&
+                    v->hasInit() && v->getType()->isRecordType())
+                    if (auto *init = dyn_cast<InitListExpr>(v->getInit()))
+                        for (auto *value : init->inits()) {
+                            if (!value || !value->getType()->isFunctionPointerType())
+                                continue;
+                            auto *rhs = value->IgnoreParenImpCasts();
+                            if (auto *addr = dyn_cast<UnaryOperator>(rhs);
+                                addr && addr->getOpcode() == UO_AddrOf)
+                                rhs = addr->getSubExpr()->IgnoreParenImpCasts();
+                            auto *ref = dyn_cast<DeclRefExpr>(rhs);
+                            auto *target = ref ? dyn_cast<FunctionDecl>(ref->getDecl()) : nullptr;
+                            if (target && target->getDefinition() &&
+                                v->getASTContext().hasSameType(target->getType(),
+                                    value->getType()->getPointeeType()))
+                                initialCallbacks.insert(target->getDefinition());
+                        }
                 if (!v->getASTContext().getLangOpts().CPlusPlus && v->isFileVarDecl() &&
                     v->hasExternalFormalLinkage() && v->getType()->isArrayType() &&
                     v->isThisDeclarationADefinition() != VarDecl::DeclarationOnly)
@@ -630,6 +650,32 @@ class Lower {
                 !v->isWeak() && !v->hasAttr<AliasAttr>() && !v->hasAttr<AsmLabelAttr>() &&
                 v->getTLSKind() == VarDecl::TLS_None) {
                 recordLinks(v);
+                // Taking &global exposes the entire object to the callee.
+                // Keep small, flat numeric layouts even if the only use
+                // is forwarding the address through an untyped interface.
+                if (auto *record = recordOf(v->getType()); units.partial && record &&
+                    !v->hasExternalStorage() && !ctx.getLangOpts().CPlusPlus) {
+                    std::map<std::string, Slot> fields;
+                    for (auto *field : record->fields()) {
+                        auto type = field->getType();
+                        if (fields.size() >= 16 || !type->isIntegerType() ||
+                            type.isConstQualified() || type.isVolatileQualified() ||
+                            type->isBooleanType() || type->isBitIntType() || type->isAtomicType() ||
+                            field->getName().empty() || field->isBitField() ||
+                            field->hasAttr<PackedAttr>() || field->hasAttr<NoUniqueAddressAttr>() ||
+                            ctx.getTypeSize(type) > 64) {
+                            fields.clear();
+                            break;
+                        }
+                        auto value = scalar(type);
+                        value.name = "." + field->getNameAsString();
+                        fields.emplace(fieldKey(field), value);
+                    }
+                    if (!fields.empty()) {
+                        auto &layout = f.heap_types[storageType(v->getType())];
+                        layout.insert(fields.begin(), fields.end());
+                    }
+                }
                 auto id = result(scalar(ctx.getPointerType(v->getType())), Op::call);
                 f.code.back().name = "@opaque:" + globalName(v);
                 return {none, id};
@@ -1017,8 +1063,15 @@ class Lower {
             }
         }
         bool chain = rhs->HasSideEffects(ctx) && disjointChain(e);
+        // The address of a direct local member is independent of calls
+        // on the right, even when that local's address escapes later.
+        auto *member = dyn_cast<MemberExpr>(lhs->IgnoreParens());
+        bool fixedMember = units.partial && !ctx.getLangOpts().CPlusPlus &&
+                           e->getOpcode() == BO_Assign && member && !member->isArrow() &&
+                           isa<DeclRefExpr>(member->getBase()->IgnoreParens()) &&
+                           privatePlace(lhs) && called;
         if (!rightFirst && !chain && rhs->HasSideEffects(ctx) && !isa<DeclRefExpr>(lhs->IgnoreParens()) &&
-            !(called && stablePlace(lhs)) && !checkPlace)
+            !(called && stablePlace(lhs)) && !checkPlace && !fixedMember)
             reject("unspecified assignment order");
         Id v = rightFirst ? eval(rhs) : none;
         Place p = locate(lhs);
@@ -1328,7 +1381,7 @@ class Lower {
         std::string name = "@format:";
         auto appendType = [&](const std::string &type) {
             name += type == "char *" || type == "const char *" ? 's'
-                  : type == "int" ? 'i' : type == "unsigned int" ? 'u'
+                  : type == "double" ? 'd' : type == "int" ? 'i' : type == "unsigned int" ? 'u'
                   : type == "long" ? 'l' : type == "unsigned long" ? 'L'
                   : type == "long long" ? 'q' : type == "unsigned long long" ? 'Q' : '?';
         };
@@ -1358,6 +1411,10 @@ class Lower {
         if (!units.partial || ctx.getLangOpts().CPlusPlus)
             return false;
         auto *call = dyn_cast<CallExpr>(arg->IgnoreParenImpCasts());
+        if (!call)
+            if (auto *m = dyn_cast<MemberExpr>(arg->IgnoreParenImpCasts());
+                m && m->isArrow() && !m->getType().isVolatileQualified())
+                call = dyn_cast<CallExpr>(m->getBase()->IgnoreParenImpCasts());
         auto *decl = call ? call->getDirectCallee() : nullptr;
         // Builtins and allocator contracts can override linked source.
         if (!decl || decl->getBuiltinID() ||
@@ -1475,6 +1532,54 @@ class Lower {
     }
     Id invoke(const CallExpr *e, bool signOnly = false) {
         auto *direct = e->getDirectCallee();
+        if (units.partial && units.globalInputs && direct && !direct->getDefinition() &&
+            !direct->isWeak() && direct->hasExternalFormalLinkage() &&
+            ctx.getSourceManager().isInSystemHeader(direct->getLocation()) &&
+            !units.definitions.count(direct->getNameAsString()) &&
+            isa<DeclRefExpr>(e->getCallee()->IgnoreParenImpCasts())) {
+            if (direct->getNameAsString() == "pthread_mutex_destroy" &&
+                !direct->hasAttr<AsmLabelAttr>() && e->getNumArgs() == 1 &&
+                !e->getArg(0)->HasSideEffects(ctx) && e->getArg(0)->getType()->isPointerType() &&
+                storageType(e->getArg(0)->getType()->getPointeeType()) == "pthread_mutex_t" &&
+                e->getType()->isSpecificBuiltinType(BuiltinType::Int)) {
+                auto arg = eval(e->getArg(0));
+                auto id = result(scalar(e->getType()), Op::call);
+                f.code.back().name = "@mutex-destroy";
+                f.code.back().args = {arg};
+                return id;
+            }
+            auto literal = [&](unsigned k) {
+                auto *s = dyn_cast<clang::StringLiteral>(e->getArg(k)->IgnoreParenImpCasts());
+                return s && s->isOrdinary() && s->getLength() <= 128 ? s->getString().str() : std::string{};
+            };
+            if (direct->getNameAsString() == "getenv" && e->getNumArgs() == 1 &&
+                !direct->hasAttr<AsmLabelAttr>() && !e->getArg(0)->HasSideEffects(ctx) &&
+                storageType(e->getType()) == "char *") {
+                auto key = literal(0);
+                if (!key.empty() && key.find_first_not_of(
+                        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos) {
+                    auto id = result(scalar(e->getType()), Op::call);
+                    f.code.back().name = "@environment:" + key;
+                    return id;
+                }
+            }
+            if (direct->getNameAsString() == "sscanf" && e->getNumArgs() == 3 &&
+                storageType(e->getArg(2)->getType()) == "unsigned int *" &&
+                !e->getArg(0)->HasSideEffects(ctx) && !e->getArg(1)->HasSideEffects(ctx) &&
+                !e->getArg(2)->HasSideEffects(ctx)) {
+                auto fmt = literal(1);
+                // Literal text after the only assignment cannot affect
+                // the conversion count, even if matching it fails.
+                if (fmt.rfind("%u", 0) == 0 && fmt.find('%', 2) == std::string::npos &&
+                    fmt.find(char(0)) == std::string::npos) {
+                    auto src = eval(e->getArg(0)), dst = eval(e->getArg(2));
+                    auto id = result(scalar(e->getType()), Op::call);
+                    f.code.back().name = "@scan-unsigned";
+                    f.code.back().args = {src, dst};
+                    return id;
+                }
+            }
+        }
         if (units.partial && direct && direct->getBuiltinID() && !direct->getDefinition() &&
             !direct->isWeak() && !direct->hasAttr<AsmLabelAttr>() &&
             (direct->getNameAsString() == "toupper" || direct->getNameAsString() == "tolower") &&
@@ -1605,7 +1710,7 @@ class Lower {
                               [&](const Expr *other) { return other == arg || independentArgument(other); })) &&
                 !(direct && readOnlyArgument(arg) &&
                   std::all_of(e->arg_begin(), e->arg_end(), [&](const Expr *other) {
-                      return other == arg || !other->HasSideEffects(ctx);
+                      return other == arg || !other->HasSideEffects(ctx) || readOnlyArgument(other);
                   })))
                 reject("unspecified argument order");
             args.push_back(eval(arg));
@@ -1974,6 +2079,16 @@ class Lower {
             scalar(c->getType());
             return eval(e, effects);
         }
+        case CK_PointerToIntegral: {
+            if (!units.partial || ctx.getLangOpts().CPlusPlus ||
+                !e->getType()->isVoidPointerType() || ctx.getTypeSize(c->getType()) != 64)
+                reject("unsupported pointer integer conversion");
+            Id src = eval(e, effects);
+            Id id = result(scalar(c->getType()), Op::call);
+            f.code.back().name = "@pointer-tag";
+            f.code.back().args = {src};
+            return id;
+        }
         case CK_ToVoid:
             discard(e, effects);
             return none;
@@ -2169,7 +2284,7 @@ class Lower {
                               ec->getInitVal().extOrTrunc(s.bits).getZExtValue());
             }
             if (auto *fd = dyn_cast<FunctionDecl>(r->getDecl())) {
-                Id dst = add({"", 64, false, 1, true});
+                Id dst = add(scalar(ctx.getPointerType(fd->getType())));
                 f.code[emit(Op::function, dst)].name = units.request(fd);
                 return dst;
             }
@@ -2308,6 +2423,17 @@ class Lower {
             auto *left = readCursor(lhs, false);
             auto *right = readCursor(rhs, false);
             bool cursors = units.partial && b->isComparisonOp() && left && right && left != right;
+            auto advances = [&](const Expr *a, const Expr *bound) {
+                auto *inc = dyn_cast<UnaryOperator>(a->IgnoreParenImpCasts());
+                if (!inc || !inc->isIncrementDecrementOp() || !a->getType()->isPointerType() ||
+                    !stable(inc->getSubExpr()) || !stable(bound))
+                    return false;
+                auto *p = dyn_cast<DeclRefExpr>(inc->getSubExpr()->IgnoreParens());
+                auto *q = dyn_cast<DeclRefExpr>(bound->IgnoreParenImpCasts());
+                return p && q && p->getDecl() != q->getDecl();
+            };
+            cursors |= units.partial && b->isComparisonOp() &&
+                       (advances(lhs, rhs) || advances(rhs, lhs));
             if (!cursors && (!independent(lhs, rhs) || !independent(rhs, lhs)))
                 reject("unspecified operand order");
             auto operand = [&](const Expr *arg, const Expr *other) {
@@ -2388,6 +2514,17 @@ class Lower {
     }
     std::string fieldKey(const FieldDecl *field) const {
         auto t = ctx.getRecordType(field->getParent());
+        // Only one callback arm may be accessed per union in the closure.
+        if (units.partial && !ctx.getLangOpts().CPlusPlus && field->getParent()->isUnion() &&
+            !field->getParent()->hasAttr<PackedAttr>() && field->getType()->isFunctionPointerType() &&
+            !field->getType().isVolatileQualified() && !field->hasAttr<PackedAttr>() &&
+            !field->getName().empty() && ctx.getTypeSize(t) == 64) {
+            const auto name = field->getNameAsString() + ":" + storageType(field->getType());
+            auto [it, fresh] = units.unionCallbacks.emplace(storageType(t), name);
+            if (!fresh && it->second != name)
+                reject("conflicting callback union views");
+            return storageType(t) + "@64:0." + name + "/";
+        }
         if (!recordOf(t) || field->isBitField() || field->getName().empty() ||
             field->hasAttr<PackedAttr>() || field->hasAttr<NoUniqueAddressAttr>() ||
             field->getType().isVolatileQualified())
@@ -3360,7 +3497,8 @@ static Units parse_units(const std::vector<std::string> &paths, const std::vecto
     }
     // Track concrete functions assigned to callback fields. A direct
     // invocation alone does not expose a private function as an input.
-    std::set<const FunctionDecl *> assigned;
+    auto assigned = units.initialCallbacks;
+    std::set<const FunctionDecl *> supplied;
     if (units.partial && !units.callbackOutputs)
         for (auto &[name, defs] : units.definitions)
             for (auto *fd : defs) {
@@ -3374,29 +3512,51 @@ static Units parse_units(const std::vector<std::string> &paths, const std::vecto
                     for (auto *child : s->children())
                         if (child)
                             todo.push_back(child);
+                    auto remember = [&](const Expr *e, QualType type, bool field = false) {
+                        if (!type->isFunctionPointerType())
+                            return;
+                        auto *rhs = e->IgnoreParenImpCasts();
+                        if (auto *u = dyn_cast<UnaryOperator>(rhs); u && u->getOpcode() == UO_AddrOf)
+                            rhs = u->getSubExpr()->IgnoreParenImpCasts();
+                        auto *ref = dyn_cast<DeclRefExpr>(rhs);
+                        auto *fn = ref ? dyn_cast<FunctionDecl>(ref->getDecl()) : nullptr;
+                        if (!fn || !ctx.hasSameType(fn->getType(), type->getPointeeType()))
+                            return;
+                        auto *def = fn->getDefinition();
+                        if (!def && fn->isExternallyVisible()) {
+                            auto it = units.definitions.find(fn->getQualifiedNameAsString());
+                            if (it != units.definitions.end() && it->second.size() == 1 &&
+                                it->second.front()->isExternallyVisible() && !fn->isWeak() &&
+                                !fn->hasAttr<AsmLabelAttr>() && signature(it->second.front()) == signature(fn))
+                                def = it->second.front();
+                        }
+                        if (def)
+                            (field ? assigned : supplied).insert(def);
+                    };
+                    if (auto *call = dyn_cast<CallExpr>(s))
+                        if (auto *target = call->getDirectCallee())
+                            for (unsigned i = 0; i < std::min(target->getNumParams(), call->getNumArgs()); ++i)
+                                remember(call->getArg(i), target->getParamDecl(i)->getType());
                     auto *b = dyn_cast<BinaryOperator>(s);
-                    if (!b || b->getOpcode() != BO_Assign ||
-                        !b->getLHS()->getType()->isFunctionPointerType() ||
-                        !isa<MemberExpr>(b->getLHS()->IgnoreParens()))
+                    if (!b || b->getOpcode() != BO_Assign)
                         continue;
-                    auto *rhs = b->getRHS()->IgnoreParenImpCasts();
-                    if (auto *u = dyn_cast<UnaryOperator>(rhs); u && u->getOpcode() == UO_AddrOf)
-                        rhs = u->getSubExpr()->IgnoreParenImpCasts();
-                    auto *ref = dyn_cast<DeclRefExpr>(rhs);
-                    auto *fn = ref ? dyn_cast<FunctionDecl>(ref->getDecl()) : nullptr;
-                    if (fn && fn->getDefinition() &&
-                        ctx.hasSameType(fn->getType(), b->getLHS()->getType()->getPointeeType()))
-                        assigned.insert(fn->getDefinition());
+                    auto *lhs = b->getLHS()->IgnoreParens();
+                    if (isa<ArraySubscriptExpr, MemberExpr>(lhs))
+                        remember(b->getRHS(), lhs->getType(), isa<MemberExpr>(lhs));
                 }
             }
-    // Keep address-taken C leaf definitions as possible input values.
-    // Only use ordinary prototypes. Never bind a missing direct call.
+    // Direct entry calls can replay complete callback bodies. Restrict
+    // nested candidate expansion to small writing leaves to bound fanout.
+    // Never bind a missing direct call.
     if (units.partial && !units.callbackOutputs)
         for (auto &[name, defs] : units.definitions)
             for (auto *fd : defs) {
                 if (fd->getASTContext().getLangOpts().CPlusPlus || fd->isVariadic() ||
                     !fd->getType()->isFunctionProtoType() || !fd->hasBody() ||
-                    !assigned.count(fd) || !fd->getBody() || !fd->getNumParams())
+                    (!assigned.count(fd) && !supplied.count(fd)) || !fd->getBody() || !fd->getNumParams())
+                    continue;
+                units.callbackTargets["@callback-zero:" + signature(fd)].push_back(fd);
+                if (!assigned.count(fd))
                     continue;
                 bool writes = false;
                 std::vector<const Stmt *> todo{fd->getBody()};
@@ -3404,7 +3564,11 @@ static Units parse_units(const std::vector<std::string> &paths, const std::vecto
                 while (!todo.empty() && ++cost <= 256) {
                     auto *s = todo.back();
                     todo.pop_back();
-                    if (isa<CallExpr, AsmStmt>(s)) {
+                    auto *call = dyn_cast<CallExpr>(s);
+                    if (call && call->getDirectCallee() && call->getDirectCallee()->getBuiltinID() &&
+                        call->getDirectCallee()->getNameAsString() == "free") {
+                        writes = true;
+                    } else if (call || isa<AsmStmt>(s)) {
                         writes = false;
                         break;
                     }
@@ -3423,6 +3587,7 @@ static Units parse_units(const std::vector<std::string> &paths, const std::vecto
 }
 static Program lower_entry(Units &units, const std::string &entry) {
     units.pending.clear();
+    units.unionCallbacks.clear();
     units.tails.clear();
     Program p;
     p.abi = units.abi + (units.partial ? ":partial" : "");
@@ -3490,20 +3655,30 @@ static Program lower_entry(Units &units, const std::string &entry) {
             f.code.emplace_back().op = Op::unsupported;
             f.code.back().name = ex.what();
         }
-        for (auto &op : f.code) {
-            if (op.op != Op::indirect || !units.callbackLeaves.count(op.name))
-                continue;
-            for (auto *leaf : units.callbackLeaves.at(op.name)) {
-                if (leaf == root || candidates.size() >= 16)
+        auto bindCallbacks = [&](const std::string &type, const auto &targets) {
+            auto found = targets.find(type);
+            if (found == targets.end())
+                return;
+            for (auto *target : found->second) {
+                if (target == root || candidates.size() >= 16)
                     continue;
                 try {
-                    auto symbol = units.request(leaf);
-                    candidates.emplace(symbol, op.name);
+                    auto symbol = units.request(target);
+                    candidates.emplace(symbol, type);
                 } catch (const std::runtime_error &) {
                     // Unsupported callback types add no input choice.
                 }
             }
-        }
+        };
+        // A callback parameter may be forwarded through a wrapper before
+        // being invoked. Match its prototype even without a local call.
+        if (fd == root)
+            for (Id i = 0; i < f.params; ++i)
+                if (f.slots.at(i).pointer)
+                    bindCallbacks(f.slots.at(i).type, units.callbackTargets);
+        for (auto &op : f.code)
+            if (op.op == Op::indirect)
+                bindCallbacks(op.name, fd == root ? units.callbackTargets : units.callbackLeaves);
         inst += f.code.size();
         if (p.functions.size() >= 4096 || inst > 500000)
             reject("reachable IR limit");

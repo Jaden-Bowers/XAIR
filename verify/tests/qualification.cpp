@@ -243,6 +243,54 @@ static void test_source_effects(const fs::path &dir) {
     assert(session.check(q).proposal == XV_REJECTED);
     inputs[2] = 0;
     assert(session.check(q).proposal == XV_INCOMPLETE);
+    path = (dir / "callback_forward.c").string();
+    file = path.c_str();
+    cfg.buffer_elements = 4;
+    cfg.entry = "different_signature";
+    q = {};
+    q.target = {"$exit", "$written", XV_EQ, 1};
+    assert(Session(cfg).check(q).verdict == XV_UNKNOWN);
+    cfg.entry = "forward_writer";
+    Session forwarded(cfg);
+    assert(forwarded.listing().find("3=write_value") != std::string::npos);
+    auto forwardedResult = forwarded.check(q);
+    assert(forwardedResult.verdict == XV_REACHABLE);
+    q.witness = forwardedResult.witness.data();
+    q.witness_count = forwardedResult.witness.size();
+    q.replay_only = 1;
+    assert(forwarded.check(q).proposal == XV_ACCEPTED);
+    path = (dir / "state_inputs.c").string();
+    file = path.c_str();
+    const char *stateFlags[] = {"--partial", "--global-inputs"};
+    cfg.flags = stateFlags;
+    cfg.flag_count = 2;
+    auto witness = [&](const char *name, const char *effect) {
+        cfg.entry = name;
+        Session s(cfg);
+        xv_request check{};
+        check.target = {"$exit", effect, XV_EQ, 1};
+        auto answer = s.check(check);
+        if (answer.verdict != XV_REACHABLE)
+            std::cerr << name << " " << answer.reason << std::endl;
+        assert(answer.verdict == XV_REACHABLE);
+        check.replay_only = 1;
+        check.witness = answer.witness.data();
+        check.witness_count = answer.witness.size();
+        assert(s.check(check).proposal == XV_ACCEPTED);
+    };
+    witness("read_setting", "$changed");
+    witness("inspect_tag", "$written");
+    witness("run_handler", "$written");
+    cfg.entry = "forward_state";
+    q = {};
+    q.target = {"$exit", "$written", XV_EQ, 1};
+    assert(Session(cfg).check(q).verdict == XV_UNREACHABLE);
+#if defined(__linux__) && __has_include(<pthread.h>)
+    witness("dispose_idle", "$released");
+    cfg.entry = "dispose_twice";
+    q.target = {"$exit", "$released", XV_EQ, 1};
+    assert(Session(cfg).check(q).verdict == XV_UNKNOWN);
+#endif
 }
 void test_search86(const std::filesystem::path &);
 static void test_state(const std::string &path, bool indexed) {

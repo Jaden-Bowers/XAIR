@@ -65,6 +65,9 @@ void test_ordered(const std::filesystem::path &sourceDir) {
     check("zero_capacity", {}, true);
     check("exact_fit", {}, true);
     check("unsupported_conversion", {}, false);
+    check("fixed_precision", {}, true);
+    check("fixed_length", {}, true);
+    check("wrong_float_type", {}, false);
     check("unknown_format", {1, '%'}, false);
     check("dynamic_format", {UINT32_MAX - 6}, true);
     check("wrong_format_type", {}, false);

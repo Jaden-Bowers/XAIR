@@ -18,7 +18,15 @@ int exact_fit(void) {
     int n = render(dst, 3, "%s", "ab");
     return (dst[0] == 'a' && dst[1] == 'b' && dst[2] == 0) ? 40 + n : 0;
 }
-int unsupported_conversion(void) { return render(NULL, 0, "%f", 42.0); }
+int unsupported_conversion(void) { return render(NULL, 0, "%a", 42.0); }
+int fixed_precision(void) {
+    char dst[8];
+    int n = render(dst, sizeof dst, "%.2f", -1.25);
+    return n == 5 && dst[0] == '-' && dst[1] == '1' && dst[2] == '.' &&
+           dst[3] == '2' && dst[4] == '5' && dst[5] == 0 ? 42 : 0;
+}
+int fixed_length(void) { return render(NULL, 0, "%f", 42.0) + 33; }
+int wrong_float_type(void) { return render(NULL, 0, "%f", 42); }
 int unknown_format(const char *p) { return render(NULL, 0, p); }
 int dynamic_format(int n) {
     char fmt[] = {'%', '0', '3', 'd', ':', '%', '.', '*', 's', 0};
