@@ -65,7 +65,9 @@ is false because the original decode attempts and peak memory are unavailable.
 The `xair_binary_verify` tool accepts a binary, an SSA value name or
 `#VALUE_ID`, `eq`, and an unsigned value. It asks whether that value can equal
 the constant at a terminal state. Use `--entry VA` to start at a known
-function address, including a dispatch callback. It returns `possible` or `impossible` only
+function address, including a dispatch callback. The VA uses the image base
+reported by `xair analyze`. Inspect value IDs with `xair_program_export`.
+It returns `possible` or `impossible` only
 when the CFG and bounded symbolic exploration are complete. Otherwise it
 returns `unknown` with the phase and completion status. This is a narrow
 binary query interface. It does not yet support arbitrary program locations,
