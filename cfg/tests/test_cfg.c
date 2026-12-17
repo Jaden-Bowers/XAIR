@@ -1782,6 +1782,62 @@ static void test_indirect_jump_resolves_absolute_indexed_pointer_table(void) {
   xair_cfg_destroy(cfg);
 }
 
+static void test_indirect_call_uses_observed_global_table_write(void) {
+  uint8_t bytes[0x200];
+  uint64_t roots[] = {0x8000, 0x8040, 0x8080};
+  xair_binary_segment segment;
+  xair_binary_view view;
+  xair_cfg_stats stats;
+  xair_cfg *cfg;
+  const xair_indirect_resolution *resolution;
+  const uint64_t *candidates;
+  size_t candidate_count = 0;
+
+  memset(bytes, 0xcc, sizeof(bytes));
+  /* Initializer: global slot 0x8180 receives table 0x8100. */
+  bytes[0x00] = 0x48; bytes[0x01] = 0x8d; bytes[0x02] = 0x05;
+  put_le32(bytes, 0x03, 0xf9);
+  bytes[0x07] = 0x48; bytes[0x08] = 0x89; bytes[0x09] = 0x05;
+  put_le32(bytes, 0x0a, 0x172);
+  bytes[0x0e] = 0xc3;
+  /* Separate function: load the slot, then call table entry +0x18. */
+  bytes[0x40] = 0x48; bytes[0x41] = 0x8b; bytes[0x42] = 0x05;
+  put_le32(bytes, 0x43, 0x139);
+  bytes[0x47] = 0xff; bytes[0x48] = 0x50; bytes[0x49] = 0x18;
+  bytes[0x4a] = 0xc3;
+  bytes[0x70] = 0xc3;
+  put_le64(bytes, 0x118, 0x8070);
+  memset(bytes + 0x180, 0, 8);
+
+  init_view(&view, &segment, bytes, sizeof(bytes), 0x8000, 0x8000);
+  segment.perms |= XAIR_BINARY_PERM_WRITE;
+  segment.file_size = 0x180; /* The slot is zero-filled virtual memory. */
+  cfg = build_default_from_roots(&view, roots, 2, &stats);
+  assert(xair_cfg_indirect_count(cfg) == 1);
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL);
+  assert((resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0);
+  assert(resolution->abstract_target.kind == XAIR_ABS_TOP);
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &candidate_count);
+  assert(candidates != NULL && candidate_count == 1);
+  assert(candidates[0] == 0x8070);
+  assert(cfg->completeness.unresolved_indirects == 1);
+  xair_cfg_destroy(cfg);
+
+  /* A second observed value makes the global write ambiguous. */
+  bytes[0x80] = 0x48; bytes[0x81] = 0x8d; bytes[0x82] = 0x05;
+  put_le32(bytes, 0x83, 0x99);
+  bytes[0x87] = 0x48; bytes[0x88] = 0x89; bytes[0x89] = 0x05;
+  put_le32(bytes, 0x8a, 0xf2);
+  bytes[0x8e] = 0xc3;
+  cfg = build_default_from_roots(&view, roots, 3, &stats);
+  assert(xair_cfg_indirect_count(cfg) == 1);
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL && resolution->candidate_count == 0);
+  assert((resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) == 0);
+  xair_cfg_destroy(cfg);
+}
+
 static void assert_indexed_table_expansion_policy_skips(
     uint32_t max_indirect_candidates_per_edge,
     uint32_t max_indirect_candidate_edges,
@@ -4854,6 +4910,7 @@ int main(void) {
   test_indirect_call_rejects_ambiguous_predecessor_state();
   test_indirect_call_keeps_two_branch_targets();
   test_indirect_jump_resolves_absolute_indexed_pointer_table();
+  test_indirect_call_uses_observed_global_table_write();
   test_indirect_expansion_skips_large_per_edge_candidate_set();
   test_indirect_expansion_skips_when_global_budget_would_be_exceeded();
   test_indirect_expansion_respects_confidence_mask();
