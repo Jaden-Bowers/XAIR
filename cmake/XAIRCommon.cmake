@@ -28,6 +28,15 @@ if(XAIR_REPRODUCIBLE_BUILD)
     # deterministic compilation is enabled at the same scope.  Keeping this
     # target-local caused Zydis/Zycore to emit D9007 and retain checkout paths.
     if(MSVC AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        # /pathmap can make /Zi compiler PDBs unresolvable after archiving.
+        # In Debug the compiler and final linker may even share xair.pdb.
+        # Embed records in objects and keep the normal final linker PDB.
+        foreach(lang IN ITEMS C CXX)
+            foreach(config IN ITEMS DEBUG RELWITHDEBINFO)
+                set(flags CMAKE_${lang}_FLAGS_${config})
+                string(REGEX REPLACE "(^| )[-/]Zi( |$)" "\\1/Z7\\2" ${flags} "${${flags}}")
+            endforeach()
+        endforeach()
         add_compile_options("/experimental:deterministic")
         if(NOT CMAKE_STATIC_LINKER_FLAGS MATCHES "(^| )/Brepro($| )")
             set(CMAKE_STATIC_LINKER_FLAGS
