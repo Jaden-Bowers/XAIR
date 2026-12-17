@@ -137,7 +137,7 @@ const char *xair_x86_mnemonic_name(xair_x86_mnemonic mnemonic) {
         "rol", "ror", "mul", "imul", "div", "idiv", "bt", "bts", "btr", "btc", "bsf",
         "bsr", "tzcnt", "lzcnt", "popcnt", "bswap", "cmpxchg", "xadd", "call", "jmp", "jcc",
         "loop", "loope", "loopne", "jcxz", "jecxz", "jrcxz", "setcc", "cmovcc", "ret", "ud2", "int", "int3", "syscall", "cpuid", "rdtsc",
-        "rdtscp", "xgetbv", "endbr64", "lfence", "mfence", "sfence", "pause",
+        "rdtscp", "xgetbv", "endbr64", "lfence", "mfence", "sfence", "pause", "prefetch", "movnti",
         "string", "vector_move", "vector_xor",
         "vector_compare", "vector", "movbe", "cbw", "cwde", "cdqe", "cwd", "cdq", "cqo",
         "shlx", "shrx", "sarx", "rorx"
@@ -2306,12 +2306,18 @@ static xair_status x86_lift_one(x86_lift_state *state, int *out_done) {
     switch (inst.mnemonic) {
     case XAIR_X86_MNEMONIC_NOP:
     case XAIR_X86_MNEMONIC_PAUSE:
+    case XAIR_X86_MNEMONIC_PREFETCH:
         status = XAIR_OK;
         break;
     case XAIR_X86_MNEMONIC_MOV:
     case XAIR_X86_MNEMONIC_MOVZX:
     case XAIR_X86_MNEMONIC_MOVSX:
     case XAIR_X86_MNEMONIC_MOVSXD:
+        status = x86_lift_mov_decoded(state, &inst, next_pc);
+        break;
+    case XAIR_X86_MNEMONIC_MOVNTI:
+        /* Store value and address exactly in the single-thread memory model.
+         * The IR does not represent the non-temporal cache/ordering hint. */
         status = x86_lift_mov_decoded(state, &inst, next_pc);
         break;
     case XAIR_X86_MNEMONIC_XCHG:

@@ -221,6 +221,42 @@ static xair_sym_status concretize_memory_address(
     return XAIR_SYM_OK;
 }
 
+/* The byte-wise symbolic-address engine has a fixed enumeration budget.
+ * Check that budget before touching memory so an oversized address domain
+ * can be represented as an incomplete effect without a partial write. */
+static int symbolic_memory_domain_exceeds_budget(const xair_sym_state *state,
+    uint32_t permission) {
+    size_t i, candidates = 0;
+    for (i = 0; i < state->memory->count; ++i) {
+        const xair_sym_object *object = &state->memory->objects[i];
+        if ((object->permissions & permission) == 0) continue;
+        if (object->size > XAIR_SYM_SYMBOLIC_ADDRESS_LIMIT - candidates) return 1;
+        candidates += object->size;
+    }
+    return 0;
+}
+
+static xair_sym_status unresolved_memory_load(xair_sym_state *state,
+    xair_op_id op_id, xair_value_id destination, uint16_t bits) {
+    xair_sym_expr_id external;
+    xair_sym_taint_id taint;
+    xair_sym_status status;
+    char name[96];
+    (void)snprintf(name, sizeof(name), "external_read_%u_%zu",
+        (unsigned)op_id, state->context->expression_count);
+    status = xair_sym_symbol(state->context, bits, name, &external);
+    if (status != XAIR_SYM_OK) return status;
+    status = xair_sym_taint_source(state->context, "external_memory", &taint);
+    if (status != XAIR_SYM_OK) return status;
+    status = xair_sym_state_set_value(state, destination, external);
+    if (status != XAIR_SYM_OK) return status;
+    status = xair_sym_state_set_taint(state, destination, taint);
+    if (status != XAIR_SYM_OK) return status;
+    state->unresolved_operations++;
+    state->completeness = XAIR_SYM_INCOMPLETE;
+    return XAIR_SYM_OK;
+}
+
 static xair_sym_status execute_memory(xair_sym_state *state, xair_op_id op_id,
     const xair_op_view *op, xair_type out_type) {
     xair_sym_expr_id address_expr; uint64_t address; size_t bytes; size_t i; int address_is_concrete;
@@ -244,27 +280,14 @@ static xair_sym_status execute_memory(xair_sym_state *state, xair_op_id op_id,
         if (address_is_concrete) {
             status = xair_sym_memory_validate_range(state, address, bytes, 1u);
             if (status == XAIR_SYM_ERR_RANGE) {
-                xair_sym_expr_id external;
-                xair_sym_taint_id taint;
-                char name[96];
                 /* The image does not describe this address. Keep the value
                  * unconstrained and the path incomplete, including the
                  * possibility that the access faults at runtime. */
-                (void)snprintf(name, sizeof(name), "external_read_%u_%zu",
-                    (unsigned)op_id, state->context->expression_count);
-                status = xair_sym_symbol(state->context, out_type.bits, name, &external);
-                if (status != XAIR_SYM_OK) return status;
-                status = xair_sym_taint_source(state->context, "external_memory", &taint);
-                if (status != XAIR_SYM_OK) return status;
-                status = xair_sym_state_set_value(state, op->dst, external);
-                if (status != XAIR_SYM_OK) return status;
-                status = xair_sym_state_set_taint(state, op->dst, taint);
-                if (status != XAIR_SYM_OK) return status;
-                state->unresolved_operations++;
-                state->completeness = XAIR_SYM_INCOMPLETE;
-                return XAIR_SYM_OK;
+                return unresolved_memory_load(state, op_id, op->dst, out_type.bits);
             }
             if (status != XAIR_SYM_OK) return status;
+        } else if (symbolic_memory_domain_exceeds_budget(state, 1u)) {
+            return unresolved_memory_load(state, op_id, op->dst, out_type.bits);
         }
         for (i = 0; i < bytes; ++i) {
             xair_sym_expr_id byte = XAIR_SYM_INVALID_ID;
@@ -318,6 +341,16 @@ static xair_sym_status execute_memory(xair_sym_state *state, xair_op_id op_id,
         if (address_is_concrete) {
             status = xair_sym_memory_validate_range(state, address, bytes, 2u);
             if (status != XAIR_SYM_OK) return status;
+        } else if (symbolic_memory_domain_exceeds_budget(state, 2u)) {
+            /* The destination may alias any writable mapping or fault. The
+             * remaining path is useful for exploration, but no definite
+             * result may be derived from it. */
+            xair_sym_memory_havoc(state);
+            state->unresolved_operations++;
+            state->completeness = XAIR_SYM_INCOMPLETE;
+            state->defined[op->dst] = 1;
+            state->values[op->dst] = XAIR_SYM_INVALID_ID;
+            return xair_sym_state_set_taint(state, op->dst, data_taint);
         }
         for (i = 0; i < bytes; ++i) {
             uint64_t bit_offset = endian == XAIR_ENDIAN_LE ? i * 8u : (bytes - i - 1u) * 8u;
@@ -832,6 +865,7 @@ xair_sym_status xair_sym_explore_with_options_ex(xair_sym_state *initial, const 
     xair_analysis_options solver_analysis;
     int stopped_by_limit = 0;
     int stopped_by_cancel = 0;
+    const char *limit_reason = NULL;
     if (result != NULL) { memset(result, 0, sizeof(*result)); result->state = XAIR_ANALYSIS_FAILED; }
     xair_diagnostic_init(diagnostic);
     if (initial == NULL || options == NULL || options->max_states == 0 || options->max_block_steps == 0 ||
@@ -873,17 +907,18 @@ xair_sym_status xair_sym_explore_with_options_ex(xair_sym_state *initial, const 
         if (xair_cancel_token_requested(cancel_token)) { stopped_by_cancel = 1; break; }
         if (options->analysis.max_wall_time != 0 &&
             xair_monotonic_milliseconds() - started >= options->analysis.max_wall_time) {
-            stopped_by_limit = 1; break;
+            stopped_by_limit = 1; limit_reason = "wall-time budget"; break;
         }
         if (options->analysis.max_memory != 0 &&
             (queued * sizeof(*queue) + seen_count * sizeof(*seen_states)) > options->analysis.max_memory) {
-            stopped_by_limit = 1; break;
+            stopped_by_limit = 1; limit_reason = "scheduler memory budget"; break;
         }
         state = dequeue(queue, queued, &cursor, options->search, visits);
         if (state == NULL) break;
         if (state->context->parallel_budget != NULL && !parallel_budget_take(
             &state->context->parallel_budget->remaining_states, state->context->parallel_budget)) {
-            stopped_by_limit = 1; xair_sym_state_destroy(state); state = NULL; break;
+            stopped_by_limit = 1; limit_reason = "parallel state budget";
+            trace_block = state->block; xair_sym_state_destroy(state); state = NULL; break;
         }
         if (state->context->taint_mode == XAIR_SYM_TAINT_STRICT_IMPLICIT) {
             status = refresh_control_taint(state);
@@ -908,13 +943,16 @@ xair_sym_status xair_sym_explore_with_options_ex(xair_sym_state *initial, const 
         if (++visits[state->block] > options->max_visits_per_block) {
             state->context->stats.scheduler_pruned++;
             stopped_by_limit = 1;
+            limit_reason = "block visit budget";
+            trace_block = state->block;
             xair_sym_state_destroy(state);
             state = NULL;
             continue;
         }
         if (state->context->parallel_budget != NULL && !parallel_budget_take(
             &state->context->parallel_budget->remaining_steps, state->context->parallel_budget)) {
-            stopped_by_limit = 1; xair_sym_state_destroy(state); state = NULL; break;
+            stopped_by_limit = 1; limit_reason = "parallel step budget";
+            trace_block = state->block; xair_sym_state_destroy(state); state = NULL; break;
         }
         steps++;
         trace_block = state->block;
@@ -998,7 +1036,8 @@ xair_sym_status xair_sym_explore_with_options_ex(xair_sym_state *initial, const 
             }
             if (state->context->parallel_budget != NULL && !parallel_budget_take(
                 &state->context->parallel_budget->remaining_forks, state->context->parallel_budget)) {
-                stopped_by_limit = 1; xair_sym_state_destroy(state); state = NULL; break;
+                stopped_by_limit = 1; limit_reason = "parallel fork budget";
+                trace_block = state->block; xair_sym_state_destroy(state); state = NULL; break;
             }
             status = xair_sym_state_clone(state, &false_state); if (status != XAIR_SYM_OK) goto fail; state->context->stats.forks++;
             symbolic_forks++;
@@ -1046,7 +1085,10 @@ xair_sym_status xair_sym_explore_with_options_ex(xair_sym_state *initial, const 
         state = NULL;
     }
     if (!stopped_by_cancel && !stopped_by_limit &&
-        (processed >= options->max_states || steps >= options->max_block_steps)) stopped_by_limit = 1;
+        (processed >= options->max_states || steps >= options->max_block_steps)) {
+        stopped_by_limit = 1;
+        limit_reason = processed >= options->max_states ? "state budget" : "block step budget";
+    }
     for (cursor = 0; cursor < queued; ++cursor) xair_sym_state_destroy(queue[cursor]);
     free(visits);
     xair_sym_parallel_memory_release(initial->context, visits_bytes);
@@ -1068,8 +1110,12 @@ xair_sym_status xair_sym_explore_with_options_ex(xair_sym_state *initial, const 
         return XAIR_SYM_ERR_CANCELED;
     }
     if (stopped_by_limit) {
+        char message[192];
+        (void)snprintf(message, sizeof(message), "symbolic %s reached (states %zu/%zu, steps %zu/%zu, forks %zu)",
+            limit_reason == NULL ? "exploration limit" : limit_reason,
+            processed, options->max_states, steps, options->max_block_steps, symbolic_forks);
         xair_diagnostic_set(diagnostic, XAIR_ERR_RESOURCE_LIMIT, XAIR_STAGE_SYMBOLIC, 0, 0,
-            trace_block, XAIR_INVALID_ID, "symbolic exploration limit reached");
+            trace_block, XAIR_INVALID_ID, message);
         return XAIR_SYM_ERR_RESOURCE_LIMIT;
     }
     return XAIR_SYM_OK;

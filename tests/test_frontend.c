@@ -1879,6 +1879,85 @@ static void test_pause_has_no_dataflow_effect(void) {
 #endif
 }
 
+static void test_prefetch_has_no_dataflow_effect(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t bytes[] = {0x0f, 0x18, 0x00, 0xc3};
+    xair_module *module = NULL;
+    xair_image image;
+    xair_lift_options options;
+    xair_lift_result lift;
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x7900));
+    memset(&options, 0, sizeof(options));
+    options.arch = XAIR_ARCH_X86_64;
+    options.address = image.base;
+    require_ok(xair_module_create(&module));
+    require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    assert(lift.opaque_instruction_count == 0);
+    assert(lift.instructions == 2);
+    xair_module_destroy(module);
+#endif
+}
+
+static void test_movnti_stores_source_value(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t code32[] = {0x0f, 0xc3, 0x08, 0xc3};
+    static const uint8_t code64[] = {0x48, 0x0f, 0xc3, 0x08, 0xc3};
+    const uint8_t *codes[] = {code32, code64};
+    const size_t lengths[] = {sizeof(code32), sizeof(code64)};
+    size_t form;
+    for (form = 0; form < 2; ++form) {
+        xair_module *module = NULL;
+        xair_image image;
+        xair_lift_options options;
+        xair_lift_result lift;
+        size_t i, stores = 0;
+        xair_value_id source = XAIR_INVALID_ID;
+        require_ok(xair_image_init(&image, codes[form], lengths[form], 0x7a00));
+        memset(&options, 0, sizeof(options));
+        options.arch = XAIR_ARCH_X86_64;
+        options.address = image.base;
+        require_ok(xair_module_create(&module));
+        require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+        assert(lift.opaque_instruction_count == 0);
+        assert(lift.memory_out != XAIR_INVALID_ID);
+        for (i = 0; i < xair_module_op_count(module); ++i) {
+            xair_op_view op;
+            require_ok(xair_module_get_op(module, (xair_op_id)i, &op));
+            if (op.opcode == XAIR_OP_STORE) {
+                const xair_value_id *inputs;
+                size_t count;
+                require_ok(xair_op_inputs(module, (xair_op_id)i, &inputs, &count));
+                assert(count == 3);
+                assert(xair_value_type(module, inputs[1]).bits == 64);
+                assert(xair_value_type(module, inputs[2]).bits == (form ? 64 : 32));
+                source = inputs[2];
+                ++stores;
+            }
+        }
+        assert(stores == 1);
+        if (form) {
+            assert(source == input_reg_value(&lift, XAIR_X86_RCX));
+        } else {
+            int found_extract = 0;
+            for (i = 0; i < xair_module_op_count(module); ++i) {
+                xair_op_view op;
+                const xair_value_id *inputs, *results;
+                size_t input_count, result_count;
+                require_ok(xair_module_get_op(module, (xair_op_id)i, &op));
+                if (op.opcode != XAIR_OP_EXTRACT) continue;
+                require_ok(xair_op_inputs(module, (xair_op_id)i, &inputs, &input_count));
+                require_ok(xair_op_results(module, (xair_op_id)i, &results, &result_count));
+                if (input_count == 1 && result_count == 1 &&
+                    inputs[0] == input_reg_value(&lift, XAIR_X86_RCX) &&
+                    results[0] == source) found_extract = 1;
+            }
+            assert(found_extract);
+        }
+        xair_module_destroy(module);
+    }
+#endif
+}
+
 static void test_generated_scalar_differential_50000_cases(void) {
 #if XAIR_HAVE_ZYDIS
     static const uint8_t opcodes[] = {0x05, 0x2d, 0x25, 0x0d, 0x35};
@@ -1953,6 +2032,8 @@ int main(void) {
     test_atomic_xadd_contract();
     test_fence_instructions_are_barriers();
     test_pause_has_no_dataflow_effect();
+    test_prefetch_has_no_dataflow_effect();
+    test_movnti_stores_source_value();
     test_decoder_fuzz_15_byte_sequences_do_not_crash();
     test_bootstrap_decoder_instruction_and_error_matrix();
     test_lifter_two_byte_space_is_total();

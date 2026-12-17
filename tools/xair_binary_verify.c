@@ -12,6 +12,8 @@
 typedef struct {
     xair_sym_context *context;
     xair_value_id value_id;
+    uint64_t memory_address;
+    int memory_query;
     uint64_t value;
     size_t matches;
     size_t unknowns;
@@ -25,7 +27,15 @@ static xair_sym_status check_terminal(xair_sym_state *state, void *user) {
     xair_sym_expr_view view;
     xair_sym_sat sat = XAIR_SYM_UNKNOWN;
     ++q->terminals;
-    if (q->value_id != XAIR_INVALID_ID)
+    if (q->memory_query) {
+        xair_sym_status memory_status =
+            xair_sym_memory_load8(state, q->memory_address, &expression);
+        if (memory_status != XAIR_SYM_OK) {
+            fprintf(stderr, "memory query unavailable: %s\n",
+                    xair_sym_status_name(memory_status));
+            expression = XAIR_SYM_INVALID_ID;
+        }
+    } else if (q->value_id != XAIR_INVALID_ID)
         (void)xair_sym_state_get_value(state, q->value_id, &expression);
     if (expression == XAIR_SYM_INVALID_ID) {
         fprintf(stderr, "query value unavailable at terminal\n");
@@ -77,7 +87,7 @@ int main(int argc, char **argv) {
     int graph_complete = 0;
     int exit_code = 2;
     if (argc < 5 || strcmp(argv[3], "eq") != 0) {
-        fprintf(stderr, "usage: xair_binary_verify BINARY VALUE_NAME|#VALUE_ID eq UNSIGNED_VALUE [--entry VA] [--states N] [--steps N] [--timeout MS]\n");
+        fprintf(stderr, "usage: xair_binary_verify BINARY VALUE_NAME|#VALUE_ID|mem:VA eq UNSIGNED_VALUE [--entry VA] [--states N] [--steps N] [--timeout MS]\n");
         return 2;
     }
     errno = 0;
@@ -130,7 +140,13 @@ int main(int argc, char **argv) {
     phase = "explore";
     q.context = context;
     q.value_id = XAIR_INVALID_ID;
-    if (argv[2][0] == '#') {
+    if (strncmp(argv[2], "mem:", 4) == 0) {
+        unsigned long long address = strtoull(argv[2] + 4, &end, 0);
+        if (end != argv[2] + 4 && *end == 0) {
+            q.memory_query = 1;
+            q.memory_address = (uint64_t)address;
+        }
+    } else if (argv[2][0] == '#') {
         unsigned long long index = strtoull(argv[2] + 1, &end, 10);
         if (end != argv[2] + 1 && *end == 0 &&
             index < xair_module_value_count(xair_cfg_module(cfg)))
@@ -166,12 +182,18 @@ int main(int argc, char **argv) {
 done:
     printf("{\"verdict\":\"%s\",\"binary_hash\":\"%016llx\",\"entry\":\"%016llx\",\"terminal_states\":%llu,"
            "\"matching_states\":%llu,\"unknown_states\":%llu,"
+           "\"states_processed\":%llu,\"states_queued\":%llu,\"forks\":%llu,"
+           "\"limits_reached\":%llu,\"peak_memory_bytes\":null,"
            "\"unresolved_operations\":%llu,\"completion_reason\":%u,"
            "\"graph_complete\":%s,\"phase\":\"%s\",\"sym_status\":\"%s\"}\n",
            verdict, (unsigned long long)graph_hash, (unsigned long long)binary.entry,
            (unsigned long long)q.terminals,
            (unsigned long long)q.matches,
            (unsigned long long)q.unknowns,
+           (unsigned long long)result.states_processed,
+           (unsigned long long)result.states_queued,
+           (unsigned long long)result.forks,
+           (unsigned long long)result.limits_reached,
            (unsigned long long)result.unresolved_operations,
            (unsigned)result.completion_reason, graph_complete ? "true" : "false",
            phase, xair_sym_status_name(sym_status));

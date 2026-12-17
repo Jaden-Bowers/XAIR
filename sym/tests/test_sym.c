@@ -411,6 +411,11 @@ static void test_dfs_policy_and_loop_budget(void) {
     xair_sym_explore_options_init(&options); options.search = XAIR_SYM_SEARCH_DFS; options.max_states = 8; options.max_block_steps = 8;
     order.first = XAIR_INVALID_ID; order.count = 0; require_sym(xair_sym_explore_with_options(state, &options, record_order, &order));
     assert(order.count == 2 && order.first == false_block);
+    options.max_states = 1;
+    assert(xair_sym_explore_with_options_ex(state, &options, NULL, NULL,
+        &result, &diagnostic) == XAIR_SYM_ERR_RESOURCE_LIMIT);
+    assert(diagnostic.message != NULL &&
+        strstr(diagnostic.message, "state budget reached") != NULL);
     xair_sym_state_destroy(state); xair_sym_context_destroy(context); xair_module_destroy(module);
 
     module = NULL; context = NULL; state = NULL;
@@ -429,6 +434,8 @@ static void test_dfs_policy_and_loop_budget(void) {
     assert(result.state == XAIR_ANALYSIS_LIMITED);
     assert(diagnostic.status == XAIR_ERR_RESOURCE_LIMIT);
     assert(diagnostic.stage == XAIR_STAGE_SYMBOLIC);
+    assert(diagnostic.message != NULL &&
+        strstr(diagnostic.message, "block visit budget reached") != NULL);
     xair_sym_context_stats(context, &stats);
     assert(stats.scheduler_pruned == 1);
     xair_sym_state_destroy(state); xair_sym_context_destroy(context); xair_module_destroy(module);
@@ -1487,9 +1494,57 @@ static void test_unmapped_external_read_is_incomplete(void) {
     xair_module_destroy(module);
 }
 
+static void test_large_symbolic_memory_domain_is_incomplete(void) {
+    xair_module *module = NULL;
+    xair_block_id entry;
+    xair_value_id memory, address, data, stored, loaded;
+    xair_sym_context *context = NULL;
+    xair_sym_state *state = NULL;
+    xair_sym_expr_id address_expr, data_expr;
+    xair_sym_object_id object;
+    xair_sym_explore_options options;
+    xair_sym_explore_result result;
+    xair_diagnostic diagnostic;
+    external_read_check check;
+    memset(&check, 0, sizeof(check));
+    require_xair(xair_module_create(&module));
+    require_xair(xair_block_create(module, "entry", &entry));
+    require_xair(xair_block_add_param(module, entry, xair_type_mem(0, 64),
+        "memory", &memory));
+    require_xair(xair_block_add_param(module, entry, xair_type_addr(64),
+        "address", &address));
+    require_xair(xair_block_add_param(module, entry, xair_type_i(8),
+        "data", &data));
+    require_xair(xair_build_store(module, entry, memory, address, data,
+        XAIR_ENDIAN_LE, "stored", &stored));
+    require_xair(xair_build_load(module, entry, xair_type_i(8), stored,
+        address, XAIR_ENDIAN_LE, "loaded", &loaded));
+    require_xair(xair_set_return(module, entry, &loaded, 1));
+    require_xair(xair_module_freeze(module));
+    require_sym(xair_sym_context_create(&context));
+    require_sym(xair_sym_state_create(context, module, entry, &state));
+    require_sym(xair_sym_symbol(context, 64, "symbolic_address", &address_expr));
+    require_sym(xair_sym_const(context, 8, 0x5a, &data_expr));
+    require_sym(xair_sym_state_set_value(state, address, address_expr));
+    require_sym(xair_sym_state_set_value(state, data, data_expr));
+    require_sym(xair_sym_object_add(state, 0x7000, 4097, 3u, &object));
+    check.loaded = loaded;
+    xair_sym_explore_options_init(&options);
+    options.max_states = 2;
+    options.max_block_steps = 2;
+    require_sym(xair_sym_explore_detailed(state, &options, check_external_read,
+        &check, &result, &diagnostic));
+    assert(check.calls == 1 && result.completion_reason == XAIR_SYM_INCOMPLETE &&
+        result.unresolved_operations == 2);
+    xair_sym_state_destroy(state);
+    xair_sym_context_destroy(context);
+    xair_module_destroy(module);
+}
+
 int main(void) {
     test_global_constant_from_unvisited_block();
     test_unmapped_external_read_is_incomplete();
+    test_large_symbolic_memory_domain_is_incomplete();
     test_phase6_opcode_capability_table_is_complete();
     test_phase6_public_expression_shape_validation();
     test_phase6_sparse_paged_memory_and_overlap();
