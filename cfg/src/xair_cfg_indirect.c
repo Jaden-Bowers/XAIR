@@ -413,18 +413,25 @@ static void update_context_for_mov(const xair_binary_view *binary,
       src = decoded_modrm_rm(arch, inst);
       copy_reg_state(context, dst, src);
     } else {
-      uint64_t address;
+      uint64_t address = 0;
+      uint64_t table_address = 0;
       uint64_t value;
       int unknown_index = 0;
-
+      int table_address_valid = 0;
+      if (arch == XAIR_ARCH_X86_64 && inst->operand_bits == 32u &&
+          inst->mem_has_index && inst->mem_scale == 4u) {
+        xair_indirect_context table_context = *context;
+        /* The table starts at the base address, even if this path currently
+         * has a concrete index. Preserve the old base when dst == base. */
+        set_reg_unknown(&table_context, inst->mem_index_reg);
+        table_address_valid = memory_address_from_context(
+            inst, &table_context, 1, &table_address, &unknown_index);
+      }
       set_reg_unknown(context, dst);
       /* MSVC commonly emits a 32-bit image-relative offset table as
        * `mov r32,[base+index*4]; add r64,base; jmp r64`. */
-      if (arch == XAIR_ARCH_X86_64 && inst->operand_bits == 32u &&
-          inst->mem_has_index && inst->mem_scale == 4u &&
-          memory_address_from_context(inst, context, 1, &address,
-                                      &unknown_index) && unknown_index) {
-        set_reg_rel32_table(context, dst, address, address,
+      if (table_address_valid && unknown_index) {
+        set_reg_rel32_table(context, dst, table_address, table_address,
                             inst->mem_index_reg);
         return;
       }

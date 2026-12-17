@@ -2104,6 +2104,92 @@ static void test_indirect_jump_resolves_register_based_pointer_table(void) {
   xair_cfg_destroy(cfg);
 }
 
+static void test_indirect_jump_reads_address_before_overwriting_base(void) {
+  uint8_t bytes[0x140];
+  xair_binary_segment segment;
+  xair_binary_view view;
+  xair_cfg_stats stats;
+  xair_cfg *cfg;
+  xair_cfg_node_id entry;
+  const xair_indirect_resolution *resolution;
+  const uint64_t *candidates;
+  size_t candidate_count = 0;
+
+  memset(bytes, 0xcc, sizeof(bytes));
+  /* cmp eax,1; ja default; lea rcx,[rip+0x34];
+   * mov ecx,[rcx+rax*4]; lea rdx,[rip-0x16]; add rcx,rdx; jmp rcx.
+   * The table load reads the old rcx, and the branch bounds the index. */
+  bytes[0] = 0x83; bytes[1] = 0xf8; bytes[2] = 0x01;
+  bytes[3] = 0x77; bytes[4] = 0x1b;
+  bytes[5] = 0x48; bytes[6] = 0x8d; bytes[7] = 0x0d;
+  put_le32(bytes, 8, 0x34);
+  bytes[12] = 0x8b; bytes[13] = 0x0c; bytes[14] = 0x81;
+  bytes[15] = 0x48; bytes[16] = 0x8d; bytes[17] = 0x15;
+  put_le32(bytes, 18, (uint32_t)-22);
+  bytes[22] = 0x48; bytes[23] = 0x03; bytes[24] = 0xca;
+  bytes[25] = 0xff; bytes[26] = 0xe1;
+  bytes[0x20] = 0xc3;
+  put_le32(bytes, 0x40, 0x100);
+  put_le32(bytes, 0x44, 0x110);
+  put_le32(bytes, 0x48, UINT32_MAX);
+  bytes[0x100] = 0xc3;
+  bytes[0x110] = 0xc3;
+
+  init_view(&view, &segment, bytes, sizeof(bytes), 0x8000, 0x8000);
+  cfg = build_default_from_roots(&view, NULL, 0, &stats);
+  entry = xair_cfg_find_node_start(cfg, 0x8005);
+  assert(entry != XAIR_CFG_INVALID_ID);
+  assert(xair_cfg_indirect_count(cfg) == 1);
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL && resolution->abstract_target.kind == XAIR_ABS_MEM_TABLE);
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &candidate_count);
+  assert(candidates != NULL && candidate_count == 2);
+  assert(candidates[0] == 0x8100 && candidates[1] == 0x8110);
+  assert(find_edge_to(cfg, entry, xair_cfg_find_node_start(cfg, 0x8100),
+                      XAIR_EDGE_TAILCALL) != NULL);
+  assert(find_edge_to(cfg, entry, xair_cfg_find_node_start(cfg, 0x8110),
+                      XAIR_EDGE_TAILCALL) != NULL);
+  xair_cfg_destroy(cfg);
+}
+
+static void test_relative_table_preserves_base_with_known_index(void) {
+  uint8_t bytes[0x140];
+  xair_binary_segment segment;
+  xair_binary_view view;
+  xair_cfg_stats stats;
+  xair_cfg *cfg;
+  const xair_indirect_resolution *resolution;
+  const uint64_t *candidates;
+  size_t candidate_count = 0;
+
+  memset(bytes, 0xcc, sizeof(bytes));
+  /* lea rdx,[rip+0x39]; mov eax,1; mov eax,[rdx+rax*4];
+   * lea rcx,[rip-22]; add rax,rcx; jmp rax. */
+  bytes[0] = 0x48; bytes[1] = 0x8d; bytes[2] = 0x15;
+  put_le32(bytes, 3, 0x39);
+  bytes[7] = 0xb8; put_le32(bytes, 8, 1u);
+  bytes[12] = 0x8b; bytes[13] = 0x04; bytes[14] = 0x82;
+  bytes[15] = 0x48; bytes[16] = 0x8d; bytes[17] = 0x0d;
+  put_le32(bytes, 18, (uint32_t)-22);
+  bytes[22] = 0x48; bytes[23] = 0x03; bytes[24] = 0xc1;
+  bytes[25] = 0xff; bytes[26] = 0xe0;
+  put_le32(bytes, 0x40, 0x100);
+  put_le32(bytes, 0x44, 0x110);
+  put_le32(bytes, 0x48, UINT32_MAX);
+  bytes[0x100] = 0xc3;
+  bytes[0x110] = 0xc3;
+
+  init_view(&view, &segment, bytes, sizeof(bytes), 0x8000, 0x8000);
+  cfg = build_default_from_roots(&view, NULL, 0, &stats);
+  assert(xair_cfg_indirect_count(cfg) == 1);
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL && resolution->method == XAIR_INDIRECT_METHOD_RELATIVE_TABLE);
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &candidate_count);
+  assert(candidates != NULL && candidate_count == 2);
+  assert(candidates[0] == 0x8100 && candidates[1] == 0x8110);
+  xair_cfg_destroy(cfg);
+}
+
 static void test_indirect_jump_resolves_mov_imm_register_target(void) {
   uint8_t bytes[0x130];
   xair_binary_segment segment;
@@ -4629,6 +4715,8 @@ int main(void) {
   test_indirect_jump_uses_mask_bound_for_pointer_table();
   test_indirect_jump_resolves_rex_extended_indexed_pointer_table();
   test_indirect_jump_resolves_register_based_pointer_table();
+  test_indirect_jump_reads_address_before_overwriting_base();
+  test_relative_table_preserves_base_with_known_index();
   test_indirect_jump_resolves_mov_imm_register_target();
   test_indirect_jump_resolves_c7_register_target();
   test_indirect_jump_can_skip_candidate_expansion();
