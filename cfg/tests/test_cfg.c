@@ -2137,6 +2137,34 @@ static void test_indirect_jump_resolves_mov_imm_register_target(void) {
   xair_cfg_destroy(cfg);
 }
 
+static void test_indirect_jump_resolves_c7_register_target(void) {
+  uint8_t bytes[0x130];
+  xair_binary_segment segment;
+  xair_binary_view view;
+  xair_cfg_stats stats;
+  xair_cfg *cfg;
+  const xair_indirect_resolution *resolution;
+  const uint64_t *candidates;
+  size_t count = 0;
+
+  memset(bytes, 0xcc, sizeof(bytes));
+  bytes[0] = 0x48;
+  bytes[1] = 0xc7;
+  bytes[2] = 0xc0;
+  put_le32(bytes, 3, 0x8120);
+  bytes[7] = 0xff;
+  bytes[8] = 0xe0;
+  bytes[0x120] = 0xc3;
+  init_view(&view, &segment, bytes, sizeof(bytes), 0x8000, 0x8000);
+  cfg = build_default_from_roots(&view, NULL, 0, &stats);
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL);
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &count);
+  assert(candidates != NULL && count == 1 && candidates[0] == 0x8120);
+  assert(resolution->abstract_target.kind == XAIR_ABS_CONST);
+  xair_cfg_destroy(cfg);
+}
+
 static void test_indirect_jump_can_skip_candidate_expansion(void) {
   uint8_t bytes[0x130];
   xair_binary_segment segment;
@@ -4594,6 +4622,7 @@ int main(void) {
   test_indirect_jump_resolves_rex_extended_indexed_pointer_table();
   test_indirect_jump_resolves_register_based_pointer_table();
   test_indirect_jump_resolves_mov_imm_register_target();
+  test_indirect_jump_resolves_c7_register_target();
   test_indirect_jump_can_skip_candidate_expansion();
   test_indirect_jump_can_skip_global_indirect_analysis();
   test_indirect_call_resolves_mov_imm_register_target();

@@ -105,35 +105,100 @@ static int print_version(int json) {
     return 0;
 }
 
-static int metadata_suggests_packing(const xair_binary_view *binary) {
+typedef struct {
+    int writable_executable;
+    int duplicate_names;
+    int overlaps;
+} layout_observations;
+
+static layout_observations inspect_layout(const xair_binary_view *binary) {
+    layout_observations layout = {0};
+    const unsigned wx = XAIR_BINARY_META_EXECUTABLE | XAIR_BINARY_META_WRITABLE;
     size_t i;
 
     for (i = 0; i < binary->metadata_count; ++i) {
-        const xair_binary_metadata *metadata = &binary->metadata[i];
-
-        if ((metadata->kind == XAIR_BINARY_META_ANOMALY &&
-                (metadata->flags & (XAIR_BINARY_META_OVERLAP | XAIR_BINARY_META_DUPLICATE)) != 0) ||
-            (metadata->kind == XAIR_BINARY_META_SECTION &&
-                (metadata->flags & (XAIR_BINARY_META_EXECUTABLE | XAIR_BINARY_META_WRITABLE)) ==
-                    (XAIR_BINARY_META_EXECUTABLE | XAIR_BINARY_META_WRITABLE))) {
-            return 1;
+        const xair_binary_metadata *m = &binary->metadata[i];
+        if (m->kind == XAIR_BINARY_META_ANOMALY) {
+            if (m->flags & XAIR_BINARY_META_DUPLICATE) layout.duplicate_names = 1;
+            if (m->flags & XAIR_BINARY_META_OVERLAP) layout.overlaps = 1;
         }
+        if (m->kind == XAIR_BINARY_META_SECTION && (m->flags & wx) == wx)
+            layout.writable_executable = 1;
     }
-    return 0;
+    return layout;
 }
 
-static size_t indirect_candidate_count(const xair_cfg *cfg) {
-    size_t i;
-    size_t total = 0;
-
-    for (i = 0; i < xair_cfg_indirect_count(cfg); ++i) {
-        size_t count = 0;
-
-        (void)xair_cfg_indirect_candidates(cfg, i, &count);
-        if (count > SIZE_MAX - total) return SIZE_MAX;
-        total += count;
+static void print_diagnostics(const xair_cfg_completeness *c, int graph_only,
+    layout_observations layout) {
+    const char *sep = "";
+    /* Section attributes alone cannot determine whether code was packed. */
+    printf("\"packed_or_obfuscated\":null,\"layout\":{"
+        "\"writable_executable\":%s,\"duplicate_names\":%s,\"overlaps\":%s},"
+        "\"graph_only\":%s,\"analysis_incomplete_reasons\":[",
+        layout.writable_executable ? "true" : "false",
+        layout.duplicate_names ? "true" : "false",
+        layout.overlaps ? "true" : "false", graph_only ? "true" : "false");
+    if (c == NULL) {
+        printf("\"summary_unavailable\"],\"completeness\":null,");
+        return;
     }
-    return total;
+    if (c->nodes_partial || c->nodes_opaque) {
+        print_json_string(graph_only ? "semantics_not_requested" : "semantic_coverage");
+        sep = ",";
+    }
+    if (c->unresolved_indirects) {
+        printf("%s\"unresolved_indirect\"", sep);
+        sep = ",";
+    }
+    if (c->skipped_items) printf("%s\"resource_budget\"", sep);
+    printf("],\"completeness\":{\"exact_blocks\":%llu,\"partial_blocks\":%llu,"
+        "\"opaque_blocks\":%llu,\"partial_functions\":%llu,"
+        "\"unresolved_indirects\":%llu,\"skipped_items\":%llu},",
+        (unsigned long long)c->nodes_exact, (unsigned long long)c->nodes_partial,
+        (unsigned long long)c->nodes_opaque, (unsigned long long)c->functions_partial,
+        (unsigned long long)c->unresolved_indirects, (unsigned long long)c->skipped_items);
+}
+
+/* A known import identifies an external dependency, not its runtime address.
+ * Keep it in the original unresolved count. Index by edge, not site order. */
+static void print_transfer_counts(const xair_cfg *cfg) {
+    size_t i, calls = 0, imports = 0, jumps = 0, other = 0, total = 0;
+    size_t edges = xair_cfg_edge_count(cfg);
+    unsigned char *external = edges ? calloc(edges, 1) : NULL;
+
+    if (external != NULL) {
+        for (i = 0; i < xair_cfg_call_site_count(cfg); ++i) {
+            const xair_cfg_call_site *site = xair_cfg_get_call_site(cfg, i);
+            if (site && site->edge < edges && (site->flags & XAIR_CALL_SITE_IMPORT))
+                external[site->edge] = 1;
+        }
+    }
+    for (i = 0; i < xair_cfg_indirect_count(cfg); ++i) {
+        const xair_indirect_resolution *r = xair_cfg_get_indirect(cfg, i);
+        const xair_cfg_edge *edge;
+        if (r == NULL) continue;
+        if (r->candidate_count) {
+            total = r->candidate_count > SIZE_MAX - total ? SIZE_MAX : total + r->candidate_count;
+            continue;
+        }
+        edge = xair_cfg_get_edge(cfg, r->edge);
+        if (edge && edge->kind == XAIR_EDGE_INDIRECT_CALL) {
+            ++calls;
+            if (external && r->edge < edges && external[r->edge]) ++imports;
+        } else if (edge && edge->kind == XAIR_EDGE_INDIRECT_JUMP) {
+            ++jumps;
+        } else {
+            ++other;
+        }
+    }
+    printf("\"indirect_candidates\":%llu,\"unresolved_transfers\":{"
+        "\"calls\":%llu,\"jumps\":%llu,\"other\":%llu,\"calls_marked_external\":",
+        (unsigned long long)total, (unsigned long long)calls, (unsigned long long)jumps,
+        (unsigned long long)other);
+    if (external == NULL && calls) printf("null");
+    else printf("%llu", (unsigned long long)imports);
+    printf("},");
+    free(external);
 }
 
 static size_t opaque_families(
@@ -258,6 +323,7 @@ static int analyze_binary(
     size_t i;
     uint64_t exact_instructions = 0;
     uint64_t opaque_instructions = 0;
+    uint64_t exact_block_instructions = 0;
     uint64_t failed_instructions = 0;
     uint64_t skipped_instructions = 0;
     uint64_t unique_instructions = 0;
@@ -267,7 +333,7 @@ static int analyze_binary(
     size_t family_count;
     uint64_t family_overflow;
     int cache_hit = 0;
-    int packed;
+    layout_observations layout;
     int exit_code = 1;
 
     memset(&binary, 0, sizeof(binary));
@@ -327,6 +393,8 @@ static int analyze_binary(
         node_instructions = node->instruction_count;
         node_opaque = node->opaque_instruction_count <= node->instruction_count
             ? node->opaque_instruction_count : node->instruction_count;
+        if (node->semantic_coverage == XAIR_CFG_SEMANTICS_EXACT)
+            exact_block_instructions += node_instructions - node_opaque;
         unique_instructions += node_instructions;
         opaque_instructions += node_opaque;
         exact_instructions += node_instructions - node_opaque;
@@ -336,16 +404,7 @@ static int analyze_binary(
             if (node->semantic_coverage != XAIR_CFG_SEMANTICS_EXACT) ++stats.unsupported_blocks;
         }
     }
-    if (cache_hit) {
-        for (i = 0; i < xair_cfg_edge_count(cfg); ++i) {
-            const xair_cfg_edge *edge = xair_cfg_get_edge(cfg, (xair_cfg_edge_id)i);
-
-            if (edge != NULL && (edge->kind == XAIR_EDGE_CALL ||
-                edge->kind == XAIR_EDGE_INDIRECT_CALL || edge->kind == XAIR_EDGE_TAILCALL)) {
-                ++stats.call_sites;
-            }
-        }
-    }
+    stats.call_sites = xair_cfg_call_site_count(cfg);
     decoded_attempts = stats.instructions_decoded;
     if (unique_instructions > exact_instructions + opaque_instructions) {
         failed_instructions =
@@ -358,14 +417,22 @@ static int analyze_binary(
         analyzed_instruction_population = unique_instructions;
     }
     family_count = opaque_families(cfg, families, &family_overflow);
-    packed = metadata_suggests_packing(&binary);
+    layout = inspect_layout(&binary);
     if (json) {
+        putchar('{');
+        print_diagnostics(completeness, graph_only, layout);
+        print_transfer_counts(cfg);
+        printf("\"build_stats_available\":%s,\"instruction_accounting\":{"
+            "\"exact_block_instructions\":%llu,\"nonopaque_in_incomplete_blocks\":%llu,"
+            "\"lift_failures_measured\":false},",
+            cache_hit ? "false" : "true", (unsigned long long)exact_block_instructions,
+            (unsigned long long)(exact_instructions - exact_block_instructions));
         printf(
-            "{\"status\":\"ok\",\"format\":\"%s\",\"arch\":\"%s\","
+            "\"status\":\"ok\",\"format\":\"%s\",\"arch\":\"%s\","
             "\"entry\":%llu,\"image_base\":%llu,\"fingerprint\":%llu,"
             "\"binary_hash\":%llu,\"functions\":%llu,\"nodes\":%llu,"
-            "\"edges\":%llu,\"indirect_candidates\":%llu,"
-            "\"analysis_incomplete\":%s,\"cache_hit\":%s,\"packed_or_obfuscated\":%s,"
+            "\"edges\":%llu,"
+            "\"analysis_incomplete\":%s,\"cache_hit\":%s,"
             "\"semantic_coverage\":{\"exact_instructions\":%llu,"
             "\"opaque_instructions\":%llu,\"failed_instructions\":%llu,"
             "\"skipped_instructions\":%llu,\"unique_instructions\":%llu,"
@@ -378,10 +445,8 @@ static int analyze_binary(
             (unsigned long long)xair_cfg_function_count(cfg),
             (unsigned long long)xair_cfg_node_count(cfg),
             (unsigned long long)xair_cfg_edge_count(cfg),
-            (unsigned long long)indirect_candidate_count(cfg),
-             (completeness == NULL || !completeness->complete) || packed ? "true" : "false",
+            completeness == NULL || !completeness->complete ? "true" : "false",
             cache_hit ? "true" : "false",
-            packed ? "true" : "false",
             (unsigned long long)exact_instructions,
             (unsigned long long)opaque_instructions,
             (unsigned long long)failed_instructions,
@@ -429,8 +494,16 @@ static int analyze_binary(
             (unsigned long long)failed_instructions,
             (unsigned long long)skipped_instructions,
             (unsigned long long)decoded_attempts,
-            completeness != NULL && completeness->complete && !packed ? "yes" : "no",
+            completeness != NULL && completeness->complete ? "yes" : "no",
             (unsigned long long)xair_cfg_stored_fingerprint(cfg));
+        printf("packing=unassessed writable_executable=%d duplicate_names=%d overlaps=%d\n",
+            layout.writable_executable, layout.duplicate_names, layout.overlaps);
+        if (completeness != NULL)
+            printf("graph_only=%d partial_blocks=%llu opaque_blocks=%llu unresolved_indirects=%llu skipped_items=%llu\n",
+                graph_only, (unsigned long long)completeness->nodes_partial,
+                (unsigned long long)completeness->nodes_opaque,
+                (unsigned long long)completeness->unresolved_indirects,
+                (unsigned long long)completeness->skipped_items);
     }
     exit_code = 0;
 

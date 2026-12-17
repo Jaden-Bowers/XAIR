@@ -137,7 +137,8 @@ const char *xair_x86_mnemonic_name(xair_x86_mnemonic mnemonic) {
         "rol", "ror", "mul", "imul", "div", "idiv", "bt", "bts", "btr", "btc", "bsf",
         "bsr", "tzcnt", "lzcnt", "popcnt", "bswap", "cmpxchg", "xadd", "call", "jmp", "jcc",
         "loop", "loope", "loopne", "jcxz", "jecxz", "jrcxz", "setcc", "cmovcc", "ret", "ud2", "int", "int3", "syscall", "cpuid", "rdtsc",
-        "rdtscp", "xgetbv", "endbr64", "string", "vector_move", "vector_xor",
+        "rdtscp", "xgetbv", "endbr64", "lfence", "mfence", "sfence",
+        "string", "vector_move", "vector_xor",
         "vector_compare", "vector", "movbe", "cbw", "cwde", "cdqe", "cwd", "cdq", "cqo",
         "shlx", "shrx", "sarx", "rorx"
     };
@@ -1852,6 +1853,21 @@ static xair_status x86_emit_atomic_barrier(x86_lift_state *state, const char *se
     return xair_build_op_v3(state->module, state->block, &spec, NULL);
 }
 
+static xair_status x86_emit_fence(x86_lift_state *state, const char *semantic_id) {
+    xair_op_attributes attributes;
+    xair_op_spec_v3 spec;
+    memset(&attributes, 0, sizeof(attributes));
+    memset(&spec, 0, sizeof(spec));
+    attributes.kind = XAIR_ATTR_INTRINSIC;
+    attributes.effects = XAIR_EFFECT_BARRIER;
+    attributes.confidence = XAIR_CONFIDENCE_EXACT;
+    attributes.semantic_id = semantic_id;
+    spec.opcode = XAIR_OP_MEMORY_BARRIER;
+    spec.attributes = &attributes;
+    spec.source = XAIR_INVALID_SOURCE_ID;
+    return xair_build_op_v3(state->module, state->block, &spec, NULL);
+}
+
 static xair_status x86_lift_xadd(
     x86_lift_state *state, const xair_x86_decoded_inst *inst, uint64_t next_pc) {
     xair_value_id destination, source, result, flags;
@@ -2411,6 +2427,15 @@ static xair_status x86_lift_one(x86_lift_state *state, int *out_done) {
         break;
     case XAIR_X86_MNEMONIC_ENDBR64:
         status = XAIR_OK;
+        break;
+    case XAIR_X86_MNEMONIC_LFENCE:
+        status = x86_emit_fence(state, "x86.lfence");
+        break;
+    case XAIR_X86_MNEMONIC_MFENCE:
+        status = x86_emit_fence(state, "x86.mfence");
+        break;
+    case XAIR_X86_MNEMONIC_SFENCE:
+        status = x86_emit_fence(state, "x86.sfence");
         break;
     case XAIR_X86_MNEMONIC_STRING:
     case XAIR_X86_MNEMONIC_CPUID:

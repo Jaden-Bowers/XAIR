@@ -456,6 +456,23 @@ static void update_context_for_mov_imm(xair_arch arch,
   set_reg_const(context, reg, inst->imm);
 }
 
+static void update_context_for_mov_rm_imm(xair_arch arch,
+                                          const xair_cfg_decoded_inst *inst,
+                                          xair_indirect_context *context) {
+  uint8_t dst;
+  uint64_t value;
+
+  if (inst->opcode != 0xc7u || !inst->has_modrm || !inst->mem_is_reg ||
+      raw_modrm_group(inst) != 0u || inst->imm_size != 4u)
+    return;
+  dst = decoded_modrm_rm(arch, inst);
+  value = (uint32_t)inst->imm;
+  /* C7 /0 sign extends imm32 with REX.W, and a 32-bit write zero extends. */
+  if (arch == XAIR_ARCH_X86_64 && inst->operand_bits == 64u)
+    value = (uint64_t)(int64_t)(int32_t)(uint32_t)inst->imm;
+  set_reg_const(context, dst, value);
+}
+
 static void update_context_for_lea(xair_arch arch,
                                    const xair_cfg_decoded_inst *inst,
                                    xair_indirect_context *context) {
@@ -652,6 +669,9 @@ static void update_context_for_inst(const xair_binary_view *binary,
   case 0x89u:
   case 0x8bu:
     update_context_for_mov(binary, imports, arch, inst, context);
+    break;
+  case 0xc7u:
+    update_context_for_mov_rm_imm(arch, inst, context);
     break;
   case 0xb8u:
   case 0xb9u:

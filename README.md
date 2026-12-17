@@ -46,6 +46,22 @@ cd python
 python -m xair examples/main.c examples/helper.c -o graph.json -- -std=c11
 ```
 
+In binary JSON output, `analysis_incomplete_reasons` and `completeness` explain
+the CFG result. Graph-only mode intentionally skips instruction semantics.
+The `layout` object reports section properties independently. The previous
+`packed_or_obfuscated` boolean is now `null` (unassessed) because section
+properties alone cannot establish packing. Consumers should handle this
+as unknown. The `skipped_instructions` counter counts excess decode attempts,
+while `completeness.skipped_items` counts skipped CFG work.
+
+`unresolved_transfers` separates calls and jumps with no candidate. Its
+`calls_marked_external` count is a subset of calls. An external symbol
+does not establish the loaded address. `instruction_accounting` separates
+instructions in exact blocks from nonopaque instructions in incomplete
+blocks. The legacy `failed_instructions` field is an accounting remainder,
+not a measured count of lift failures. On cache hits, `build_stats_available`
+is false because the original decode attempts and peak memory are unavailable.
+
 With Visual Studio, use `build/Release/xair.exe`. For an embedded application,
 link the CMake targets `XAIR::xair`, `XAIR::cfg`, and `XAIR::sym`. The optional
 [`XAIR::verify` target](verify/README.md) provides a C API and C++ wrapper.

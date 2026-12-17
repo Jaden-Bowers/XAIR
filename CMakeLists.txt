@@ -292,6 +292,11 @@ if(XAIR_BUILD_ALL AND XAIR_BUILD_TOOLS)
         XAIR_CONFIG_Z3_STATIC=1
         XAIR_CONFIG_MSVC_STATIC_RUNTIME=${XAIR_CONFIG_MSVC_STATIC_RUNTIME})
     xair_apply_warnings(xair_cli)
+    if(BUILD_TESTING AND XAIR_BUILD_TESTS)
+        add_test(NAME xair_cli_diagnostics
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_diagnostics.py"
+                "$<TARGET_FILE:xair_cli>")
+    endif()
     install(TARGETS xair_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 

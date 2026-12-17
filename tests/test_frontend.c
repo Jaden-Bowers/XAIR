@@ -1828,6 +1828,38 @@ static void test_atomic_xadd_contract(void) {
 #endif
 }
 
+static void test_fence_instructions_are_barriers(void) {
+#if XAIR_HAVE_ZYDIS
+    static const uint8_t bytes[] = {
+        0x0f,0xae,0xe8, 0x0f,0xae,0xf0, 0x0f,0xae,0xf8, 0xc3
+    };
+    xair_module *module = NULL;
+    xair_image image;
+    xair_lift_options options;
+    xair_lift_result lift;
+    size_t i, barriers = 0;
+    require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x7700));
+    memset(&options, 0, sizeof(options));
+    options.arch = XAIR_ARCH_X86_64;
+    options.address = image.base;
+    require_ok(xair_module_create(&module));
+    require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+    assert(lift.opaque_instruction_count == 0);
+    for (i = 0; i < xair_module_op_count(module); ++i) {
+        xair_op_view op;
+        require_ok(xair_module_get_op(module, (xair_op_id)i, &op));
+        if (op.opcode == XAIR_OP_MEMORY_BARRIER) {
+            xair_op_attributes attributes;
+            require_ok(xair_op_attributes_get(module, (xair_op_id)i, &attributes));
+            assert(attributes.effects & XAIR_EFFECT_BARRIER);
+            ++barriers;
+        }
+    }
+    assert(barriers == 3);
+    xair_module_destroy(module);
+#endif
+}
+
 static void test_generated_scalar_differential_50000_cases(void) {
 #if XAIR_HAVE_ZYDIS
     static const uint8_t opcodes[] = {0x05, 0x2d, 0x25, 0x0d, 0x35};
@@ -1900,6 +1932,7 @@ int main(void) {
     test_rep_string_intrinsic_contract();
     test_sse_value_contract();
     test_atomic_xadd_contract();
+    test_fence_instructions_are_barriers();
     test_decoder_fuzz_15_byte_sequences_do_not_crash();
     test_bootstrap_decoder_instruction_and_error_matrix();
     test_lifter_two_byte_space_is_total();
