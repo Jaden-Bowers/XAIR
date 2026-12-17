@@ -5,10 +5,12 @@
 
 #define XAIR_CFG_MAX_INDIRECT_CANDIDATES 256u
 #define XAIR_CFG_MAX_TRACKED_REGS 16u
+#define XAIR_CFG_MAX_TRACKED_MEMORY 8u
 
 typedef enum {
   XAIR_INDIRECT_REG_UNKNOWN = 0,
   XAIR_INDIRECT_REG_CONST,
+  XAIR_INDIRECT_REG_CONST_PAIR,
   XAIR_INDIRECT_REG_REL32_TABLE,
   XAIR_INDIRECT_REG_EXTERNAL_SLOT
 } xair_indirect_reg_kind;
@@ -22,6 +24,13 @@ typedef struct {
 
 typedef struct {
   xair_indirect_reg_state regs[XAIR_CFG_MAX_TRACKED_REGS];
+  struct {
+    uint64_t address;
+    uint64_t value;
+    uint8_t used;
+    uint8_t known;
+    uint8_t width;
+  } memory[XAIR_CFG_MAX_TRACKED_MEMORY];
   uint64_t index_limits[XAIR_CFG_MAX_TRACKED_REGS];
   uint8_t have_index_limit[XAIR_CFG_MAX_TRACKED_REGS];
   uint64_t pending_cmp_imm;
@@ -113,6 +122,13 @@ static int context_equal(const xair_indirect_context *lhs,
       return 0;
     }
   }
+  for (i = 0; i < XAIR_CFG_MAX_TRACKED_MEMORY; ++i) {
+    if (lhs->memory[i].used != rhs->memory[i].used ||
+        lhs->memory[i].known != rhs->memory[i].known ||
+        lhs->memory[i].width != rhs->memory[i].width ||
+        lhs->memory[i].address != rhs->memory[i].address ||
+        lhs->memory[i].value != rhs->memory[i].value) return 0;
+  }
   return lhs->have_pending_cmp == rhs->have_pending_cmp &&
          lhs->pending_cmp_reg == rhs->pending_cmp_reg &&
          lhs->pending_cmp_imm == rhs->pending_cmp_imm;
@@ -125,8 +141,27 @@ static int context_meet_into(xair_indirect_context *dst,
 
   for (i = 0; i < XAIR_CFG_MAX_TRACKED_REGS; ++i) {
     if (!reg_state_equal(&dst->regs[i], &src->regs[i])) {
-      if (dst->regs[i].kind != XAIR_INDIRECT_REG_UNKNOWN ||
-          dst->regs[i].value != 0 || dst->regs[i].addend != 0) {
+      xair_indirect_reg_state *left = &dst->regs[i];
+      const xair_indirect_reg_state *right = &src->regs[i];
+      if (left->kind == XAIR_INDIRECT_REG_CONST &&
+          right->kind == XAIR_INDIRECT_REG_CONST) {
+        uint64_t first = left->value < right->value ? left->value : right->value;
+        uint64_t second = left->value < right->value ? right->value : left->value;
+        left->kind = XAIR_INDIRECT_REG_CONST_PAIR;
+        left->value = first;
+        left->addend = second;
+        changed = 1;
+      } else if (left->kind == XAIR_INDIRECT_REG_CONST &&
+                 right->kind == XAIR_INDIRECT_REG_CONST_PAIR &&
+                 (left->value == right->value || left->value == right->addend)) {
+        *left = *right;
+        changed = 1;
+      } else if (left->kind == XAIR_INDIRECT_REG_CONST_PAIR &&
+                 right->kind == XAIR_INDIRECT_REG_CONST &&
+                 (right->value == left->value || right->value == left->addend)) {
+        /* The incoming value is already represented. */
+      } else if (left->kind != XAIR_INDIRECT_REG_UNKNOWN ||
+                 left->value != 0 || left->addend != 0) {
         memset(&dst->regs[i], 0, sizeof(dst->regs[i]));
         changed = 1;
       }
@@ -136,6 +171,19 @@ static int context_meet_into(xair_indirect_context *dst,
       if (dst->have_index_limit[i] || dst->index_limits[i] != 0) {
         dst->have_index_limit[i] = 0;
         dst->index_limits[i] = 0;
+        changed = 1;
+      }
+    }
+  }
+  for (i = 0; i < XAIR_CFG_MAX_TRACKED_MEMORY; ++i) {
+    if (dst->memory[i].used != src->memory[i].used ||
+        dst->memory[i].known != src->memory[i].known ||
+        dst->memory[i].width != src->memory[i].width ||
+        dst->memory[i].address != src->memory[i].address ||
+        dst->memory[i].value != src->memory[i].value) {
+      if (dst->memory[i].used || dst->memory[i].known ||
+          dst->memory[i].address || dst->memory[i].value) {
+        memset(&dst->memory[i], 0, sizeof(dst->memory[i]));
         changed = 1;
       }
     }
@@ -225,6 +273,21 @@ static void set_reg_const(xair_indirect_context *context, uint8_t reg,
     context->regs[reg].kind = XAIR_INDIRECT_REG_CONST;
     context->regs[reg].value = value;
     context->regs[reg].addend = 0;
+    context->regs[reg].index_reg = 0;
+    context->regs[reg].index_reg = 0;
+  }
+}
+
+static void set_reg_const_pair(xair_indirect_context *context, uint8_t reg,
+                               uint64_t first, uint64_t second) {
+  if (first == second) {
+    set_reg_const(context, reg, first);
+  } else if (reg_index_valid(reg)) {
+    clear_reg_facts(context, reg);
+    context->regs[reg].kind = XAIR_INDIRECT_REG_CONST_PAIR;
+    context->regs[reg].value = first < second ? first : second;
+    context->regs[reg].addend = first < second ? second : first;
+    context->regs[reg].index_reg = 0;
   }
 }
 
@@ -247,6 +310,8 @@ static void set_reg_external_slot(xair_indirect_context *context, uint8_t reg,
     context->regs[reg].kind = XAIR_INDIRECT_REG_EXTERNAL_SLOT;
     context->regs[reg].value = slot;
     context->regs[reg].addend = 0;
+    context->regs[reg].index_reg = 0;
+    context->regs[reg].index_reg = 0;
   }
 }
 
@@ -382,6 +447,60 @@ static int memory_address_from_context(const xair_cfg_decoded_inst *inst,
   return 1;
 }
 
+static void context_memory_write(xair_indirect_context *context,
+                                 int address_valid, uint64_t address,
+                                 size_t width, int known, uint64_t value) {
+  size_t i, free_slot = XAIR_CFG_MAX_TRACKED_MEMORY;
+  if (!address_valid || width == 0 || width > 8u ||
+      address > UINT64_MAX - width) {
+    memset(context->memory, 0, sizeof(context->memory));
+    return;
+  }
+  for (i = 0; i < XAIR_CFG_MAX_TRACKED_MEMORY; ++i) {
+    if (!context->memory[i].used) {
+      if (free_slot == XAIR_CFG_MAX_TRACKED_MEMORY) free_slot = i;
+      continue;
+    }
+    if (address < context->memory[i].address + context->memory[i].width &&
+        context->memory[i].address < address + width) {
+      if (context->memory[i].address == address) {
+        free_slot = i;
+        memset(&context->memory[i], 0, sizeof(context->memory[i]));
+      } else {
+        /* Keep a marker for a partially overwritten earlier pointer. */
+        context->memory[i].known = 0;
+        context->memory[i].value = 0;
+      }
+    }
+  }
+  if (free_slot == XAIR_CFG_MAX_TRACKED_MEMORY) return;
+  context->memory[free_slot].address = address;
+  context->memory[free_slot].value = known ? value : 0;
+  context->memory[free_slot].used = 1;
+  context->memory[free_slot].known = known ? 1 : 0;
+  context->memory[free_slot].width = (uint8_t)width;
+}
+
+static int context_memory_read(const xair_indirect_context *context,
+                               uint64_t address, size_t width,
+                               uint64_t *out_value) {
+  size_t i;
+  if (width == 0 || width > 8u || address > UINT64_MAX - width) return -1;
+  for (i = 0; i < XAIR_CFG_MAX_TRACKED_MEMORY; ++i) {
+    if (context->memory[i].used &&
+        address < context->memory[i].address + context->memory[i].width &&
+        context->memory[i].address < address + width) {
+      if (context->memory[i].known && context->memory[i].width == width &&
+          context->memory[i].address == address) {
+        *out_value = context->memory[i].value;
+        return 1;
+      }
+      return -1;
+    }
+  }
+  return 0;
+}
+
 static void copy_reg_state(xair_indirect_context *context, uint8_t dst,
                            uint8_t src) {
   if (reg_index_valid(dst) && reg_index_valid(src)) {
@@ -416,6 +535,8 @@ static void update_context_for_mov(const xair_binary_view *binary,
       uint64_t address = 0;
       uint64_t table_address = 0;
       uint64_t value;
+      int direct_address_valid = memory_address_from_context(
+          inst, context, 0, &address, NULL);
       int unknown_index = 0;
       int table_address_valid = 0;
       if (arch == XAIR_ARCH_X86_64 && inst->operand_bits == 32u &&
@@ -435,10 +556,16 @@ static void update_context_for_mov(const xair_binary_view *binary,
                             inst->mem_index_reg);
         return;
       }
-      if (memory_address_from_context(inst, context, 0, &address, NULL)) {
-        if (address_is_external_slot(imports, address)) {
+      if (direct_address_valid) {
+        int stored = context_memory_read(context, address,
+                                         (size_t)inst->operand_bits / 8u,
+                                         &value);
+        if (stored > 0) {
+          set_reg_const(context, dst, value);
+        } else if (stored == 0 && address_is_external_slot(imports, address)) {
           set_reg_external_slot(context, dst, address);
-        } else if (read_pointer(binary, arch, address, &value) == XAIR_OK) {
+        } else if (stored == 0 &&
+                   read_pointer(binary, arch, address, &value) == XAIR_OK) {
           set_reg_const(context, dst, value);
         }
       }
@@ -447,6 +574,15 @@ static void update_context_for_mov(const xair_binary_view *binary,
     dst = decoded_modrm_rm(arch, inst);
     src = decoded_modrm_reg(arch, inst);
     copy_reg_state(context, dst, src);
+  } else if (inst->opcode == 0x89u) {
+    uint64_t address = 0;
+    int valid = memory_address_from_context(inst, context, 0, &address, NULL);
+    src = decoded_modrm_reg(arch, inst);
+    context_memory_write(context, valid, address,
+        (size_t)inst->operand_bits / 8u,
+        reg_index_valid(src) && context->regs[src].kind == XAIR_INDIRECT_REG_CONST &&
+            inst->operand_bits == pointer_width(arch) * 8u,
+        reg_index_valid(src) ? context->regs[src].value : 0);
   }
 }
 
@@ -469,9 +605,20 @@ static void update_context_for_mov_rm_imm(xair_arch arch,
   uint8_t dst;
   uint64_t value;
 
-  if (inst->opcode != 0xc7u || !inst->has_modrm || !inst->mem_is_reg ||
+  if (inst->opcode != 0xc7u || !inst->has_modrm ||
       raw_modrm_group(inst) != 0u || inst->imm_size != 4u)
     return;
+  if (!inst->mem_is_reg) {
+    uint64_t address = 0;
+    int valid = memory_address_from_context(inst, context, 0, &address, NULL);
+    value = (uint32_t)inst->imm;
+    if (arch == XAIR_ARCH_X86_64 && inst->operand_bits == 64u)
+      value = (uint64_t)(int64_t)(int32_t)(uint32_t)inst->imm;
+    context_memory_write(context, valid, address,
+        (size_t)inst->operand_bits / 8u,
+        inst->operand_bits == pointer_width(arch) * 8u, value);
+    return;
+  }
   dst = decoded_modrm_rm(arch, inst);
   value = (uint32_t)inst->imm;
   /* C7 /0 sign extends imm32 with REX.W, and a 32-bit write zero extends. */
@@ -571,6 +718,22 @@ static void update_context_for_add(xair_arch arch,
       rhs.kind == XAIR_INDIRECT_REG_CONST &&
       add_u64_checked(lhs.value, rhs.value, &value)) {
     set_reg_const(context, dst, value);
+  } else if (lhs.kind == XAIR_INDIRECT_REG_CONST_PAIR &&
+             rhs.kind == XAIR_INDIRECT_REG_CONST &&
+             add_u64_checked(lhs.value, rhs.value, &value)) {
+    uint64_t second;
+    if (add_u64_checked(lhs.addend, rhs.value, &second))
+      set_reg_const_pair(context, dst, value, second);
+    else
+      set_reg_unknown(context, dst);
+  } else if (lhs.kind == XAIR_INDIRECT_REG_CONST &&
+             rhs.kind == XAIR_INDIRECT_REG_CONST_PAIR &&
+             add_u64_checked(lhs.value, rhs.value, &value)) {
+    uint64_t second;
+    if (add_u64_checked(lhs.value, rhs.addend, &second))
+      set_reg_const_pair(context, dst, value, second);
+    else
+      set_reg_unknown(context, dst);
   } else if (lhs.kind == XAIR_INDIRECT_REG_REL32_TABLE &&
              rhs.kind == XAIR_INDIRECT_REG_CONST) {
     set_reg_rel32_table(context, dst, lhs.value, rhs.value, lhs.index_reg);
@@ -695,6 +858,18 @@ static void update_context_for_inst(const xair_binary_view *binary,
     break;
   default:
     break;
+  }
+  if (inst->has_modrm && !inst->mem_is_reg &&
+      inst->opcode != 0x03u && inst->opcode != 0x63u &&
+      inst->opcode != 0x8bu && inst->opcode != 0x8du &&
+      inst->opcode != 0x89u && inst->opcode != 0xc7u) {
+    /* A memory operand with unmodeled effects may alias a tracked store. */
+    memset(context->memory, 0, sizeof(context->memory));
+  }
+  if ((inst->opcode >= 0x50u && inst->opcode <= 0x57u) ||
+      inst->opcode == 0x68u || inst->opcode == 0x6au ||
+      inst->opcode == 0x9cu || inst->opcode == 0xa3u) {
+    memset(context->memory, 0, sizeof(context->memory));
   }
 }
 
@@ -1160,6 +1335,18 @@ static xair_status recover_candidates_from_context(
         return append_candidate(candidates, candidate_count, candidate_cap,
                                 target);
       }
+    } else if (context->regs[reg].kind == XAIR_INDIRECT_REG_CONST_PAIR) {
+      uint64_t first = context->regs[reg].value;
+      uint64_t second = context->regs[reg].addend;
+      if (target_is_executable(binary, first) &&
+          target_is_executable(binary, second)) {
+        *out_used_abstract = 1;
+        status = append_candidate(candidates, candidate_count, candidate_cap,
+                                  first);
+        if (status != XAIR_OK) return status;
+        return append_candidate(candidates, candidate_count, candidate_cap,
+                                second);
+      }
     } else if (context->regs[reg].kind == XAIR_INDIRECT_REG_REL32_TABLE) {
       size_t max_count = 0;
       uint8_t index_reg = context->regs[reg].index_reg;
@@ -1195,6 +1382,18 @@ static xair_status recover_candidates_from_context(
     *out_used_abstract = 1;
     return scan_pointer_table(binary, arch, address, max_count, candidates,
                               candidate_count, candidate_cap);
+  }
+  {
+    int stored = context_memory_read(context, address,
+                                     pointer_width(arch), &target);
+    if (stored != 0) {
+      if (stored > 0 && target_is_executable(binary, target)) {
+        *out_used_abstract = 1;
+        return append_candidate(candidates, candidate_count, candidate_cap,
+                                target);
+      }
+      return XAIR_OK;
+    }
   }
   if (address_is_external_slot(imports, address)) {
     *out_external = 1;
@@ -1236,6 +1435,8 @@ static xair_status recover_candidates_for_inst(
       !memory_operand_base_address(inst, &address)) {
     return XAIR_OK;
   }
+  if (context_memory_read(context, address, pointer_width(arch),
+                          &target) != 0) return XAIR_OK;
   if (inst->mem_has_index) {
     *out_indexed_table = 1;
     return scan_pointer_table(binary, arch, address, 0, candidates,
