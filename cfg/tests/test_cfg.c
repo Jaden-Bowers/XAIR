@@ -1838,6 +1838,57 @@ static void test_indirect_call_uses_observed_global_table_write(void) {
   xair_cfg_destroy(cfg);
 }
 
+static void test_indirect_call_uses_observed_global_callback_write(void) {
+  uint8_t bytes[0x100];
+  uint64_t roots[] = {0x9000, 0x9040};
+  xair_binary_segment segment;
+  xair_binary_view view;
+  xair_cfg_stats stats;
+  xair_cfg *cfg;
+  const xair_indirect_resolution *resolution;
+  const uint64_t *candidates;
+  size_t count = 0;
+
+  memset(bytes, 0xcc, sizeof(bytes));
+  bytes[0x00] = 0x48; bytes[0x01] = 0x8d; bytes[0x02] = 0x05;
+  put_le32(bytes, 0x03, 0x69);
+  bytes[0x07] = 0x48; bytes[0x08] = 0x89; bytes[0x09] = 0x05;
+  put_le32(bytes, 0x0a, 0x72);
+  bytes[0x0e] = 0xc3;
+  bytes[0x40] = 0xff; bytes[0x41] = 0x15;
+  put_le32(bytes, 0x42, 0x3a);
+  bytes[0x46] = 0xc3;
+  bytes[0x70] = 0xc3;
+  init_view(&view, &segment, bytes, sizeof(bytes), 0x9000, 0x9000);
+  segment.perms |= XAIR_BINARY_PERM_WRITE;
+  segment.file_size = 0x80;
+
+  cfg = build_default_from_roots(&view, roots, 2, &stats);
+  assert(xair_cfg_indirect_count(cfg) == 1);
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL);
+  assert((resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0);
+  assert(resolution->abstract_target.kind == XAIR_ABS_TOP);
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &count);
+  assert(candidates != NULL && count == 1 && candidates[0] == 0x9070);
+  xair_cfg_destroy(cfg);
+
+  /* The equivalent C7 immediate store also contributes a callback hint. */
+  memset(bytes, 0xcc, 0x0f);
+  bytes[0x00] = 0x48; bytes[0x01] = 0xc7; bytes[0x02] = 0x05;
+  put_le32(bytes, 0x03, 0x75);
+  put_le32(bytes, 0x07, 0x9070);
+  bytes[0x0b] = 0xc3;
+  cfg = build_default_from_roots(&view, roots, 2, &stats);
+  assert(xair_cfg_indirect_count(cfg) == 1);
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL &&
+         (resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0);
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &count);
+  assert(candidates != NULL && count == 1 && candidates[0] == 0x9070);
+  xair_cfg_destroy(cfg);
+}
+
 static void assert_indexed_table_expansion_policy_skips(
     uint32_t max_indirect_candidates_per_edge,
     uint32_t max_indirect_candidate_edges,
@@ -4911,6 +4962,7 @@ int main(void) {
   test_indirect_call_keeps_two_branch_targets();
   test_indirect_jump_resolves_absolute_indexed_pointer_table();
   test_indirect_call_uses_observed_global_table_write();
+  test_indirect_call_uses_observed_global_callback_write();
   test_indirect_expansion_skips_large_per_edge_candidate_set();
   test_indirect_expansion_skips_when_global_budget_would_be_exceeded();
   test_indirect_expansion_respects_confidence_mask();

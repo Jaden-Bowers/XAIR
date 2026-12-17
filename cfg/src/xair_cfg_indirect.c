@@ -1084,6 +1084,21 @@ static xair_status collect_global_hints(
             status = record_global_hint(hints, slot, context.regs[src].value);
             if (status != XAIR_OK) return status;
           }
+        } else if (inst.opcode == 0xc7u && inst.has_modrm &&
+                   !inst.mem_is_reg && raw_modrm_group(&inst) == 0u &&
+                   inst.imm_size == 4u &&
+                   inst.operand_bits == pointer_width(decoder->arch) * 8u) {
+          uint64_t slot;
+          uint64_t value = (uint32_t)inst.imm;
+          if (decoder->arch == XAIR_ARCH_X86_64)
+            value = (uint64_t)(int64_t)(int32_t)(uint32_t)inst.imm;
+          if (memory_address_from_context(&inst, &context, 0, &slot, NULL) &&
+              xair_binary_view_find_segment(binary, slot,
+                                            XAIR_BINARY_PERM_WRITE) != NULL &&
+              target_is_executable(binary, value)) {
+            status = record_global_hint(hints, slot, value);
+            if (status != XAIR_OK) return status;
+          }
         }
         update_context_for_inst(binary, imports, decoder->arch, &inst,
                                 &context);
@@ -1857,6 +1872,31 @@ xair_status xair_cfg_resolve_indirects(const xair_cfg_builder *builder,
           free(predecessors);
           sparse_state_destroy(&sparse_state);
           return status;
+        }
+        if (candidate_count == start && !external_target &&
+            inst.has_modrm && !inst.mem_is_reg && global_hints.count != 0) {
+          uint64_t slot = 0;
+          uint64_t hinted_target = 0;
+          uint64_t tracked_value = 0;
+          if (memory_address_from_context(&inst, &context, 0, &slot, NULL) &&
+              context_memory_read(&context, slot,
+                                  pointer_width(decoder->arch),
+                                  &tracked_value) == 0 &&
+              global_slot_has_storage(binary, decoder->arch, slot) &&
+              global_hint_value(&global_hints, slot, &hinted_target) &&
+              target_is_executable(binary, hinted_target)) {
+            status = append_candidate(&candidates, &candidate_count,
+                                      &candidate_cap, hinted_target);
+            if (status != XAIR_OK) {
+              free(candidates);
+              free(global_hints.items);
+              free(predecessors);
+              sparse_state_destroy(&sparse_state);
+              return status;
+            }
+            used_abstract = 1;
+            resolution->flags |= XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET;
+          }
         }
         if (candidate_count == start && !external_target &&
             global_hints.count != 0) {
