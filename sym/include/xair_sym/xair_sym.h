@@ -258,6 +258,8 @@ typedef struct {
     uint8_t enable_minimal_process_environment;
 } xair_sym_process_options;
 
+#define XAIR_SYM_BUILTIN_MODEL_VERSION UINT64_C(0x00010001)
+
 typedef enum {
     XAIR_SYM_MODEL_UNKNOWN = 0,
     XAIR_SYM_MODEL_ALLOC,
@@ -269,7 +271,8 @@ typedef enum {
     XAIR_SYM_MODEL_NO_RETURN,
     XAIR_SYM_MODEL_DRIVER_INPUT,
     XAIR_SYM_MODEL_DRIVER_COMPLETE,
-    XAIR_SYM_MODEL_DRIVER_PROBE
+    XAIR_SYM_MODEL_DRIVER_PROBE,
+    XAIR_SYM_MODEL_DRIVER_INIT_UNICODE
 } xair_sym_model_kind;
 
 typedef struct {

@@ -148,7 +148,7 @@ static void test_builtin_environment_edges(void) {
     source.context = context;
     source.arch = XAIR_ARCH_X86_64;
     source.abi = XAIR_CC_WIN64;
-    source.model_version = UINT64_C(0x00010000);
+    source.model_version = XAIR_SYM_BUILTIN_MODEL_VERSION;
     source.stack_base = 0x70000000u;
     source.stack_size = 4096u;
     source.heap_next = 0x90000000u;
@@ -166,21 +166,23 @@ static void test_builtin_environment_edges(void) {
     copy = NULL;
 
     assert(test_environment_create_builtin_snapshot(NULL, XAIR_ARCH_X86_64, XAIR_CC_WIN64,
-        UINT64_C(0x00010000), 0x70000000u, 4096u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
+        XAIR_SYM_BUILTIN_MODEL_VERSION, 0x70000000u, 4096u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
     assert(test_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64, XAIR_CC_WIN64,
-        UINT64_C(0x00010000), 0x70000000u, 4096u, 0x90000000u, NULL) == XAIR_SYM_ERR_BAD_ARG);
+        XAIR_SYM_BUILTIN_MODEL_VERSION, 0x70000000u, 4096u, 0x90000000u, NULL) == XAIR_SYM_ERR_BAD_ARG);
     assert(test_environment_create_builtin_snapshot(context, (xair_arch)99, XAIR_CC_WIN64,
-        UINT64_C(0x00010000), 0x70000000u, 4096u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
+        XAIR_SYM_BUILTIN_MODEL_VERSION, 0x70000000u, 4096u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
     assert(test_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64, (xair_calling_convention)99,
-        UINT64_C(0x00010000), 0x70000000u, 4096u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
+        XAIR_SYM_BUILTIN_MODEL_VERSION, 0x70000000u, 4096u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
     assert(test_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64, XAIR_CC_WIN64,
         7u, 0x70000000u, 4096u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
     assert(test_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64, XAIR_CC_WIN64,
-        UINT64_C(0x00010000), 0x70000000u, 0u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
+        UINT64_C(0x00010000), 0x70000000u, 4096u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
     assert(test_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64, XAIR_CC_WIN64,
-        UINT64_C(0x00010000), UINT64_MAX - 3u, 8u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
+        XAIR_SYM_BUILTIN_MODEL_VERSION, 0x70000000u, 0u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
     assert(test_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64, XAIR_CC_WIN64,
-        UINT64_C(0x00010000), 0x70000000u, 4096u, 0x90000000u, &environment) == XAIR_SYM_OK);
+        XAIR_SYM_BUILTIN_MODEL_VERSION, UINT64_MAX - 3u, 8u, 0x90000000u, &environment) == XAIR_SYM_ERR_BAD_ARG);
+    assert(test_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64, XAIR_CC_WIN64,
+        XAIR_SYM_BUILTIN_MODEL_VERSION, 0x70000000u, 4096u, 0x90000000u, &environment) == XAIR_SYM_OK);
     assert(environment != NULL && environment->stack_size == 4096u);
 
     memset(&info, 0, sizeof(info));

@@ -4,20 +4,28 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { const char *name; xair_sym_model_kind kind; } builtin_model;
+typedef struct { const char *name; xair_sym_model_kind kind; size_t arguments; } builtin_model;
 
 static const builtin_model builtin_models[] = {
-    {"malloc", XAIR_SYM_MODEL_ALLOC}, {"calloc", XAIR_SYM_MODEL_ALLOC}, {"realloc", XAIR_SYM_MODEL_ALLOC},
-    {"free", XAIR_SYM_MODEL_FREE}, {"memcpy", XAIR_SYM_MODEL_COPY}, {"memmove", XAIR_SYM_MODEL_COPY},
-    {"memset", XAIR_SYM_MODEL_FILL}, {"read", XAIR_SYM_MODEL_INPUT}, {"recv", XAIR_SYM_MODEL_INPUT},
-    {"recvfrom", XAIR_SYM_MODEL_INPUT}, {"strlen", XAIR_SYM_MODEL_LENGTH}, {"exit", XAIR_SYM_MODEL_NO_RETURN},
-    {"abort", XAIR_SYM_MODEL_NO_RETURN}, {"HeapAlloc", XAIR_SYM_MODEL_ALLOC}, {"HeapFree", XAIR_SYM_MODEL_FREE},
-    {"RtlAllocateHeap", XAIR_SYM_MODEL_ALLOC}, {"RtlFreeHeap", XAIR_SYM_MODEL_FREE},
-    {"RtlCopyMemory", XAIR_SYM_MODEL_COPY}, {"ReadFile", XAIR_SYM_MODEL_INPUT},
-    {"ExitProcess", XAIR_SYM_MODEL_NO_RETURN}, {"ExAllocatePool", XAIR_SYM_MODEL_ALLOC},
-    {"ExAllocatePoolWithTag", XAIR_SYM_MODEL_ALLOC}, {"ExFreePool", XAIR_SYM_MODEL_FREE},
-    {"ProbeForRead", XAIR_SYM_MODEL_DRIVER_PROBE}, {"ProbeForWrite", XAIR_SYM_MODEL_DRIVER_PROBE},
-    {"IoCompleteRequest", XAIR_SYM_MODEL_DRIVER_COMPLETE}
+    {"malloc", XAIR_SYM_MODEL_ALLOC, 1}, {"calloc", XAIR_SYM_MODEL_ALLOC, 2},
+    {"realloc", XAIR_SYM_MODEL_ALLOC, 2}, {"free", XAIR_SYM_MODEL_FREE, 1},
+    {"memcpy", XAIR_SYM_MODEL_COPY, 3}, {"memmove", XAIR_SYM_MODEL_COPY, 3},
+    {"memset", XAIR_SYM_MODEL_FILL, 3}, {"read", XAIR_SYM_MODEL_INPUT, 3},
+    {"recv", XAIR_SYM_MODEL_INPUT, 4}, {"recvfrom", XAIR_SYM_MODEL_INPUT, 6},
+    {"strlen", XAIR_SYM_MODEL_LENGTH, 1}, {"exit", XAIR_SYM_MODEL_NO_RETURN, 1},
+    {"abort", XAIR_SYM_MODEL_NO_RETURN, 0}, {"HeapAlloc", XAIR_SYM_MODEL_ALLOC, 3},
+    {"HeapFree", XAIR_SYM_MODEL_FREE, 3}, {"RtlAllocateHeap", XAIR_SYM_MODEL_ALLOC, 3},
+    {"RtlFreeHeap", XAIR_SYM_MODEL_FREE, 3}, {"RtlCopyMemory", XAIR_SYM_MODEL_COPY, 3},
+    {"ReadFile", XAIR_SYM_MODEL_INPUT, 5}, {"ExitProcess", XAIR_SYM_MODEL_NO_RETURN, 1},
+    {"ExAllocatePool", XAIR_SYM_MODEL_ALLOC, 2},
+    {"ExAllocatePoolWithTag", XAIR_SYM_MODEL_ALLOC, 2},
+    {"ExAllocatePool2", XAIR_SYM_MODEL_ALLOC, 3},
+    {"ExAllocatePool3", XAIR_SYM_MODEL_ALLOC, 3},
+    {"ExFreePool", XAIR_SYM_MODEL_FREE, 1},
+    {"ProbeForRead", XAIR_SYM_MODEL_DRIVER_PROBE, 2},
+    {"ProbeForWrite", XAIR_SYM_MODEL_DRIVER_PROBE, 2},
+    {"RtlInitUnicodeString", XAIR_SYM_MODEL_DRIVER_INIT_UNICODE, 2},
+    {"IoCompleteRequest", XAIR_SYM_MODEL_DRIVER_COMPLETE, 2}
 };
 
 static xair_sym_model_kind lookup_model(const char *name) {
@@ -26,6 +34,14 @@ static xair_sym_model_kind lookup_model(const char *name) {
     for (i = 0; i < sizeof(builtin_models) / sizeof(builtin_models[0]); ++i)
         if (strcmp(name, builtin_models[i].name) == 0) return builtin_models[i].kind;
     return XAIR_SYM_MODEL_UNKNOWN;
+}
+
+static size_t model_argument_count(const char *name) {
+    size_t i;
+    if (name == NULL) return SIZE_MAX;
+    for (i = 0; i < sizeof(builtin_models) / sizeof(builtin_models[0]); ++i)
+        if (strcmp(name, builtin_models[i].name) == 0) return builtin_models[i].arguments;
+    return SIZE_MAX;
 }
 
 static char *copy_text(const char *text) {
@@ -159,7 +175,7 @@ xair_sym_status xair_sym_model_call_confidence_set(xair_sym_state *state,
 }
 
 static xair_sym_status call_scalar_values(xair_sym_state *state, xair_op_id op,
-    uint64_t *values, size_t capacity, size_t *out_count) {
+    uint64_t *values, size_t capacity, size_t max_count, size_t *out_count) {
     const xair_value_id *inputs;
     size_t input_count, i, count = 0;
     if (xair_op_inputs(state->module, op, &inputs, &input_count) != XAIR_OK) return XAIR_SYM_ERR_BAD_ARG;
@@ -167,6 +183,7 @@ static xair_sym_status call_scalar_values(xair_sym_state *state, xair_op_id op,
         xair_type type = xair_value_type(state->module, inputs[i]);
         xair_sym_expr_id expression;
         if (type.kind == XAIR_TYPE_MEM || type.kind == XAIR_TYPE_FLAGS) continue;
+        if (count == max_count) break;
         if (count == capacity || xair_sym_state_get_value(state, inputs[i], &expression) != XAIR_SYM_OK)
             return XAIR_SYM_ERR_BAD_ARG;
         if (state->context->expressions[expression]->kind != XAIR_SYM_EXPR_CONST ||
@@ -235,6 +252,22 @@ static xair_sym_status set_call_results(xair_sym_state *state, xair_op_id op,
     return XAIR_SYM_OK;
 }
 
+static xair_sym_status store_model_integer(xair_sym_state *state,
+    uint64_t address, uint64_t value, size_t bytes, xair_sym_taint_id taint) {
+    size_t i;
+    for (i = 0; i < bytes; ++i) {
+        xair_sym_expr_id byte;
+        xair_sym_status status = xair_sym_const(state->context, 8,
+            (value >> (i * 8u)) & UINT64_C(0xff), &byte);
+        if (status == XAIR_SYM_OK)
+            status = xair_sym_memory_store8(state, address + i, byte);
+        if (status == XAIR_SYM_OK)
+            status = xair_sym_memory_store_taint8(state, address + i, taint);
+        if (status != XAIR_SYM_OK) return status;
+    }
+    return XAIR_SYM_OK;
+}
+
 static xair_sym_status unknown_call_fallback(xair_sym_state *state, xair_op_id op,
     const xair_op_attributes *attributes) {
     const xair_value_id *results;
@@ -272,6 +305,7 @@ static xair_sym_status environment_call_model(xair_sym_state *state, xair_op_id 
     const char *call_name;
     xair_sym_registered_model *registered;
     xair_sym_status status;
+    size_t required_arguments;
     if (state == NULL || environment == NULL || xair_op_attributes_get(state->module, op, &attributes) != XAIR_OK)
         return XAIR_SYM_ERR_BAD_ARG;
     state->model_library_version = environment->model_version;
@@ -282,16 +316,20 @@ static xair_sym_status environment_call_model(xair_sym_state *state, xair_op_id 
         return registered->callback(state, op, registered->user);
     }
     kind = registered != NULL ? registered->info.kind : lookup_model(call_name);
+    required_arguments = registered == NULL ? model_argument_count(call_name) : SIZE_MAX;
     state->context->stats.model_calls++;
     if (kind == XAIR_SYM_MODEL_UNKNOWN) {
         state->context->stats.unknown_calls++;
         return unknown_call_fallback(state, op, &attributes);
     }
-    status = call_scalar_values(state, op, args, sizeof(args) / sizeof(args[0]), &count);
+    status = call_scalar_values(state, op, args, sizeof(args) / sizeof(args[0]),
+        required_arguments, &count);
     if (status == XAIR_SYM_ERR_UNSUPPORTED) {
         return unknown_call_fallback(state, op, &attributes);
     }
     if (status != XAIR_SYM_OK) return status;
+    if (required_arguments != SIZE_MAX && count < required_arguments)
+        return unknown_call_fallback(state, op, &attributes);
     switch (kind) {
     case XAIR_SYM_MODEL_ALLOC: {
         xair_sym_object_id object;
@@ -367,7 +405,20 @@ static xair_sym_status environment_call_model(xair_sym_state *state, xair_op_id 
             requested = count < 2 ? 0 : args[0] * args[1];
             zero_initialize = 1;
         } else if (call_name != NULL && (strcmp(call_name, "ExAllocatePool") == 0 ||
-            strcmp(call_name, "ExAllocatePoolWithTag") == 0)) {
+            strcmp(call_name, "ExAllocatePoolWithTag") == 0 ||
+            strcmp(call_name, "ExAllocatePool2") == 0 ||
+            strcmp(call_name, "ExAllocatePool3") == 0)) {
+            if (strcmp(call_name, "ExAllocatePool2") == 0 ||
+                strcmp(call_name, "ExAllocatePool3") == 0) {
+                const uint64_t pool_types = UINT64_C(0x40) | UINT64_C(0x80) | UINT64_C(0x100);
+                if (count < 3) return unknown_call_fallback(state, op, &attributes);
+                /* A missing or conflicting pool type, empty tag, and zero-byte requests
+                 * do not justify materializing a successful allocation. */
+                if (args[1] == 0 || args[2] == 0 || (args[0] & pool_types) == 0 ||
+                    ((args[0] & pool_types) & ((args[0] & pool_types) - 1u)) != 0)
+                    return unknown_call_fallback(state, op, &attributes);
+                zero_initialize = (args[0] & UINT64_C(2)) == 0;
+            }
             requested = count < 2 ? 0 : args[1];
         } else requested = count == 0 ? 0 : args[count - 1];
         if (requested > SIZE_MAX) return XAIR_SYM_ERR_RESOURCE_LIMIT;
@@ -432,6 +483,9 @@ static xair_sym_status environment_call_model(xair_sym_state *state, xair_op_id 
         size_t size;
         uint64_t address;
         if (kind == XAIR_SYM_MODEL_DRIVER_INPUT) { address_index = 0u; size_index = 1u; }
+        if (call_name != NULL && strcmp(call_name, "ReadFile") == 0 &&
+            (count < 5 || args[4] != 0))
+            return unknown_call_fallback(state, op, &attributes);
         if (count <= size_index || args[size_index] > SIZE_MAX) return XAIR_SYM_ERR_RESOURCE_LIMIT;
         size = (size_t)args[size_index];
         if (size > SIZE_MAX / sizeof(xair_sym_expr_id)) return XAIR_SYM_ERR_RESOURCE_LIMIT;
@@ -472,12 +526,25 @@ static xair_sym_status environment_call_model(xair_sym_state *state, xair_op_id 
     case XAIR_SYM_MODEL_LENGTH: {
         size_t length = 0;
         xair_sym_expr_id byte;
-        uint64_t byte_value;
+        int terminated = 0;
         if (count == 0) return XAIR_SYM_ERR_BAD_ARG;
-        while (length < 1024u * 1024u && loop_guard(state->context, length) == XAIR_SYM_OK &&
-            args[count - 1] <= UINT64_MAX - length &&
-            xair_sym_memory_load8(state, args[count - 1] + length, &byte) == XAIR_SYM_OK &&
-            xair_sym_model_u64(state, byte, &byte_value) == XAIR_SYM_OK && byte_value != 0) length++;
+        while (length < 1024u * 1024u) {
+            status = loop_guard(state->context, length);
+            if (status != XAIR_SYM_OK) return status;
+            if (args[count - 1] > UINT64_MAX - length ||
+                xair_sym_memory_load8(state, args[count - 1] + length, &byte) != XAIR_SYM_OK ||
+                state->context->expressions[byte]->kind != XAIR_SYM_EXPR_CONST) break;
+            if (state->context->expressions[byte]->immediate == 0) {
+                terminated = 1;
+                break;
+            }
+            length++;
+        }
+        if (!terminated) {
+            /* An unavailable or symbolic byte cannot establish the length. */
+            xair_sym_model_call_mark_incomplete(state, 0);
+            has_scalar_result = 0;
+        }
         result_value = length;
         status = XAIR_SYM_OK;
         break;
@@ -490,6 +557,56 @@ static xair_sym_status environment_call_model(xair_sym_state *state, xair_op_id 
         has_scalar_result = 0;
         status = XAIR_SYM_OK;
         break;
+    case XAIR_SYM_MODEL_DRIVER_INIT_UNICODE: {
+        const xair_value_id *inputs;
+        size_t input_count;
+        size_t length = 0;
+        xair_sym_taint_id content_taint = XAIR_SYM_TAINT_NONE;
+        xair_sym_taint_id pointer_taint;
+        int terminated;
+        if (count < 2 || state->abi != XAIR_CC_WIN64 ||
+            xair_op_inputs(state->module, op, &inputs, &input_count) != XAIR_OK ||
+            input_count < 2 ||
+            xair_sym_memory_validate_range(state, args[0], 16u, 2u) != XAIR_SYM_OK)
+            return unknown_call_fallback(state, op, &attributes);
+        terminated = args[1] == 0;
+        pointer_taint = state->value_taints[inputs[1]];
+        if (!terminated) {
+            for (length = 0; length <= UINT16_MAX - 2u; length += 2u) {
+                xair_sym_expr_id lo, hi;
+                xair_sym_taint_id lo_taint, hi_taint;
+                if (args[1] > UINT64_MAX - length - 1u ||
+                    xair_sym_memory_load8(state, args[1] + length, &lo) != XAIR_SYM_OK ||
+                    xair_sym_memory_load8(state, args[1] + length + 1u, &hi) != XAIR_SYM_OK ||
+                    xair_sym_memory_load_taint8(state, args[1] + length, &lo_taint) != XAIR_SYM_OK ||
+                    xair_sym_memory_load_taint8(state, args[1] + length + 1u, &hi_taint) != XAIR_SYM_OK ||
+                    state->context->expressions[lo]->kind != XAIR_SYM_EXPR_CONST ||
+                    state->context->expressions[hi]->kind != XAIR_SYM_EXPR_CONST)
+                    return unknown_call_fallback(state, op, &attributes);
+                status = xair_sym_taint_union(state->context, content_taint,
+                    lo_taint, &content_taint);
+                if (status == XAIR_SYM_OK)
+                    status = xair_sym_taint_union(state->context, content_taint,
+                        hi_taint, &content_taint);
+                if (status != XAIR_SYM_OK) return status;
+                if (state->context->expressions[lo]->immediate == 0 &&
+                    state->context->expressions[hi]->immediate == 0) {
+                    terminated = 1;
+                    break;
+                }
+            }
+        }
+        if (!terminated) return unknown_call_fallback(state, op, &attributes);
+        status = store_model_integer(state, args[0], length, 2u, content_taint);
+        if (status == XAIR_SYM_OK)
+            status = store_model_integer(state, args[0] + 2u,
+                args[1] == 0 ? 0u : length + 2u, 2u, content_taint);
+        if (status == XAIR_SYM_OK)
+            status = store_model_integer(state, args[0] + 8u, args[1], 8u,
+                pointer_taint);
+        has_scalar_result = 0;
+        break;
+    }
     case XAIR_SYM_MODEL_DRIVER_COMPLETE:
         /* Completing an IRP can update external state and may return to the
          * caller. Preserve the continuation and conservatively havoc memory. */
@@ -504,8 +621,10 @@ static xair_sym_status environment_call_model(xair_sym_state *state, xair_op_id 
         break;
     }
     if (status != XAIR_SYM_OK) return status;
-    if (kind == XAIR_SYM_MODEL_ALLOC)
-        /* Built-in allocators currently materialize only a success branch. */
+    if (kind == XAIR_SYM_MODEL_ALLOC || kind == XAIR_SYM_MODEL_INPUT ||
+        kind == XAIR_SYM_MODEL_DRIVER_INPUT)
+        /* Allocation may fail. Input calls may return fewer bytes or fail;
+         * the modeled continuation materializes only one success case. */
         xair_sym_model_call_mark_incomplete(state, 0);
     return set_call_results(state, op, has_scalar_result, result_value);
 }
@@ -533,7 +652,7 @@ xair_sym_status xair_sym_environment_create_builtin_snapshot(xair_sym_context *c
     if (out_environment != NULL) *out_environment = NULL;
     if (context == NULL || out_environment == NULL ||
         (arch != XAIR_ARCH_X86_32 && arch != XAIR_ARCH_X86_64) ||
-        abi > XAIR_CC_STDCALL_X86 || model_version != UINT64_C(0x00010000) ||
+        abi > XAIR_CC_STDCALL_X86 || model_version != XAIR_SYM_BUILTIN_MODEL_VERSION ||
         stack_size == 0 || stack_base > UINT64_MAX - (stack_size - 1u)) return XAIR_SYM_ERR_BAD_ARG;
     environment = (xair_sym_environment *)calloc(1, sizeof(*environment));
     if (environment == NULL) return XAIR_SYM_ERR_OOM;
@@ -724,7 +843,7 @@ xair_sym_status xair_sym_process_create(
     environment->context = context; environment->arch = binary->arch;
     environment->abi = options->abi != XAIR_CC_UNKNOWN ? options->abi :
         (binary->format == XAIR_BINARY_FORMAT_PE ? XAIR_CC_WIN64 : XAIR_CC_SYSV_X64);
-    environment->model_version = UINT64_C(0x00010000);
+    environment->model_version = XAIR_SYM_BUILTIN_MODEL_VERSION;
     environment->stack_base = options->stack_base; environment->stack_size = options->stack_size;
     environment->heap_next = options->heap_base != 0 ? options->heap_base :
         (binary->arch == XAIR_ARCH_X86_32 ? UINT64_C(0x50000000) : UINT64_C(0x0000600000000000));
@@ -894,7 +1013,8 @@ xair_sym_status xair_sym_environment_model_info(
             out_info->kind = builtin_models[i].kind;
             out_info->version_major =
                 (builtin_models[i].kind == XAIR_SYM_MODEL_DRIVER_PROBE ||
-                 builtin_models[i].kind == XAIR_SYM_MODEL_DRIVER_COMPLETE) ? 2 : 1;
+                 builtin_models[i].kind == XAIR_SYM_MODEL_DRIVER_COMPLETE ||
+                 builtin_models[i].kind == XAIR_SYM_MODEL_DRIVER_INIT_UNICODE) ? 2 : 1;
             out_info->version_minor = 0;
             return XAIR_SYM_OK;
         }

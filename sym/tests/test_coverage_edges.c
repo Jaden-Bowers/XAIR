@@ -109,7 +109,7 @@ static void test_driver_probe_does_not_replace_caller_bytes(void) {
         require_sym(xair_sym_context_create(&context));
         require_sym(xair_sym_state_create(context, module, block, &state));
         require_sym(xair_sym_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64,
-            XAIR_CC_WIN64, UINT64_C(0x10000), UINT64_C(0x70000000), 0x1000,
+            XAIR_CC_WIN64, XAIR_SYM_BUILTIN_MODEL_VERSION, UINT64_C(0x70000000), 0x1000,
             UINT64_C(0x40000000), &environment));
         require_sym(xair_sym_environment_allocate(environment, state, 8, &address));
         check.address = address;
@@ -287,7 +287,7 @@ static void test_snapshot_edges(xair_module *module, xair_block_id block,
     require_sym(xair_sym_memory_store8(state, 0x500f, symbol));
     require_sym(xair_sym_memory_store_taint8(state, 0x500f, transformed_taint));
     require_sym(xair_sym_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64,
-        XAIR_CC_SYSV_X64, UINT64_C(0x00010000), UINT64_C(0x70000000),
+        XAIR_CC_SYSV_X64, XAIR_SYM_BUILTIN_MODEL_VERSION, UINT64_C(0x70000000),
         0x1000, UINT64_C(0x40000000), &environment));
     xair_sym_environment_attach_builtin(state, environment); environment = NULL;
     require_sym(xair_sym_snapshot_take(state, &snapshot));
@@ -391,7 +391,7 @@ static void test_environment_parallel_and_cancel(xair_module *module,
     require_sym(xair_sym_symbol(context, 8, "parallel_edge", &symbol));
     require_sym(xair_sym_state_set_value(state, value, symbol));
     require_sym(xair_sym_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64,
-        XAIR_CC_SYSV_X64, UINT64_C(0x00010000), UINT64_C(0x70000000),
+        XAIR_CC_SYSV_X64, XAIR_SYM_BUILTIN_MODEL_VERSION, UINT64_C(0x70000000),
         0x1000, UINT64_C(0x40000000), &environment));
     require_sym(xair_sym_environment_clone_builtin(environment, context, &copy));
     xair_sym_environment_attach_builtin(state, copy); copy = NULL;
@@ -632,7 +632,7 @@ static void test_unknown_environment_call(void) {
     require_sym(xair_sym_state_set_value(state, argument, argument_expr));
     require_sym(xair_sym_state_set_taint(state, argument, argument_taint));
     require_sym(xair_sym_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64,
-        XAIR_CC_SYSV_X64, UINT64_C(0x00010000), UINT64_C(0x70000000),
+        XAIR_CC_SYSV_X64, XAIR_SYM_BUILTIN_MODEL_VERSION, UINT64_C(0x70000000),
         0x1000, UINT64_C(0x40000000), &environment));
     require_sym(xair_sym_state_attach_environment(state, environment));
     xair_sym_environment_destroy(environment);
@@ -697,7 +697,7 @@ static void test_builtin_environment_calls(void) {
     require_sym(xair_sym_context_create(&context));
     require_sym(xair_sym_state_create(context, module, block, &state));
     require_sym(xair_sym_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64,
-        XAIR_CC_SYSV_X64, UINT64_C(0x00010000), UINT64_C(0x70000000),
+        XAIR_CC_SYSV_X64, XAIR_SYM_BUILTIN_MODEL_VERSION, UINT64_C(0x70000000),
         0x1000, UINT64_C(0x40000000), &environment));
     require_sym(xair_sym_environment_allocate(environment, state, 16, &destination));
     require_sym(xair_sym_environment_allocate(environment, state, 16, &source));
@@ -717,8 +717,270 @@ static void test_builtin_environment_calls(void) {
     require_sym(xair_sym_explore_detailed(state, &options, count_terminal,
         &terminals, &result, &diagnostic));
     assert(terminals == 1 && result.completion_reason == XAIR_SYM_INCOMPLETE &&
-        result.unresolved_operations == 4);
+        result.unresolved_operations == 5);
     xair_sym_state_destroy(state); xair_sym_context_destroy(context);
+    xair_module_destroy(module);
+}
+
+static void test_kernel_pool_allocator(const char *name, uint64_t flags,
+    uint64_t tag, int expect_zeroed) {
+    xair_module *module = NULL;
+    xair_block_id block;
+    xair_value_id arguments[4], result_value;
+    xair_type result_type = xair_type_addr(64);
+    const char *result_name = "allocated";
+    xair_op_attributes attributes;
+    xair_sym_context *context = NULL;
+    xair_sym_state *state = NULL;
+    xair_sym_environment *environment = NULL;
+    xair_sym_expr_id expression, pointer, byte;
+    xair_sym_expr_view view;
+    xair_sym_model_kind kind;
+    size_t i;
+    require_xair(xair_module_create(&module));
+    require_xair(xair_block_create(module, "kernel_pool", &block));
+    for (i = 0; i < 4; ++i)
+        require_xair(xair_block_add_param(module, block, xair_type_i(64),
+            "register", &arguments[i]));
+    memset(&attributes, 0, sizeof(attributes));
+    attributes.kind = XAIR_ATTR_CALL;
+    attributes.call_kind = XAIR_CALL_DIRECT_EXTERNAL;
+    attributes.calling_convention = XAIR_CC_WIN64;
+    attributes.import_name = name;
+    require_xair(xair_build_call(module, block, arguments, 4,
+        &result_type, &result_name, 1, &attributes, &result_value));
+    require_xair(xair_set_return(module, block, &result_value, 1));
+    require_xair(xair_module_freeze(module));
+    require_sym(xair_sym_context_create(&context));
+    require_sym(xair_sym_state_create(context, module, block, &state));
+    require_sym(xair_sym_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64,
+        XAIR_CC_WIN64, XAIR_SYM_BUILTIN_MODEL_VERSION, UINT64_C(0x70000000),
+        0x1000, UINT64_C(0x40000000), &environment));
+    require_sym(xair_sym_environment_model(environment, name, &kind));
+    assert(kind == XAIR_SYM_MODEL_ALLOC);
+    require_sym(xair_sym_const(context, 64, flags, &expression));
+    require_sym(xair_sym_state_set_value(state, arguments[0], expression));
+    require_sym(xair_sym_const(context, 64, 8, &expression));
+    require_sym(xair_sym_state_set_value(state, arguments[1], expression));
+    require_sym(xair_sym_const(context, 64, tag, &expression));
+    require_sym(xair_sym_state_set_value(state, arguments[2], expression));
+    /* The unused fourth register stays symbolic, as at a real call site. */
+    for (i = 3; i < 4; ++i) {
+        require_sym(xair_sym_symbol(context, 64, "unused_register", &expression));
+        require_sym(xair_sym_state_set_value(state, arguments[i], expression));
+    }
+    require_sym(xair_sym_state_attach_environment(state, environment));
+    xair_sym_environment_destroy(environment);
+    require_sym(state->call_model(state, 0, state->call_model_user));
+    require_sym(xair_sym_state_get_value(state, result_value, &pointer));
+    require_sym(xair_sym_expr_get(context, pointer, &view));
+    if (tag == 0 || flags == 0) {
+        assert(view.kind == XAIR_SYM_EXPR_SYMBOL);
+        assert(state->completeness == XAIR_SYM_INCOMPLETE && state->unresolved_operations == 1);
+        xair_sym_state_destroy(state);
+        xair_sym_context_destroy(context);
+        xair_module_destroy(module);
+        return;
+    }
+    assert(view.kind == XAIR_SYM_EXPR_CONST && view.immediate == UINT64_C(0x40000000));
+    assert(xair_sym_memory_validate_range(state, view.immediate, 8, 1u) == XAIR_SYM_OK);
+    if (expect_zeroed) {
+        require_sym(xair_sym_memory_load8(state, view.immediate, &byte));
+        require_sym(xair_sym_expr_get(context, byte, &view));
+        assert(view.kind == XAIR_SYM_EXPR_CONST && view.immediate == 0);
+    } else {
+        assert(xair_sym_memory_load8(state, UINT64_C(0x40000000), &byte) == XAIR_SYM_ERR_RANGE);
+    }
+    assert(state->completeness == XAIR_SYM_INCOMPLETE && state->unresolved_operations == 1);
+    xair_sym_state_destroy(state);
+    xair_sym_context_destroy(context);
+    xair_module_destroy(module);
+}
+
+static void test_memcpy_ignores_unused_register(void) {
+    xair_module *module = NULL;
+    xair_block_id block;
+    xair_value_id arguments[4], result_value;
+    xair_type result_type = xair_type_addr(64);
+    const char *result_name = "copied";
+    xair_op_attributes attributes;
+    xair_sym_context *context = NULL;
+    xair_sym_state *state = NULL;
+    xair_sym_environment *environment = NULL;
+    xair_sym_expr_id expression, byte;
+    xair_sym_expr_view view;
+    uint64_t destination, source;
+    size_t i;
+    require_xair(xair_module_create(&module));
+    require_xair(xair_block_create(module, "copy_call", &block));
+    for (i = 0; i < 4; ++i)
+        require_xair(xair_block_add_param(module, block, xair_type_i(64),
+            "register", &arguments[i]));
+    memset(&attributes, 0, sizeof(attributes));
+    attributes.kind = XAIR_ATTR_CALL;
+    attributes.call_kind = XAIR_CALL_DIRECT_EXTERNAL;
+    attributes.calling_convention = XAIR_CC_WIN64;
+    attributes.import_name = "memcpy";
+    require_xair(xair_build_call(module, block, arguments, 4,
+        &result_type, &result_name, 1, &attributes, &result_value));
+    require_xair(xair_set_return(module, block, &result_value, 1));
+    require_xair(xair_module_freeze(module));
+    require_sym(xair_sym_context_create(&context));
+    require_sym(xair_sym_state_create(context, module, block, &state));
+    require_sym(xair_sym_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64,
+        XAIR_CC_WIN64, XAIR_SYM_BUILTIN_MODEL_VERSION, UINT64_C(0x70000000),
+        0x1000, UINT64_C(0x40000000), &environment));
+    require_sym(xair_sym_environment_allocate(environment, state, 8, &destination));
+    require_sym(xair_sym_environment_allocate(environment, state, 8, &source));
+    require_sym(xair_sym_const(context, 8, 0x5au, &expression));
+    require_sym(xair_sym_memory_store8(state, source, expression));
+    require_sym(xair_sym_const(context, 64, destination, &expression));
+    require_sym(xair_sym_state_set_value(state, arguments[0], expression));
+    require_sym(xair_sym_const(context, 64, source, &expression));
+    require_sym(xair_sym_state_set_value(state, arguments[1], expression));
+    require_sym(xair_sym_const(context, 64, 1, &expression));
+    require_sym(xair_sym_state_set_value(state, arguments[2], expression));
+    require_sym(xair_sym_symbol(context, 64, "unused_r9", &expression));
+    require_sym(xair_sym_state_set_value(state, arguments[3], expression));
+    require_sym(xair_sym_state_attach_environment(state, environment));
+    xair_sym_environment_destroy(environment);
+    require_sym(state->call_model(state, 0, state->call_model_user));
+    require_sym(xair_sym_memory_load8(state, destination, &byte));
+    require_sym(xair_sym_expr_get(context, byte, &view));
+    assert(view.kind == XAIR_SYM_EXPR_CONST && view.immediate == 0x5au);
+    assert(state->completeness == XAIR_SYM_COMPLETED && state->unresolved_operations == 0);
+    xair_sym_state_destroy(state);
+    xair_sym_context_destroy(context);
+    xair_module_destroy(module);
+}
+
+static void test_symbolic_strlen_remains_incomplete(void) {
+    xair_module *module = NULL;
+    xair_block_id block;
+    xair_value_id argument, result_value;
+    xair_type result_type = xair_type_i(64);
+    const char *result_name = "length";
+    xair_op_attributes attributes;
+    xair_sym_context *context = NULL;
+    xair_sym_state *state = NULL;
+    xair_sym_environment *environment = NULL;
+    xair_sym_expr_id expression;
+    xair_sym_expr_view view;
+    uint64_t address;
+    require_xair(xair_module_create(&module));
+    require_xair(xair_block_create(module, "strlen_call", &block));
+    require_xair(xair_block_add_param(module, block, xair_type_addr(64),
+        "argument", &argument));
+    memset(&attributes, 0, sizeof(attributes));
+    attributes.kind = XAIR_ATTR_CALL;
+    attributes.call_kind = XAIR_CALL_DIRECT_EXTERNAL;
+    attributes.import_name = "strlen";
+    require_xair(xair_build_call(module, block, &argument, 1,
+        &result_type, &result_name, 1, &attributes, &result_value));
+    require_xair(xair_set_return(module, block, &result_value, 1));
+    require_xair(xair_module_freeze(module));
+    require_sym(xair_sym_context_create(&context));
+    require_sym(xair_sym_state_create(context, module, block, &state));
+    require_sym(xair_sym_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64,
+        XAIR_CC_WIN64, XAIR_SYM_BUILTIN_MODEL_VERSION, UINT64_C(0x70000000),
+        0x1000, UINT64_C(0x40000000), &environment));
+    require_sym(xair_sym_environment_allocate(environment, state, 8, &address));
+    require_sym(xair_sym_symbol(context, 8, "unknown_first_byte", &expression));
+    require_sym(xair_sym_memory_store8(state, address, expression));
+    require_sym(xair_sym_const(context, 64, address, &expression));
+    require_sym(xair_sym_state_set_value(state, argument, expression));
+    require_sym(xair_sym_state_attach_environment(state, environment));
+    xair_sym_environment_destroy(environment);
+    require_sym(state->call_model(state, 0, state->call_model_user));
+    require_sym(xair_sym_state_get_value(state, result_value, &expression));
+    require_sym(xair_sym_expr_get(context, expression, &view));
+    assert(view.kind == XAIR_SYM_EXPR_SYMBOL);
+    assert(state->completeness == XAIR_SYM_INCOMPLETE && state->unresolved_operations == 1);
+    xair_sym_state_destroy(state);
+    xair_sym_context_destroy(context);
+    xair_module_destroy(module);
+}
+
+static uint64_t read_model_integer(xair_sym_context *context,
+    xair_sym_state *state, uint64_t address, size_t bytes) {
+    uint64_t value = 0;
+    size_t i;
+    for (i = 0; i < bytes; ++i) {
+        xair_sym_expr_id expression;
+        xair_sym_expr_view view;
+        require_sym(xair_sym_memory_load8(state, address + i, &expression));
+        require_sym(xair_sym_expr_get(context, expression, &view));
+        assert(view.kind == XAIR_SYM_EXPR_CONST);
+        value |= view.immediate << (i * 8u);
+    }
+    return value;
+}
+
+static void test_rtl_init_unicode_string(int null_source, int symbolic_source) {
+    xair_module *module = NULL;
+    xair_block_id block;
+    xair_value_id arguments[2];
+    xair_op_attributes attributes;
+    xair_sym_context *context = NULL;
+    xair_sym_state *state = NULL;
+    xair_sym_environment *environment = NULL;
+    xair_sym_expr_id expression;
+    uint64_t destination, source;
+    size_t i;
+    static const uint8_t text[] = {'A', 0, 'B', 0, 0, 0};
+    require_xair(xair_module_create(&module));
+    require_xair(xair_block_create(module, "unicode_init", &block));
+    for (i = 0; i < 2; ++i)
+        require_xair(xair_block_add_param(module, block, xair_type_addr(64),
+            "argument", &arguments[i]));
+    memset(&attributes, 0, sizeof(attributes));
+    attributes.kind = XAIR_ATTR_CALL;
+    attributes.call_kind = XAIR_CALL_DIRECT_EXTERNAL;
+    attributes.calling_convention = XAIR_CC_WIN64;
+    attributes.import_name = "RtlInitUnicodeString";
+    require_xair(xair_build_call(module, block, arguments, 2,
+        NULL, NULL, 0, &attributes, NULL));
+    require_xair(xair_set_return(module, block, NULL, 0));
+    require_xair(xair_module_freeze(module));
+    require_sym(xair_sym_context_create(&context));
+    require_sym(xair_sym_state_create(context, module, block, &state));
+    state->abi = XAIR_CC_WIN64;
+    require_sym(xair_sym_environment_create_builtin_snapshot(context, XAIR_ARCH_X86_64,
+        XAIR_CC_WIN64, XAIR_SYM_BUILTIN_MODEL_VERSION, UINT64_C(0x70000000),
+        0x1000, UINT64_C(0x40000000), &environment));
+    require_sym(xair_sym_environment_allocate(environment, state, 16, &destination));
+    require_sym(xair_sym_environment_allocate(environment, state, sizeof(text), &source));
+    for (i = 0; i < sizeof(text); ++i) {
+        require_sym(xair_sym_const(context, 8, text[i], &expression));
+        require_sym(xair_sym_memory_store8(state, source + i, expression));
+    }
+    if (symbolic_source) {
+        require_sym(xair_sym_symbol(context, 8, "unknown_unicode_byte", &expression));
+        require_sym(xair_sym_memory_store8(state, source, expression));
+    }
+    require_sym(xair_sym_const(context, 64, destination, &expression));
+    require_sym(xair_sym_state_set_value(state, arguments[0], expression));
+    require_sym(xair_sym_const(context, 64, null_source ? 0 : source, &expression));
+    require_sym(xair_sym_state_set_value(state, arguments[1], expression));
+    require_sym(xair_sym_state_attach_environment(state, environment));
+    xair_sym_environment_destroy(environment);
+    require_sym(state->call_model(state, 0, state->call_model_user));
+    if (symbolic_source) {
+        assert(state->completeness == XAIR_SYM_INCOMPLETE && state->unresolved_operations != 0);
+        xair_sym_state_destroy(state);
+        xair_sym_context_destroy(context);
+        xair_module_destroy(module);
+        return;
+    }
+    assert(read_model_integer(context, state, destination, 2) ==
+        (null_source ? 0u : 4u));
+    assert(read_model_integer(context, state, destination + 2u, 2) ==
+        (null_source ? 0u : 6u));
+    assert(read_model_integer(context, state, destination + 8u, 8) ==
+        (null_source ? 0u : source));
+    assert(state->completeness == XAIR_SYM_COMPLETED && state->unresolved_operations == 0);
+    xair_sym_state_destroy(state);
+    xair_sym_context_destroy(context);
     xair_module_destroy(module);
 }
 
@@ -736,6 +998,16 @@ int main(void) {
     test_operator_and_folding_matrix(module, block);
     test_unknown_environment_call();
     test_builtin_environment_calls();
+    test_kernel_pool_allocator("ExAllocatePool2", 0x40u, 0x52494158u, 1);
+    test_kernel_pool_allocator("ExAllocatePool2", 0x42u, 0x52494158u, 0);
+    test_kernel_pool_allocator("ExAllocatePool3", 0x40u, 0x52494158u, 1);
+    test_kernel_pool_allocator("ExAllocatePool2", 0x40u, 0, 0);
+    test_kernel_pool_allocator("ExAllocatePool2", 0, 0x52494158u, 0);
+    test_memcpy_ignores_unused_register();
+    test_symbolic_strlen_remains_incomplete();
+    test_rtl_init_unicode_string(0, 0);
+    test_rtl_init_unicode_string(1, 0);
+    test_rtl_init_unicode_string(0, 1);
     xair_module_destroy(module);
     return 0;
 }
