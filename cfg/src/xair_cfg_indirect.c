@@ -1476,10 +1476,15 @@ xair_status xair_cfg_resolve_indirects(const xair_cfg_builder *builder,
               resolution->index_register = inst.mem_index_reg;
           }
           resolution->lower_bound = 0;
-          if (inst.mem_has_index && reg_index_valid(inst.mem_index_reg) &&
-              context.have_index_limit[inst.mem_index_reg]) {
+          /* A register jump carries its table index on the preceding load.
+           * Keep the established bound even if scanning stopped early. */
+          if (reg_index_valid(resolution->index_register) &&
+              context.have_index_limit[resolution->index_register]) {
+            uint64_t limit = context.index_limits[resolution->index_register];
             resolution->upper_bound =
-                (int64_t)(context.index_limits[inst.mem_index_reg] - 1u);
+                (int64_t)(limit - 1u);
+            if (candidate_count - start < limit)
+              resolution->flags |= XAIR_INDIRECT_RESOLUTION_TRUNCATED;
           } else {
             resolution->upper_bound =
                 candidate_count == start

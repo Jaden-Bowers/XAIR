@@ -54,6 +54,12 @@ properties alone cannot establish packing. Consumers should handle this
 as unknown. The `skipped_instructions` counter counts excess decode attempts,
 while `completeness.skipped_items` counts skipped CFG work.
 
+`indirect_coverage` in the CLI and CFG dump groups calls and jumps by
+whether they have candidates, identify an external slot, or remain unknown.
+Each transfer counts once. The separate `truncated` count overlaps those
+groups and flags scans that reached a cap without a known bound or ended
+before the expected number of entries. Candidates may be speculative.
+
 `unresolved_transfers` separates calls and jumps with no candidate. Its
 `calls_marked_external` count is a subset of calls. An external symbol
 does not establish the loaded address. `instruction_accounting` separates

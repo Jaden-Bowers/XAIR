@@ -1,4 +1,5 @@
 #include "xair_cfg/xair_cfg.h"
+#include "indirect_coverage.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -222,36 +223,6 @@ static void print_json_string(const char *text) {
   putchar('"');
 }
 
-static size_t total_indirect_candidates(const xair_cfg *cfg) {
-  size_t i;
-  size_t total = 0;
-
-  for (i = 0; i < xair_cfg_indirect_count(cfg); ++i) {
-    size_t count = 0;
-
-    (void)xair_cfg_indirect_candidates(cfg, i, &count);
-    total += count;
-  }
-  return total;
-}
-
-static size_t resolved_indirect_count(const xair_cfg *cfg) {
-  size_t i;
-  size_t total = 0;
-
-  for (i = 0; i < xair_cfg_indirect_count(cfg); ++i) {
-    const xair_indirect_resolution *resolution = xair_cfg_get_indirect(cfg, i);
-    size_t count = 0;
-
-    (void)xair_cfg_indirect_candidates(cfg, i, &count);
-    if (count != 0 || (resolution != NULL &&
-                       resolution->abstract_target.kind == XAIR_ABS_EXTERNAL)) {
-      ++total;
-    }
-  }
-  return total;
-}
-
 static void print_json_cfg(const xair_binary_view *binary,
                            xair_cfg_decoder_backend decoder,
                            xair_cfg_profile profile, const xair_cfg *cfg,
@@ -353,10 +324,7 @@ static void print_json_cfg(const xair_binary_view *binary,
   printf("  ],\n");
   printf("  \"indirects\": %llu,\n",
          (unsigned long long)xair_cfg_indirect_count(cfg));
-  printf("  \"resolved_indirects\": %llu,\n",
-         (unsigned long long)resolved_indirect_count(cfg));
-  printf("  \"indirect_candidates\": %llu,\n",
-         (unsigned long long)total_indirect_candidates(cfg));
+  print_indirect_coverage(cfg, 1, 1);
   printf("  \"indirect_resolutions\": [\n");
   for (i = 0; i < xair_cfg_indirect_count(cfg); ++i) {
     const xair_indirect_resolution *resolution = xair_cfg_get_indirect(cfg, i);
@@ -388,7 +356,8 @@ static void print_json_cfg(const xair_binary_view *binary,
     for (j = 0; j < candidate_count; ++j) {
       printf("%s%llu", j == 0 ? "" : ", ", (unsigned long long)candidates[j]);
     }
-    printf("]}%s\n", i + 1u == xair_cfg_indirect_count(cfg) ? "" : ",");
+    printf("], \"truncated\": %s}%s\n", is_truncated(resolution) ? "true" : "false",
+           i + 1u == xair_cfg_indirect_count(cfg) ? "" : ",");
   }
   printf("  ],\n");
   printf(
@@ -520,10 +489,7 @@ static void print_text_cfg(const xair_binary_view *binary,
          (unsigned long long)xair_cfg_call_site_count(cfg));
   printf("cfg.indirects=%llu\n",
          (unsigned long long)xair_cfg_indirect_count(cfg));
-  printf("cfg.resolved_indirects=%llu\n",
-         (unsigned long long)resolved_indirect_count(cfg));
-  printf("cfg.indirect_candidates=%llu\n",
-         (unsigned long long)total_indirect_candidates(cfg));
+  print_indirect_coverage(cfg, 0, 1);
   printf("ir.blocks=%llu\n", (unsigned long long)metrics.blocks);
   printf("ir.values=%llu\n", (unsigned long long)metrics.values);
   printf("ir.operations=%llu\n", (unsigned long long)metrics.operations);

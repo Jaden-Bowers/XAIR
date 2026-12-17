@@ -70,6 +70,9 @@ with tempfile.TemporaryDirectory() as tmp:
         assert cold['build_stats_available'] and not warm['build_stats_available']
         assert warm['cache_hit'] and not cold['cache_hit']
         assert cold['unresolved_transfers'][kind] == 1
+        assert cold['indirect_coverage'][kind]['unknown'] == 1
+        assert cold['indirect_coverage']['total']['external'] == 0
+        assert cold['indirect_coverage'] == warm['indirect_coverage']
         assert cold['completeness']['unresolved_indirects'] == 1
         assert cold['stats']['call_sites'] == warm['stats']['call_sites']
         for key in ('unresolved_transfers', 'instruction_accounting', 'completeness'):

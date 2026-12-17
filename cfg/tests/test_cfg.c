@@ -1923,6 +1923,21 @@ static void assert_indirect_jump_uses_branch_bound_for_relative_table(
   assert(candidates[0] == 0xe040);
   assert(candidates[1] == 0xe044);
   assert(stats.indirect_candidate_edges == 2);
+  assert(!(resolution->flags & XAIR_INDIRECT_RESOLUTION_TRUNCATED));
+  xair_cfg_destroy(cfg);
+  xair_cfg_builder_destroy(builder);
+
+  /* The second offset is outside the image. The first candidate alone
+   * does not cover the two entries permitted by the branch. */
+  put_le32(bytes, 0x64, 0x1000u);
+  builder = NULL;
+  require_ok(xair_cfg_builder_create(&view, &options, &builder));
+  require_ok(xair_cfg_build(builder, &cfg, &stats, &error));
+  require_ok(xair_cfg_verify(cfg, &error));
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL && resolution->candidate_count == 1);
+  assert(resolution->upper_bound == 1);
+  assert(resolution->flags & XAIR_INDIRECT_RESOLUTION_TRUNCATED);
   xair_cfg_destroy(cfg);
   xair_cfg_builder_destroy(builder);
 }

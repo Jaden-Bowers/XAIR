@@ -5,6 +5,7 @@
 #include "xair/xair.h"
 #include "xair/xair_binary.h"
 #include "xair_cfg/xair_cfg.h"
+#include "../cfg/tools/indirect_coverage.h"
 #include "xair_sym/xair_sym.h"
 
 #include <stdio.h>
@@ -199,6 +200,7 @@ static void print_transfer_counts(const xair_cfg *cfg) {
     else printf("%llu", (unsigned long long)imports);
     printf("},");
     free(external);
+    print_indirect_coverage(cfg, 1, 0);
 }
 
 static size_t opaque_families(

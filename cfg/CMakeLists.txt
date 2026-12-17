@@ -122,10 +122,14 @@ add_executable(xair_cfg_dump
 target_link_libraries(xair_cfg_dump PRIVATE xair_cfg)
 xair_apply_warnings(xair_cfg_dump)
 
-add_test(
-    NAME xair_cfg_dump_smoke
-    COMMAND xair_cfg_dump --json $<TARGET_FILE:xair_cfg_dump>
-)
+if(BUILD_TESTING)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(
+        NAME xair_cfg_dump_smoke
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/cfg_dump_smoke.py"
+                $<TARGET_FILE:xair_cfg_dump>
+    )
+endif()
 endif()
 
 install(TARGETS xair_cfg EXPORT XAIRCFGTargets
