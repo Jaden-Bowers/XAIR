@@ -142,6 +142,8 @@ xair_sym_status xair_sym_wdm_driver_entry_initialize(
         WDM_DRIVER_OBJECT_SIZE, 3u);
     if (status == XAIR_SYM_OK)
         status = map_symbolic_object(context, state, result.registry_path, 16u, 3u);
+    if (status == XAIR_SYM_OK && state->environment != NULL)
+        status = xair_sym_environment_prepare_reentry(state, entry);
     if (status == XAIR_SYM_OK)
         status = bind_argument(context, state, module, entry,
             "rcx", "arg0", result.driver_object);
@@ -176,6 +178,36 @@ xair_sym_status xair_sym_wdm_dispatch_target(
     }
     if (value == 0) return XAIR_SYM_ERR_UNSUPPORTED;
     *out_target = value;
+    return XAIR_SYM_OK;
+}
+
+xair_sym_status xair_sym_wdm_dispatch_target_expr(
+    xair_sym_state *state, uint32_t layout, uint64_t driver_object,
+    uint8_t major, xair_sym_expr_id *out_target) {
+    uint64_t address;
+    xair_sym_expr_id result = XAIR_SYM_INVALID_ID;
+    size_t i;
+    if (out_target != NULL) *out_target = XAIR_SYM_INVALID_ID;
+    if (state == NULL || out_target == NULL || state->context == NULL ||
+        state->abi != XAIR_CC_WIN64 ||
+        layout != XAIR_SYM_WDM_LAYOUT_X64_28000 || major > WDM_DRIVER_MAX_MAJOR ||
+        driver_object > UINT64_MAX - WDM_DRIVER_MAJOR_OFFSET -
+            (uint64_t)major * 8u - 7u) return XAIR_SYM_ERR_BAD_ARG;
+    address = driver_object + WDM_DRIVER_MAJOR_OFFSET + (uint64_t)major * 8u;
+    for (i = 0; i < 8u; ++i) {
+        xair_sym_expr_id byte;
+        xair_sym_status status = xair_sym_memory_load8(state, address + i, &byte);
+        if (status == XAIR_SYM_ERR_RANGE) return XAIR_SYM_ERR_UNSUPPORTED;
+        if (status != XAIR_SYM_OK) return status;
+        if (result == XAIR_SYM_INVALID_ID) {
+            result = byte;
+        } else {
+            status = xair_sym_binary(state->context, XAIR_OP_CONCAT,
+                (uint16_t)((i + 1u) * 8u), byte, result, &result);
+            if (status != XAIR_SYM_OK) return status;
+        }
+    }
+    *out_target = result;
     return XAIR_SYM_OK;
 }
 

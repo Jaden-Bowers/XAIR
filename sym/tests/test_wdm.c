@@ -148,10 +148,71 @@ static void test_dispatch_state_handoff(void) {
         &driver_options, &driver) == XAIR_SYM_OK);
     assert(xair_sym_state_get_value(initial, setup_rcx, &value) == XAIR_SYM_OK);
     assert(xair_sym_state_get_value(initial, setup_rdx, &value) == XAIR_SYM_OK);
+    assert(xair_sym_state_get_value(initial, setup_rsp, &value) == XAIR_SYM_OK);
+    {
+        xair_sym_expr_view view;
+        assert(xair_sym_expr_get(context, value, &view) == XAIR_SYM_OK &&
+            view.kind == XAIR_SYM_EXPR_CONST &&
+            view.immediate == UINT64_C(0x70000fd8));
+    }
     assert(xair_sym_wdm_dispatch_target(initial, driver_options.layout,
         driver.driver_object, 0x0eu, &target) == XAIR_SYM_ERR_UNSUPPORTED);
     assert(xair_sym_wdm_dispatch_target(initial, driver_options.layout,
         driver.driver_object, 0x1cu, &target) == XAIR_SYM_ERR_BAD_ARG);
+    {
+        xair_sym_expr_id choice, pointer_a, pointer_b, selected, target_expr, equals;
+        xair_sym_expr_view view;
+        xair_sym_sat sat;
+        size_t byte_i;
+        assert(xair_sym_wdm_dispatch_target_expr(initial, driver_options.layout,
+            driver.driver_object, 0x0eu, &target_expr) == XAIR_SYM_OK);
+        assert(xair_sym_expr_get(context, target_expr, &view) == XAIR_SYM_OK &&
+            view.bits == 64u);
+        assert(xair_sym_wdm_dispatch_target_expr(initial, driver_options.layout,
+            driver.driver_object, 0x1cu, &target_expr) == XAIR_SYM_ERR_BAD_ARG &&
+            target_expr == XAIR_SYM_INVALID_ID);
+        assert(xair_sym_symbol(context, 1, "dispatch_choice", &choice) == XAIR_SYM_OK);
+        assert(xair_sym_const(context, 64, UINT64_C(0x140001000), &pointer_a) == XAIR_SYM_OK);
+        assert(xair_sym_const(context, 64, UINT64_C(0x140002000), &pointer_b) == XAIR_SYM_OK);
+        assert(xair_sym_select(context, choice, pointer_a, pointer_b, &selected) == XAIR_SYM_OK);
+        for (byte_i = 0; byte_i < 8u; ++byte_i) {
+            assert(xair_sym_unary(context, XAIR_OP_EXTRACT, 8, selected,
+                byte_i * 8u, &value) == XAIR_SYM_OK);
+            assert(xair_sym_memory_store8(initial,
+                driver.driver_object + 0xe0u + byte_i, value) == XAIR_SYM_OK);
+        }
+        assert(xair_sym_wdm_dispatch_target(initial, driver_options.layout,
+            driver.driver_object, 0x0eu, &target) == XAIR_SYM_ERR_UNSUPPORTED);
+        assert(xair_sym_wdm_dispatch_target_expr(initial, driver_options.layout,
+            driver.driver_object, 0x0eu, &target_expr) == XAIR_SYM_OK);
+        assert(xair_sym_binary(context, XAIR_OP_EQ, 1, target_expr,
+            pointer_a, &equals) == XAIR_SYM_OK);
+        assert(xair_sym_check_full(initial, equals, &sat, NULL, 0,
+            NULL, NULL) == XAIR_SYM_OK && sat == XAIR_SYM_SAT);
+        assert(xair_sym_binary(context, XAIR_OP_EQ, 1, target_expr,
+            pointer_b, &equals) == XAIR_SYM_OK);
+        assert(xair_sym_check_full(initial, equals, &sat, NULL, 0,
+            NULL, NULL) == XAIR_SYM_OK && sat == XAIR_SYM_SAT);
+        assert(xair_sym_const(context, 64, UINT64_C(0x140003000),
+            &value) == XAIR_SYM_OK);
+        assert(xair_sym_binary(context, XAIR_OP_EQ, 1, target_expr,
+            value, &equals) == XAIR_SYM_OK);
+        assert(xair_sym_check_full(initial, equals, &sat, NULL, 0,
+            NULL, NULL) == XAIR_SYM_OK && sat == XAIR_SYM_UNSAT);
+        {
+            xair_sym_state *symbolic_reentry = NULL;
+            assert(xair_sym_state_reenter(initial, dispatch,
+                &symbolic_reentry) == XAIR_SYM_OK);
+            assert(xair_sym_wdm_dispatch_target_expr(symbolic_reentry,
+                driver_options.layout, driver.driver_object, 0x0eu,
+                &target_expr) == XAIR_SYM_OK);
+            assert(xair_sym_binary(context, XAIR_OP_EQ, 1, target_expr,
+                pointer_a, &equals) == XAIR_SYM_OK);
+            assert(xair_sym_check_full(symbolic_reentry, equals, &sat,
+                NULL, 0, NULL, NULL) == XAIR_SYM_OK && sat == XAIR_SYM_SAT);
+            xair_sym_state_destroy(symbolic_reentry);
+        }
+    }
     {
         size_t byte_i;
         for (byte_i = 0; byte_i < 8u; ++byte_i) {
@@ -165,8 +226,6 @@ static void test_dispatch_state_handoff(void) {
     assert(xair_sym_wdm_dispatch_target(initial, driver_options.layout,
         driver.driver_object, 0x0eu, &target) == XAIR_SYM_OK &&
         target == UINT64_C(0x140001000));
-    assert(xair_sym_object_add(initial, UINT64_C(0x70000000), 0x1000u, 3u,
-        &object) == XAIR_SYM_OK);
     assert(xair_sym_const(context, 8, 0x77u, &value) == XAIR_SYM_OK);
     assert(xair_sym_memory_store8(initial, UINT64_C(0x70000f00), value) == XAIR_SYM_OK);
     assert(xair_sym_const(context, 64, 7u, &value) == XAIR_SYM_OK);

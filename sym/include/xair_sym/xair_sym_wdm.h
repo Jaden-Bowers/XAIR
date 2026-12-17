@@ -49,9 +49,10 @@ void xair_sym_wdm_request_options_init(xair_sym_wdm_request_options *options);
 void xair_sym_wdm_process_options_init(xair_sym_process_options *options);
 void xair_sym_wdm_driver_options_init(xair_sym_wdm_driver_options *options);
 
-/* Seed DriverEntry's DriverObject and RegistryPath arguments. Kernel-owned
- * fields are symbolic until the caller or analyzed driver establishes them.
- * On error, discard the partially initialized state. */
+/* Seed DriverEntry's DriverObject and RegistryPath arguments. An attached
+ * process environment also supplies a fresh stack and entry registers.
+ * Kernel-owned fields are symbolic until the driver establishes them. On
+ * error, discard the partially initialized state. */
 xair_sym_status xair_sym_wdm_driver_entry_initialize(
     xair_sym_context *context, xair_sym_state *state,
     const xair_module *module, xair_block_id entry,
@@ -63,6 +64,13 @@ xair_sym_status xair_sym_wdm_driver_entry_initialize(
 xair_sym_status xair_sym_wdm_dispatch_target(
     xair_sym_state *state, uint32_t layout, uint64_t driver_object,
     uint8_t major, uint64_t *out_target);
+
+/* Return the complete 64-bit MajorFunction pointer as an expression. A
+ * consumer can compare it with candidate entry addresses using
+ * xair_sym_check_full; a symbolic slot has no single concrete target. */
+xair_sym_status xair_sym_wdm_dispatch_target_expr(
+    xair_sym_state *state, uint32_t layout, uint64_t driver_object,
+    uint8_t major, xair_sym_expr_id *out_target);
 
 /* Seed a dispatch entry for a user-mode DeviceIoControl request. The caller
  * retains ownership of state. On error, discard the partially initialized

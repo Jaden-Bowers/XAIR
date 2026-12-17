@@ -792,12 +792,19 @@ xair_sym_status xair_sym_environment_prepare_reentry(
             break;
         }
     }
-    if (i == state->memory->count || (permissions & 3u) != 3u)
-        return XAIR_SYM_ERR_UNSUPPORTED;
-    status = xair_sym_object_remove_containing(state, environment->stack_base);
-    if (status == XAIR_SYM_OK)
+    if (i == state->memory->count) {
+        /* An attached snapshot can describe a stack before the first entry
+         * has materialized it. The first entry needs the same fresh frame. */
+        permissions = 3u;
         status = xair_sym_object_add(state, environment->stack_base,
             environment->stack_size, permissions, &object);
+    } else {
+        if ((permissions & 3u) != 3u) return XAIR_SYM_ERR_UNSUPPORTED;
+        status = xair_sym_object_remove_containing(state, environment->stack_base);
+        if (status == XAIR_SYM_OK)
+            status = xair_sym_object_add(state, environment->stack_base,
+                environment->stack_size, permissions, &object);
+    }
     if (status != XAIR_SYM_OK) return status;
     (void)object;
     stack_pointer = (environment->stack_base + environment->stack_size) & ~UINT64_C(15);

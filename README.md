@@ -92,8 +92,9 @@ Library consumers can seed `DriverEntry` with
 `xair_sym_wdm_driver_entry_initialize`, read a concrete `MajorFunction` slot
 with `xair_sym_wdm_dispatch_target`, then use `xair_sym_state_reenter` and
 `xair_sym_wdm_dispatch_initialize` to analyze a request from that path.
-Symbolic callback pointers remain unresolved; the CLI does not automate this
-handoff.
+For a symbolic callback pointer, `xair_sym_wdm_dispatch_target_expr` returns
+the 64-bit expression so the caller can check candidate entry addresses with
+the solver. The CLI does not automate this handoff.
 
 With Visual Studio, use `build/Release/xair.exe`. For an embedded application,
 link the CMake targets `XAIR::xair`, `XAIR::cfg`, and `XAIR::sym`. The optional
