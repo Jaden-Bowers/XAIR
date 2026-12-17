@@ -441,6 +441,13 @@ xair_sym_status xair_sym_check(
 xair_sym_status xair_sym_check_full(
     xair_sym_state *state, xair_sym_expr_id extra_condition, xair_sym_sat *out_sat,
     const xair_sym_expr_id *expressions, size_t count, uint64_t *out_lo, uint64_t *out_hi);
+/* Test concrete indirect targets against the full path constraints. The
+ * final result reports whether any target outside the supplied set remains
+ * feasible. A SAT result there means the set is incomplete. */
+xair_sym_status xair_sym_check_target_set(
+    xair_sym_state *state, xair_sym_expr_id target,
+    const uint64_t *candidates, size_t count,
+    xair_sym_sat *out_candidates, xair_sym_sat *out_other);
 /* Call before a load/store adds its validity assumption. SAT means the path
  * permits an unmapped byte or a missing permission. Pass XAIR_BINARY_PERM_READ
  * or XAIR_BINARY_PERM_WRITE. Addresses up to 64 bits are zero-extended.

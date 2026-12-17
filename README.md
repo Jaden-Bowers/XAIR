@@ -100,7 +100,9 @@ with `xair_sym_wdm_dispatch_target`, then use `xair_sym_state_reenter` and
 `xair_sym_wdm_dispatch_initialize` to analyze a request from that path.
 For a symbolic callback pointer, `xair_sym_wdm_dispatch_target_expr` returns
 the 64-bit expression so the caller can check candidate entry addresses with
-the solver. The CLI does not automate this handoff.
+the solver. `xair_sym_check_target_set` tests each proposed address against
+the full path constraints and reports whether another target remains feasible.
+The CLI does not automate this handoff.
 
 With Visual Studio, use `build/Release/xair.exe`. For an embedded application,
 link the CMake targets `XAIR::xair`, `XAIR::cfg`, and `XAIR::sym`. The optional

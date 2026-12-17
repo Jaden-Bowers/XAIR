@@ -58,3 +58,55 @@ xair_sym_status xair_sym_check_full(
     *out_sat = result;
     return XAIR_SYM_OK;
 }
+
+xair_sym_status xair_sym_check_target_set(
+    xair_sym_state *state, xair_sym_expr_id target,
+    const uint64_t *candidates, size_t count,
+    xair_sym_sat *out_candidates, xair_sym_sat *out_other) {
+    xair_sym_expr_id other;
+    xair_sym_status status;
+    uint16_t bits;
+    size_t i;
+    if (state == NULL || out_other == NULL ||
+        (count != 0 && (candidates == NULL || out_candidates == NULL)) ||
+        target >= state->context->expression_count ||
+        count > SIZE_MAX / sizeof(*out_candidates) ||
+        count > SIZE_MAX / sizeof(*candidates)) return XAIR_SYM_ERR_BAD_ARG;
+    if (count != 0 &&
+        (ranges_overlap(out_candidates, count * sizeof(*out_candidates),
+                        out_other, sizeof(*out_other)) ||
+         ranges_overlap(candidates, count * sizeof(*candidates),
+                        out_candidates, count * sizeof(*out_candidates)) ||
+         ranges_overlap(candidates, count * sizeof(*candidates),
+                        out_other, sizeof(*out_other)))) return XAIR_SYM_ERR_BAD_ARG;
+    *out_other = XAIR_SYM_UNKNOWN;
+    for (i = 0; i < count; ++i) out_candidates[i] = XAIR_SYM_UNKNOWN;
+    bits = state->context->expressions[target]->bits;
+    if (bits != 32u && bits != 64u) return XAIR_SYM_ERR_BAD_ARG;
+    for (i = 0; i < count; ++i)
+        if (bits == 32u && candidates[i] > UINT32_MAX) return XAIR_SYM_ERR_BAD_ARG;
+    status = xair_sym_const(state->context, 1, 1u, &other);
+    if (status != XAIR_SYM_OK) return status;
+    for (i = 0; i < count; ++i) {
+        xair_sym_expr_id candidate = XAIR_SYM_INVALID_ID;
+        xair_sym_expr_id equal = XAIR_SYM_INVALID_ID;
+        xair_sym_expr_id unequal = XAIR_SYM_INVALID_ID;
+        xair_sym_expr_id next = XAIR_SYM_INVALID_ID;
+        status = xair_sym_const(state->context, bits, candidates[i], &candidate);
+        if (status == XAIR_SYM_OK)
+            status = xair_sym_binary(state->context, XAIR_OP_EQ, 1,
+                target, candidate, &equal);
+        if (status == XAIR_SYM_OK)
+            status = xair_sym_check_full(state, equal, &out_candidates[i],
+                NULL, 0, NULL, NULL);
+        if (status == XAIR_SYM_OK)
+            status = xair_sym_binary(state->context, XAIR_OP_NE, 1,
+                target, candidate, &unequal);
+        if (status == XAIR_SYM_OK)
+            status = xair_sym_binary(state->context, XAIR_OP_AND, 1,
+                other, unequal, &next);
+        if (status != XAIR_SYM_OK) return status;
+        other = next;
+    }
+    return xair_sym_check_full(state, other, out_other, NULL, 0, NULL, NULL);
+}

@@ -7,6 +7,7 @@ typedef struct {
   unsigned long long external;
   unsigned long long unknown;
   unsigned long long with_candidates;
+  unsigned long long partial;
   unsigned long long truncated;
 } indirect_counts;
 
@@ -28,20 +29,24 @@ static void count_transfer(indirect_counts *counts,
   /* Truncation describes evidence quality and overlaps the categories. */
   if (is_truncated(resolution))
     ++counts->truncated;
+  if (resolution != NULL &&
+      (resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0)
+    ++counts->partial;
 }
 
 static void print_indirect_counts(const char *name, const indirect_counts *counts,
                                   int json) {
   if (json) {
     printf("    \"%s\": {\"external\": %llu, \"unknown\": %llu, "
-           "\"with_candidates\": %llu, \"truncated\": %llu}",
+           "\"with_candidates\": %llu, \"partial\": %llu, \"truncated\": %llu}",
            name, counts->external, counts->unknown, counts->with_candidates,
-           counts->truncated);
+           counts->partial, counts->truncated);
   } else {
     printf("cfg.indirect_coverage.%s.external=%llu\n", name, counts->external);
     printf("cfg.indirect_coverage.%s.unknown=%llu\n", name, counts->unknown);
     printf("cfg.indirect_coverage.%s.with_candidates=%llu\n", name,
            counts->with_candidates);
+    printf("cfg.indirect_coverage.%s.partial=%llu\n", name, counts->partial);
     printf("cfg.indirect_coverage.%s.truncated=%llu\n", name, counts->truncated);
   }
 }

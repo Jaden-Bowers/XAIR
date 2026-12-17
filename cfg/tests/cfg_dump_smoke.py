@@ -17,12 +17,13 @@ def check_coverage(report):
         else:
             counts["unknown"] += 1
         counts["truncated"] += int(resolution["truncated"])
+        counts["partial"] += int(resolution["open_target_set"])
 
     calls, jumps = groups["indirect_call"], groups["indirect_jump"]
     total = calls + jumps
     for group, expected in (("calls", calls), ("jumps", jumps), ("total", total)):
         actual = report["indirect_coverage"][group]
-        for key in ("external", "unknown", "with_candidates", "truncated"):
+        for key in ("external", "unknown", "with_candidates", "partial", "truncated"):
             if actual[key] != expected[key]:
                 raise AssertionError(f"{group}.{key} counted {actual[key]}, expected {expected[key]}")
 
@@ -31,7 +32,7 @@ def check_coverage(report):
         raise AssertionError("inconsistent indirect resolution count")
     if report["resolved_indirects"] != total["with_candidates"] + total["external"]:
         raise AssertionError("resolved count must include identified imports")
-    if report["completeness"]["unresolved_indirects"] != total["unknown"] + total["external"]:
+    if report["completeness"]["unresolved_indirects"] != total["unknown"] + total["external"] + total["partial"]:
         raise AssertionError("strict completeness must retain all sites lacking candidates")
 
 

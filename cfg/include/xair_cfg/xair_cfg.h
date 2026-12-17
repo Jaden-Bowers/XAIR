@@ -183,6 +183,8 @@ typedef enum {
 #define XAIR_INDIRECT_RESOLUTION_INVALID_READ 4u
 #define XAIR_INDIRECT_RESOLUTION_HAS_DEFAULT 8u
 #define XAIR_INDIRECT_RESOLUTION_HAS_RELOCATION 16u
+/* Candidate addresses are known possibilities, but other targets may exist. */
+#define XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET 32u
 
 typedef struct {
   xair_va start;

@@ -356,7 +356,11 @@ static void print_json_cfg(const xair_binary_view *binary,
     for (j = 0; j < candidate_count; ++j) {
       printf("%s%llu", j == 0 ? "" : ", ", (unsigned long long)candidates[j]);
     }
-    printf("], \"truncated\": %s}%s\n", is_truncated(resolution) ? "true" : "false",
+    printf("], \"truncated\": %s, \"open_target_set\": %s}%s\n",
+           is_truncated(resolution) ? "true" : "false",
+           resolution != NULL &&
+                   (resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0
+               ? "true" : "false",
            i + 1u == xair_cfg_indirect_count(cfg) ? "" : ",");
   }
   printf("  ],\n");

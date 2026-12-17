@@ -1681,6 +1681,7 @@ static void test_indirect_call_keeps_two_branch_targets(void) {
   xair_binary_view view;
   xair_cfg_stats stats;
   xair_cfg *cfg;
+  xair_error error;
   xair_cfg_node_id call_block;
   const xair_indirect_resolution *resolution;
   const uint64_t *candidates;
@@ -1713,6 +1714,14 @@ static void test_indirect_call_keeps_two_branch_targets(void) {
                       XAIR_EDGE_CALL) != NULL);
   assert(find_edge_to(cfg, call_block, xair_cfg_find_node_start(cfg, 0x8070),
                       XAIR_EDGE_CALL) != NULL);
+  cfg->indirects[0].flags |= XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET;
+  cfg->indirects[0].abstract_target.kind = XAIR_ABS_TOP;
+  cfg->indirects[0].abstract_target.lo = 0;
+  cfg->indirects[0].abstract_target.hi = UINT64_MAX;
+  cfg->indirects[0].abstract_target.stride = 1;
+  ++cfg->completeness.unresolved_indirects;
+  cfg->completeness.complete = 0;
+  require_ok(xair_cfg_verify(cfg, &error));
   xair_cfg_destroy(cfg);
 }
 

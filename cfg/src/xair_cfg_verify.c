@@ -451,7 +451,8 @@ xair_status xair_cfg_verify(const xair_cfg *cfg, xair_error *error) {
            XAIR_INDIRECT_RESOLUTION_BUDGET_LIMITED |
            XAIR_INDIRECT_RESOLUTION_INVALID_READ |
            XAIR_INDIRECT_RESOLUTION_HAS_DEFAULT |
-           XAIR_INDIRECT_RESOLUTION_HAS_RELOCATION)) != 0 ||
+           XAIR_INDIRECT_RESOLUTION_HAS_RELOCATION |
+           XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET)) != 0 ||
         (resolution->entry_width != 0 && resolution->entry_width != 1 &&
          resolution->entry_width != 2 && resolution->entry_width != 4 &&
          resolution->entry_width != 8) ||
@@ -474,6 +475,14 @@ xair_status xair_cfg_verify(const xair_cfg *cfg, xair_error *error) {
                          "CFG indirect candidate range is invalid");
       return XAIR_ERR_VERIFY;
     }
+    if ((resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0 &&
+        (resolution->candidate_count == 0 ||
+         resolution->abstract_target.kind != XAIR_ABS_TOP)) {
+      xair_cfg_set_error(error, XAIR_ERR_VERIFY, (xair_block_id)edge->src,
+                         XAIR_INVALID_ID,
+                         "open indirect target set must retain candidates and top target");
+      return XAIR_ERR_VERIFY;
+    }
     if (resolution->target_expr != edge->target_expr ||
         (has_module &&
          ((resolution->target_expr != XAIR_INVALID_ID &&
@@ -492,7 +501,8 @@ xair_status xair_cfg_verify(const xair_cfg *cfg, xair_error *error) {
                          "CFG indirect IR linkage is invalid");
       return XAIR_ERR_VERIFY;
     }
-    if (resolution->candidate_count == 0)
+    if (resolution->candidate_count == 0 ||
+        (resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0)
       ++unresolved_indirects;
   }
   for (i = 0; i < cfg->call_site_count; ++i) {

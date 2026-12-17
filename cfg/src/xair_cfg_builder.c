@@ -1853,7 +1853,8 @@ static xair_status pack_cfg(xair_cfg_builder *builder, xair_cfg **out_cfg,
       ++cfg->completeness.functions_partial;
   }
   for (i = 0; i < cfg->indirect_count; ++i)
-    if (cfg->indirects[i].candidate_count == 0) {
+    if (cfg->indirects[i].candidate_count == 0 ||
+        (cfg->indirects[i].flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0) {
       ++cfg->completeness.unresolved_indirects;
       cfg->completeness.complete = 0;
     }

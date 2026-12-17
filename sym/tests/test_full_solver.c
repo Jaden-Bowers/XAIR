@@ -257,6 +257,30 @@ static void test_finite_oracle(void) {
     teardown(&f);
 }
 
+static void test_indirect_target_set_with_unknown_remainder(void) {
+    fixture f;
+    xair_sym_expr_id choice, first, second, target;
+    xair_sym_sat results[3], other;
+    uint64_t candidates[3] = {UINT64_C(0x140001000),
+                              UINT64_C(0x140002000),
+                              UINT64_C(0x140003000)};
+    setup(&f);
+    assert(xair_sym_symbol(f.ctx, 1, "target_choice", &choice) == XAIR_SYM_OK);
+    assert(xair_sym_const(f.ctx, 64, candidates[0], &first) == XAIR_SYM_OK);
+    assert(xair_sym_const(f.ctx, 64, candidates[1], &second) == XAIR_SYM_OK);
+    assert(xair_sym_select(f.ctx, choice, first, second, &target) == XAIR_SYM_OK);
+    assert(xair_sym_check_target_set(f.state, target, candidates, 3,
+        results, &other) == XAIR_SYM_OK);
+    assert(results[0] == XAIR_SYM_SAT && results[1] == XAIR_SYM_SAT &&
+        results[2] == XAIR_SYM_UNSAT && other == XAIR_SYM_UNSAT);
+    assert(xair_sym_check_target_set(f.state, target, candidates, 1,
+        results, &other) == XAIR_SYM_OK);
+    assert(results[0] == XAIR_SYM_SAT && other == XAIR_SYM_SAT);
+    assert(xair_sym_check_target_set(f.state, target, NULL, 0,
+        NULL, &other) == XAIR_SYM_OK && other == XAIR_SYM_SAT);
+    teardown(&f);
+}
+
 int main(void) {
     test_finite_oracle();
     test_independent_contradiction();
@@ -266,5 +290,6 @@ int main(void) {
     test_argument_errors();
     test_partial_model_discarded();
     test_limits_and_cancellation();
+    test_indirect_target_set_with_unknown_remainder();
     return 0;
 }

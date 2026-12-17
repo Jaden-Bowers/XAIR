@@ -185,6 +185,14 @@ static void test_dispatch_state_handoff(void) {
             driver.driver_object, 0x0eu, &target) == XAIR_SYM_ERR_UNSUPPORTED);
         assert(xair_sym_wdm_dispatch_target_expr(initial, driver_options.layout,
             driver.driver_object, 0x0eu, &target_expr) == XAIR_SYM_OK);
+        {
+            uint64_t possible[2] = {UINT64_C(0x140001000), UINT64_C(0x140002000)};
+            xair_sym_sat feasible[2], other;
+            assert(xair_sym_check_target_set(initial, target_expr, possible, 2,
+                feasible, &other) == XAIR_SYM_OK);
+            assert(feasible[0] == XAIR_SYM_SAT && feasible[1] == XAIR_SYM_SAT &&
+                other == XAIR_SYM_UNSAT);
+        }
         assert(xair_sym_binary(context, XAIR_OP_EQ, 1, target_expr,
             pointer_a, &equals) == XAIR_SYM_OK);
         assert(xair_sym_check_full(initial, equals, &sat, NULL, 0,
