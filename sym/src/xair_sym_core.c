@@ -419,6 +419,32 @@ xair_sym_status xair_sym_unary(xair_sym_context *context, xair_opcode opcode, ui
     if (context == NULL || out_expr == NULL || src >= context->expression_count ||
         !unary_shape_valid(context, opcode, bits, src, immediate)) return XAIR_SYM_ERR_BAD_ARG;
     if (context->expressions[src]->kind == XAIR_SYM_EXPR_CONST &&
+        context->expressions[src]->bits <= 64 && bits > 64 &&
+        (opcode == XAIR_OP_ZEXT || opcode == XAIR_OP_SEXT)) {
+        uint16_t source_bits = context->expressions[src]->bits;
+        uint64_t lo = context->expressions[src]->immediate;
+        uint64_t hi = 0;
+        if (opcode == XAIR_OP_SEXT && (lo & (UINT64_C(1) << (source_bits - 1u))) != 0) {
+            lo |= ~mask_bits(source_bits);
+            hi = mask_bits((uint16_t)(bits - 64u));
+        }
+        return xair_sym_const_wide(context, bits, lo, hi, out_expr);
+    }
+    if (context->expressions[src]->kind == XAIR_SYM_EXPR_CONST &&
+        context->expressions[src]->bits > 64 && bits <= 64 &&
+        opcode == XAIR_OP_EXTRACT) {
+        uint64_t lo = context->expressions[src]->immediate;
+        uint64_t hi = context->expressions[src]->immediate_hi;
+        uint64_t value = immediate >= 64 ? hi >> (immediate - 64u) :
+            (immediate == 0 ? lo : (lo >> immediate) | (hi << (64u - immediate)));
+        return xair_sym_const(context, bits, value & mask_bits(bits), out_expr);
+    }
+    if (context->expressions[src]->kind == XAIR_SYM_EXPR_CONST &&
+        context->expressions[src]->bits > 64 && bits <= 64 &&
+        opcode == XAIR_OP_TRUNC)
+        return xair_sym_const(context, bits,
+            context->expressions[src]->immediate & mask_bits(bits), out_expr);
+    if (context->expressions[src]->kind == XAIR_SYM_EXPR_CONST &&
         context->expressions[src]->bits <= 64 && bits <= 64) {
         uint64_t value = context->expressions[src]->immediate;
         if (opcode == XAIR_OP_TRUNC || opcode == XAIR_OP_ZEXT || opcode == XAIR_OP_INT_TO_ADDR ||
@@ -447,9 +473,18 @@ xair_sym_status xair_sym_binary(xair_sym_context *context, xair_opcode opcode, u
         opcode == XAIR_OP_XOR || opcode == XAIR_OP_EQ || opcode == XAIR_OP_NE) && lhs > rhs) {
         xair_sym_expr_id temporary = lhs; lhs = rhs; rhs = temporary;
     }
+    if (opcode == XAIR_OP_MUL || opcode == XAIR_OP_AND) {
+        const xair_sym_expr *left = context->expressions[lhs];
+        const xair_sym_expr *right = context->expressions[rhs];
+        if ((left->kind == XAIR_SYM_EXPR_CONST && left->immediate == 0 && left->immediate_hi == 0) ||
+            (right->kind == XAIR_SYM_EXPR_CONST && right->immediate == 0 && right->immediate_hi == 0))
+            return xair_sym_const_wide(context, bits, 0, 0, out_expr);
+    }
     if (context->expressions[rhs]->kind == XAIR_SYM_EXPR_CONST &&
         context->expressions[rhs]->immediate == 0 && context->expressions[rhs]->immediate_hi == 0) {
-        if (opcode == XAIR_OP_ADD || opcode == XAIR_OP_SUB || opcode == XAIR_OP_OR || opcode == XAIR_OP_XOR ||
+        if (opcode == XAIR_OP_ADD || opcode == XAIR_OP_SUB ||
+            opcode == XAIR_OP_ADDR_ADD || opcode == XAIR_OP_ADDR_SUB ||
+            opcode == XAIR_OP_OR || opcode == XAIR_OP_XOR ||
             opcode == XAIR_OP_SHL || opcode == XAIR_OP_LSHR || opcode == XAIR_OP_ASHR ||
             opcode == XAIR_OP_ROL || opcode == XAIR_OP_ROR) {
             *out_expr = lhs;
@@ -462,8 +497,13 @@ xair_sym_status xair_sym_binary(xair_sym_context *context, xair_opcode opcode, u
         uint64_t right = context->expressions[rhs]->immediate;
         uint64_t value;
         switch (opcode) {
+        case XAIR_OP_CONCAT:
+            value = (left << context->expressions[rhs]->bits) | right;
+            break;
         case XAIR_OP_ADD: value = left + right; break;
         case XAIR_OP_SUB: value = left - right; break;
+        case XAIR_OP_ADDR_ADD: value = left + right; break;
+        case XAIR_OP_ADDR_SUB: value = left - right; break;
         case XAIR_OP_MUL: value = left * right; break;
         case XAIR_OP_AND: value = left & right; break;
         case XAIR_OP_OR: value = left | right; break;

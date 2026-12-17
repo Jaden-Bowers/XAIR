@@ -717,7 +717,7 @@ static void test_builtin_environment_calls(void) {
     require_sym(xair_sym_explore_detailed(state, &options, count_terminal,
         &terminals, &result, &diagnostic));
     assert(terminals == 1 && result.completion_reason == XAIR_SYM_INCOMPLETE &&
-        result.unresolved_operations == 2);
+        result.unresolved_operations == 4);
     xair_sym_state_destroy(state); xair_sym_context_destroy(context);
     xair_module_destroy(module);
 }

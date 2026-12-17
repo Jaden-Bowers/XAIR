@@ -43,6 +43,7 @@ add_library(xair_sym STATIC
     src/xair_sym_taint.c
     src/xair_sym_concolic.c
     src/xair_sym_environment.c
+    src/xair_sym_wdm.c
     src/xair_sym_program.c
     src/xair_sym_snapshot.c
     src/xair_sym_parallel.c
@@ -81,6 +82,11 @@ target_link_libraries(xair_sym_full_tests PRIVATE xair_sym)
 xair_apply_warnings(xair_sym_full_tests)
 xair_keep_asserts(xair_sym_full_tests)
 add_test(NAME xair_sym_full_tests COMMAND xair_sym_full_tests)
+add_executable(xair_sym_wdm_tests tests/test_wdm.c)
+target_link_libraries(xair_sym_wdm_tests PRIVATE xair_sym)
+xair_apply_warnings(xair_sym_wdm_tests)
+xair_keep_asserts(xair_sym_wdm_tests)
+add_test(NAME xair_sym_wdm_tests COMMAND xair_sym_wdm_tests)
 add_executable(xair_sym_snapshot_fresh_tests tests/test_snapshot_fresh.c)
 target_link_libraries(xair_sym_snapshot_fresh_tests PRIVATE xair_sym)
 xair_apply_warnings(xair_sym_snapshot_fresh_tests)

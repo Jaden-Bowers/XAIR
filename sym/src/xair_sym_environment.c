@@ -328,12 +328,22 @@ static xair_sym_status environment_call_model(xair_sym_state *state, xair_op_id 
                         rollback_memory_transaction(state, saved_memory, saved_heap_next,
                             saved_object_bytes, saved_parallel_reserved, &saved_stats); return status;
                     }
-                    xair_sym_memory_release(saved_memory); return XAIR_SYM_OK;
+                    xair_sym_memory_release(saved_memory);
+                    /* realloc(ptr, 0) has implementation-defined outcomes. */
+                    xair_sym_model_call_mark_incomplete(state, 0);
+                    return XAIR_SYM_OK;
                 }
                 requested = args[1];
                 size = (size_t)requested;
-                if (size > SIZE_MAX - 15u) return XAIR_SYM_ERR_RESOURCE_LIMIT;
+                if (size > SIZE_MAX - 15u) {
+                    xair_sym_memory_release(saved_memory);
+                    return XAIR_SYM_ERR_RESOURCE_LIMIT;
+                }
                 aligned = (uint64_t)((size + 15u) & ~(size_t)15u);
+                if (state->heap_next > UINT64_MAX - aligned) {
+                    xair_sym_memory_release(saved_memory);
+                    return XAIR_SYM_ERR_RESOURCE_LIMIT;
+                }
                 copy_size = old_object->size < size ? old_object->size : size;
                 result_value = state->heap_next;
                 status = xair_sym_object_add(state, result_value, size, 3u, &object);
@@ -346,7 +356,10 @@ static xair_sym_status environment_call_model(xair_sym_state *state, xair_op_id 
                     rollback_memory_transaction(state, saved_memory, saved_heap_next,
                         saved_object_bytes, saved_parallel_reserved, &saved_stats); return status;
                 }
-                xair_sym_memory_release(saved_memory); return XAIR_SYM_OK;
+                xair_sym_memory_release(saved_memory);
+                /* The failed reallocation path retains the old object. */
+                xair_sym_model_call_mark_incomplete(state, 0);
+                return XAIR_SYM_OK;
             }
         }
         if (call_name != NULL && strcmp(call_name, "calloc") == 0) {
@@ -362,6 +375,7 @@ static xair_sym_status environment_call_model(xair_sym_state *state, xair_op_id 
         if (size > SIZE_MAX - 15u) return XAIR_SYM_ERR_RESOURCE_LIMIT;
         aligned = (uint64_t)((size + 15u) & ~(size_t)15u);
         result_value = state->heap_next;
+        if (result_value > UINT64_MAX - aligned) return XAIR_SYM_ERR_RESOURCE_LIMIT;
         status = xair_sym_memory_map_lazy(state, result_value, size, 3u, NULL, 0,
             zero_initialize, &object);
         if (status == XAIR_SYM_OK) state->heap_next += aligned;
@@ -490,6 +504,9 @@ static xair_sym_status environment_call_model(xair_sym_state *state, xair_op_id 
         break;
     }
     if (status != XAIR_SYM_OK) return status;
+    if (kind == XAIR_SYM_MODEL_ALLOC)
+        /* Built-in allocators currently materialize only a success branch. */
+        xair_sym_model_call_mark_incomplete(state, 0);
     return set_call_results(state, op, has_scalar_result, result_value);
 }
 
@@ -709,7 +726,8 @@ xair_sym_status xair_sym_process_create(
         (binary->format == XAIR_BINARY_FORMAT_PE ? XAIR_CC_WIN64 : XAIR_CC_SYSV_X64);
     environment->model_version = UINT64_C(0x00010000);
     environment->stack_base = options->stack_base; environment->stack_size = options->stack_size;
-    environment->heap_next = binary->arch == XAIR_ARCH_X86_32 ? UINT64_C(0x50000000) : UINT64_C(0x0000600000000000);
+    environment->heap_next = options->heap_base != 0 ? options->heap_base :
+        (binary->arch == XAIR_ARCH_X86_32 ? UINT64_C(0x50000000) : UINT64_C(0x0000600000000000));
     status = xair_sym_state_create(context, xair_cfg_module(cfg), node->ir_block, &state);
     if (status != XAIR_SYM_OK) goto fail;
     state->abi = environment->abi;

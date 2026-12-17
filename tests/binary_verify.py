@@ -39,6 +39,22 @@ with tempfile.TemporaryDirectory() as temp:
                         '--entry', '0x140001000', '--states', '256'],
                        capture_output=True, text=True, timeout=15)
     assert p.returncode == 0 and json.loads(p.stdout)['verdict'] == 'possible', p
+    p = subprocess.run([sys.argv[1], str(file), 'mem:0x140001000', 'eq', '184',
+                        '--at', '0x140001000'],
+                       capture_output=True, text=True, timeout=15)
+    result = json.loads(p.stdout)
+    assert p.returncode == 0 and result['verdict'] == 'possible', (p, result)
+    assert result['query_point'] == 'block_entry' and result['query_states'] == 1
+    p = subprocess.run([sys.argv[1], str(file), 'mem:0xffffa10000020040', 'eq', '1',
+                        '--entry', '0x140001000', '--at', '0x140001000',
+                        '--wdm-layout', 'x64-28000', '--wdm-ioctl', '0x222000',
+                        '--wdm-in', '4', '--wdm-out', '8'],
+                       capture_output=True, text=True, timeout=15)
+    result = json.loads(p.stdout)
+    assert p.returncode == 2 and result['verdict'] == 'unknown', (p, result)
+    assert result['request_model'] == 'wdm_x64_28000_conditional'
+    assert result['query_states'] == 1 and result['matching_states'] == 1
+    assert result['model_verdict'] == 'possible'
     file.write_bytes(fixture(b'\xff\xe0'))  # jmp rax has no known target
     p = subprocess.run([sys.argv[1], str(file), 'zero_extend', 'eq', '42'],
                        capture_output=True, text=True, timeout=15)

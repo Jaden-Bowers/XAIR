@@ -478,6 +478,7 @@ xair_sym_status xair_sym_memory_load_symbolic8(xair_sym_state *state, xair_sym_e
     xair_sym_expr_id result = XAIR_SYM_INVALID_ID, valid = XAIR_SYM_INVALID_ID;
     xair_sym_taint_id result_taint = XAIR_SYM_TAINT_NONE;
     size_t object_i, candidates = 0;
+    int skipped_uninitialized = 0;
     if (state == NULL || out_value == NULL || out_taint == NULL || address >= state->context->expression_count)
         return XAIR_SYM_ERR_BAD_ARG;
     *out_value = XAIR_SYM_INVALID_ID;
@@ -491,7 +492,8 @@ xair_sym_status xair_sym_memory_load_symbolic8(xair_sym_state *state, xair_sym_e
         for (offset = 0; offset < object->size; ++offset) {
             xair_sym_expr_id condition, value, selected = XAIR_SYM_INVALID_ID, combined = XAIR_SYM_INVALID_ID;
             xair_sym_status status = load_expr(state, object->base + offset, &value, 0);
-            if (status != XAIR_SYM_OK) continue;
+            if (status == XAIR_SYM_ERR_RANGE) { skipped_uninitialized = 1; continue; }
+            if (status != XAIR_SYM_OK) return status;
             status = address_condition(state, address, object->base + offset, &condition);
             if (status != XAIR_SYM_OK) return status;
             {
@@ -517,6 +519,10 @@ xair_sym_status xair_sym_memory_load_symbolic8(xair_sym_state *state, xair_sym_e
             }
         }
     }
+    if (skipped_uninitialized) {
+        state->completeness = XAIR_SYM_INCOMPLETE;
+        state->unresolved_operations++;
+    }
     if (result == XAIR_SYM_INVALID_ID) return XAIR_SYM_ERR_RANGE;
     {
         xair_sym_status status = xair_sym_state_assume(state, valid);
@@ -531,6 +537,7 @@ xair_sym_status xair_sym_memory_store_symbolic8(xair_sym_state *state, xair_sym_
     xair_sym_expr_id value, xair_sym_taint_id taint) {
     xair_sym_expr_id valid = XAIR_SYM_INVALID_ID;
     size_t object_i, candidates = 0;
+    int skipped_uninitialized = 0;
     xair_sym_status status;
     if (state == NULL || address >= state->context->expression_count || value >= state->context->expression_count ||
         state->context->expressions[value]->bits != 8 || taint > state->context->taint_count) return XAIR_SYM_ERR_BAD_ARG;
@@ -545,7 +552,8 @@ xair_sym_status xair_sym_memory_store_symbolic8(xair_sym_state *state, xair_sym_
         for (offset = 0; offset < object->size; ++offset) {
             xair_sym_expr_id condition, old, selected = XAIR_SYM_INVALID_ID, combined = XAIR_SYM_INVALID_ID;
             status = load_expr(state, object->base + offset, &old, 0);
-            if (status != XAIR_SYM_OK) continue;
+            if (status == XAIR_SYM_ERR_RANGE) { skipped_uninitialized = 1; continue; }
+            if (status != XAIR_SYM_OK) return status;
             status = address_condition(state, address, object->base + offset, &condition);
             if (status == XAIR_SYM_OK) status = xair_sym_select(state->context, condition, value, old, &selected);
             if (status == XAIR_SYM_OK) status = store_expr(state, object->base + offset, selected, 1);
@@ -579,6 +587,10 @@ xair_sym_status xair_sym_memory_store_symbolic8(xair_sym_state *state, xair_sym_
                 valid = combined;
             }
         }
+    }
+    if (skipped_uninitialized) {
+        state->completeness = XAIR_SYM_INCOMPLETE;
+        state->unresolved_operations++;
     }
     if (valid == XAIR_SYM_INVALID_ID) return XAIR_SYM_ERR_RANGE;
     return xair_sym_state_assume(state, valid);

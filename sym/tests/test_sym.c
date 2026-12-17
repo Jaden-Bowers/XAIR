@@ -19,6 +19,8 @@ static void test_expression_interning_and_z3_model(void) {
     xair_exec_state *concrete_state = NULL; xair_exec_result concrete_result;
     xair_block_id block; xair_value_id value, one_value, sum_value; xair_sym_expr_id x, one, sum0, sum1, answer, condition;
     xair_sym_sat sat; uint64_t model; xair_sym_stats stats;
+    xair_sym_expr_id high_byte, low_byte, joined;
+    xair_sym_expr_view joined_view;
     require_xair(xair_module_create(&module)); require_xair(xair_block_create(module, "entry", &block));
     require_xair(xair_block_add_param(module, block, xair_type_i(8), "value", &value));
     require_xair(xair_build_const_u64(module, block, xair_type_i(8), 1, "one", &one_value));
@@ -28,6 +30,47 @@ static void test_expression_interning_and_z3_model(void) {
     require_sym(xair_sym_symbol(context, 8, "x", &x)); require_sym(xair_sym_const(context, 8, 1, &one));
     require_sym(xair_sym_binary(context, XAIR_OP_ADD, 8, x, one, &sum0));
     require_sym(xair_sym_binary(context, XAIR_OP_ADD, 8, x, one, &sum1)); assert(sum0 == sum1);
+    require_sym(xair_sym_const(context, 8, 0xff, &high_byte));
+    require_sym(xair_sym_const(context, 8, 0x80, &low_byte));
+    require_sym(xair_sym_binary(context, XAIR_OP_CONCAT, 16, high_byte, low_byte, &joined));
+    require_sym(xair_sym_expr_get(context, joined, &joined_view));
+    assert(joined_view.kind == XAIR_SYM_EXPR_CONST && joined_view.immediate == 0xff80);
+    {
+        xair_sym_expr_id base, delta, address;
+        require_sym(xair_sym_const(context, 64, UINT64_C(0xffffa10000020000), &base));
+        require_sym(xair_sym_const(context, 64, 0xb8, &delta));
+        require_sym(xair_sym_binary(context, XAIR_OP_ADDR_ADD, 64, base, delta, &address));
+        require_sym(xair_sym_expr_get(context, address, &joined_view));
+        assert(joined_view.kind == XAIR_SYM_EXPR_CONST &&
+            joined_view.immediate == UINT64_C(0xffffa100000200b8));
+        require_sym(xair_sym_binary(context, XAIR_OP_ADDR_SUB, 64, address, delta, &address));
+        require_sym(xair_sym_expr_get(context, address, &joined_view));
+        assert(joined_view.kind == XAIR_SYM_EXPR_CONST &&
+            joined_view.immediate == UINT64_C(0xffffa10000020000));
+    }
+    {
+        xair_sym_expr_id wide, zero, product, low;
+        require_sym(xair_sym_symbol(context, 128, "wide_mul", &wide));
+        require_sym(xair_sym_const_wide(context, 128, 0, 0, &zero));
+        require_sym(xair_sym_binary(context, XAIR_OP_MUL, 128, wide, zero, &product));
+        require_sym(xair_sym_expr_get(context, product, &joined_view));
+        assert(joined_view.kind == XAIR_SYM_EXPR_CONST &&
+            joined_view.immediate == 0 && joined_view.immediate_hi == 0);
+        require_sym(xair_sym_unary(context, XAIR_OP_EXTRACT, 64, product, 0, &low));
+        require_sym(xair_sym_expr_get(context, low, &joined_view));
+        assert(joined_view.kind == XAIR_SYM_EXPR_CONST && joined_view.immediate == 0);
+        require_sym(xair_sym_const(context, 64, 0, &zero));
+        require_sym(xair_sym_unary(context, XAIR_OP_SEXT, 128, zero, 0, &wide));
+        require_sym(xair_sym_expr_get(context, wide, &joined_view));
+        assert(joined_view.kind == XAIR_SYM_EXPR_CONST &&
+            joined_view.immediate == 0 && joined_view.immediate_hi == 0);
+        require_sym(xair_sym_const(context, 8, 0x80, &zero));
+        require_sym(xair_sym_unary(context, XAIR_OP_SEXT, 128, zero, 0, &wide));
+        require_sym(xair_sym_expr_get(context, wide, &joined_view));
+        assert(joined_view.kind == XAIR_SYM_EXPR_CONST &&
+            joined_view.immediate == UINT64_MAX - 0x7f &&
+            joined_view.immediate_hi == UINT64_MAX);
+    }
     require_sym(xair_sym_const(context, 8, 42, &answer)); require_sym(xair_sym_binary(context, XAIR_OP_EQ, 1, sum0, answer, &condition));
     require_sym(xair_sym_state_assume(state, condition)); require_sym(xair_sym_check(state, XAIR_SYM_INVALID_ID, &sat)); assert(sat == XAIR_SYM_SAT);
     require_sym(xair_sym_model_u64(state, x, &model)); assert(model == 41);
@@ -63,7 +106,11 @@ static xair_sym_status check_memory_terminal(xair_sym_state *state, void *user) 
 
 static void test_symbolic_address_resolves_inside_object(void) {
     xair_module *module = NULL; xair_sym_context *context = NULL; xair_sym_state *state = NULL;
+    xair_sym_state *bounded = NULL;
     xair_block_id block; xair_value_id memory, address_value, loaded; xair_sym_expr_id address, a, b;
+    xair_sym_expr_id exact_address, condition;
+    xair_sym_explore_options options;
+    xair_sym_explore_result result;
     xair_sym_object_id object; memory_terminal terminal;
     require_xair(xair_module_create(&module)); require_xair(xair_block_create(module, "entry", &block));
     require_xair(xair_block_add_param(module, block, xair_type_mem(0, 64), "memory", &memory));
@@ -77,7 +124,20 @@ static void test_symbolic_address_resolves_inside_object(void) {
     require_sym(xair_sym_object_add(state, 0x2000, 2, 3, &object));
     require_sym(xair_sym_memory_store8(state, 0x2000, a)); require_sym(xair_sym_memory_store8(state, 0x2001, b));
     terminal.loaded = loaded; terminal.address = address; terminal.count = 0;
-    require_sym(xair_sym_explore(state, 4, 4, check_memory_terminal, &terminal)); assert(terminal.count == 1);
+    require_sym(xair_sym_state_clone(state, &bounded));
+    require_sym(xair_sym_const(context, 64, 0x2000, &exact_address));
+    require_sym(xair_sym_binary(context, XAIR_OP_EQ, 1, address, exact_address, &condition));
+    require_sym(xair_sym_state_assume(bounded, condition));
+    xair_sym_explore_options_init(&options);
+    options.max_states = 4; options.max_block_steps = 4;
+    require_sym(xair_sym_explore_detailed(bounded, &options,
+        check_memory_terminal, &terminal, &result, NULL));
+    assert(terminal.count == 1 && result.completion_reason == XAIR_SYM_COMPLETED);
+    xair_sym_state_destroy(bounded);
+    terminal.count = 0;
+    require_sym(xair_sym_explore(state, 4, 4, check_memory_terminal, &terminal));
+    assert(terminal.count == 1);
+    assert(state->completeness == XAIR_SYM_INCOMPLETE && state->unresolved_operations != 0);
     xair_sym_state_destroy(state); xair_sym_context_destroy(context); xair_module_destroy(module);
 }
 
@@ -561,7 +621,9 @@ static void test_process_environment_and_models(void) {
     xair_sym_explore_options_init(&explore_options); explore_options.max_states = 4; explore_options.max_block_steps = 4;
     require_sym(xair_sym_explore_detailed(loaded_state, &explore_options, check_restored_calloc_model,
         &calloc_terminal, &explore_result, &diagnostic));
-    assert(calloc_terminal.calls == 1 && explore_result.completion_reason == XAIR_SYM_COMPLETED);
+    assert(calloc_terminal.calls == 1 &&
+        explore_result.completion_reason == XAIR_SYM_INCOMPLETE &&
+        explore_result.unresolved_operations == 1);
     xair_sym_state_destroy(loaded_state); xair_sym_snapshot_destroy(loaded_snapshot);
     xair_sym_context_destroy(fresh_context); xair_module_destroy(call_module);
 }

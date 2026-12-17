@@ -7,6 +7,9 @@
 #include <string.h>
 
 void xair_sym_test_state_destroy(xair_sym_state *state);
+static xair_sym_status xair_sym_test_check(xair_sym_state *state,
+    xair_sym_expr_id condition, xair_sym_sat *out_sat);
+static int force_unknown_solver;
 
 /* Compile a private copy so the scheduler's defensive predicates can be
  * driven deterministically without changing the public API. */
@@ -23,6 +26,7 @@ void xair_sym_test_state_destroy(xair_sym_state *state);
 #define xair_sym_explore_with_options xair_sym_test_explore_with_options
 #define xair_sym_explore_detailed xair_sym_test_explore_detailed
 #define xair_sym_explore xair_sym_test_explore
+#define xair_sym_check xair_sym_test_check
 #include "../src/xair_sym_exec.c"
 #undef xair_sym_state_create
 #undef xair_sym_state_clone
@@ -37,6 +41,16 @@ void xair_sym_test_state_destroy(xair_sym_state *state);
 #undef xair_sym_explore_with_options
 #undef xair_sym_explore_detailed
 #undef xair_sym_explore
+#undef xair_sym_check
+
+static xair_sym_status xair_sym_test_check(xair_sym_state *state,
+    xair_sym_expr_id condition, xair_sym_sat *out_sat) {
+    if (force_unknown_solver) {
+        *out_sat = XAIR_SYM_UNKNOWN;
+        return XAIR_SYM_OK;
+    }
+    return xair_sym_check(state, condition, out_sat);
+}
 
 static void require_xair(xair_status status) { assert(status == XAIR_OK); }
 static void require_sym(xair_sym_status status) { assert(status == XAIR_SYM_OK); }
@@ -305,6 +319,51 @@ static void test_seen_state(fixture *f) {
     destroy_seen_states(f->context, seen, count, capacity);
 }
 
+static xair_sym_status count_reached(xair_sym_state *state, void *user) {
+    size_t *count = (size_t *)user;
+    assert(state != NULL);
+    ++*count;
+    return XAIR_SYM_OK;
+}
+
+static void test_unknown_branch_kept(void) {
+    xair_module *module = NULL;
+    xair_block_id entry, yes, no;
+    xair_value_id condition;
+    xair_sym_context *context = NULL;
+    xair_sym_state *state = NULL;
+    xair_sym_expr_id symbol;
+    xair_sym_explore_options options;
+    xair_sym_explore_result result;
+    size_t visits = 0, terminals = 0;
+    require_xair(xair_module_create(&module));
+    require_xair(xair_block_create(module, "entry", &entry));
+    require_xair(xair_block_create(module, "yes", &yes));
+    require_xair(xair_block_create(module, "no", &no));
+    require_xair(xair_block_add_param(module, entry, xair_type_i(1), "condition", &condition));
+    require_xair(xair_set_cbranch(module, entry, condition, yes, NULL, 0, no, NULL, 0));
+    require_xair(xair_set_return(module, yes, NULL, 0));
+    require_xair(xair_set_return(module, no, NULL, 0));
+    require_xair(xair_module_freeze(module));
+    require_sym(xair_sym_context_create(&context));
+    require_sym(xair_sym_state_create(context, module, entry, &state));
+    require_sym(xair_sym_symbol(context, 1, "branch", &symbol));
+    require_sym(xair_sym_state_set_value(state, condition, symbol));
+    xair_sym_test_explore_options_init(&options);
+    options.visit_block = count_reached;
+    options.visit_user = &visits;
+    force_unknown_solver = 1;
+    require_sym(xair_sym_test_explore_detailed(state, &options,
+        count_reached, &terminals, &result, NULL));
+    force_unknown_solver = 0;
+    assert(visits == 3 && terminals == 2);
+    assert(result.completion_reason == XAIR_SYM_INCOMPLETE);
+    assert(result.unresolved_operations != 0);
+    xair_sym_state_destroy(state);
+    xair_sym_context_destroy(context);
+    xair_module_destroy(module);
+}
+
 int main(void) {
     fixture f;
     fixture_init(&f);
@@ -314,5 +373,6 @@ int main(void) {
     test_exact_equality(&f);
     test_seen_state(&f);
     fixture_destroy(&f);
+    test_unknown_branch_kept();
     return 0;
 }

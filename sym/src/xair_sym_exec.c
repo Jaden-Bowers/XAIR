@@ -236,6 +236,29 @@ static int symbolic_memory_domain_exceeds_budget(const xair_sym_state *state,
     return 0;
 }
 
+static xair_sym_status note_possible_invalid_access(xair_sym_state *state,
+    xair_sym_expr_id address, size_t bytes, uint32_t permission) {
+    size_t i;
+    for (i = 0; i < bytes; ++i) {
+        xair_sym_expr_id byte_address;
+        xair_sym_sat invalid = XAIR_SYM_UNKNOWN;
+        xair_sym_status status = offset_symbolic_address(state, address, i, &byte_address);
+        if (status != XAIR_SYM_OK) return status;
+        status = xair_sym_check_invalid_access8(state, byte_address, permission, &invalid);
+        if (status != XAIR_SYM_OK && status != XAIR_SYM_ERR_SOLVER &&
+            status != XAIR_SYM_ERR_SOLVER_TIMEOUT &&
+            status != XAIR_SYM_ERR_SOLVER_UNKNOWN) return status;
+        if (status != XAIR_SYM_OK || invalid != XAIR_SYM_UNSAT) {
+            /* The continuation assumes a valid access. A faulting path may
+             * also exist, so the continuation cannot justify a full verdict. */
+            state->completeness = XAIR_SYM_INCOMPLETE;
+            state->unresolved_operations++;
+            return XAIR_SYM_OK;
+        }
+    }
+    return XAIR_SYM_OK;
+}
+
 static xair_sym_status unresolved_memory_load(xair_sym_state *state,
     xair_op_id op_id, xair_value_id destination, uint16_t bits) {
     xair_sym_expr_id external;
@@ -288,6 +311,10 @@ static xair_sym_status execute_memory(xair_sym_state *state, xair_op_id op_id,
             if (status != XAIR_SYM_OK) return status;
         } else if (symbolic_memory_domain_exceeds_budget(state, 1u)) {
             return unresolved_memory_load(state, op_id, op->dst, out_type.bits);
+        }
+        if (!address_is_concrete) {
+            status = note_possible_invalid_access(state, address_expr, bytes, 1u);
+            if (status != XAIR_SYM_OK) return status;
         }
         for (i = 0; i < bytes; ++i) {
             xair_sym_expr_id byte = XAIR_SYM_INVALID_ID;
@@ -351,6 +378,10 @@ static xair_sym_status execute_memory(xair_sym_state *state, xair_op_id op_id,
             state->defined[op->dst] = 1;
             state->values[op->dst] = XAIR_SYM_INVALID_ID;
             return xair_sym_state_set_taint(state, op->dst, data_taint);
+        }
+        if (!address_is_concrete) {
+            status = note_possible_invalid_access(state, address_expr, bytes, 2u);
+            if (status != XAIR_SYM_OK) return status;
         }
         for (i = 0; i < bytes; ++i) {
             uint64_t bit_offset = endian == XAIR_ENDIAN_LE ? i * 8u : (bytes - i - 1u) * 8u;
@@ -959,6 +990,10 @@ xair_sym_status xair_sym_explore_with_options_ex(xair_sym_state *initial, const 
         trace_op_index = SIZE_MAX;
         trace_opcode_valid = 0;
         trace_in_terminator = 0u;
+        if (options->visit_block != NULL) {
+            status = options->visit_block(state, options->visit_user);
+            if (status != XAIR_SYM_OK) goto fail;
+        }
         if (state->program != NULL) {
             const xair_sym_compiled_block *compiled;
             if (state->block >= state->program->block_count) { status = XAIR_SYM_ERR_BAD_ARG; goto fail; }
@@ -1049,7 +1084,14 @@ xair_sym_status xair_sym_explore_with_options_ex(xair_sym_state *initial, const 
             }
             status = xair_sym_check(state, condition, &sat);
             if (status != XAIR_SYM_OK) { xair_sym_state_destroy(false_state); goto fail; }
-            if (sat == XAIR_SYM_SAT) {
+            if (sat != XAIR_SYM_UNSAT) {
+                if (sat == XAIR_SYM_UNKNOWN) {
+                    state->completeness = XAIR_SYM_INCOMPLETE;
+                    state->unresolved_operations++;
+                    initial->completeness = XAIR_SYM_INCOMPLETE;
+                    if (state->unresolved_operations > initial->unresolved_operations)
+                        initial->unresolved_operations = state->unresolved_operations;
+                }
                 status = xair_sym_state_assume(state, condition);
                 if (status != XAIR_SYM_OK) { xair_sym_state_destroy(false_state); goto fail; }
                 status = transfer(state, term.true_target, term.true_args, term.true_arg_count);
@@ -1063,7 +1105,14 @@ xair_sym_status xair_sym_explore_with_options_ex(xair_sym_state *initial, const 
             }
             status = xair_sym_check(false_state, negated, &sat);
             if (status != XAIR_SYM_OK) { xair_sym_state_destroy(false_state); false_state = NULL; goto fail; }
-            if (sat == XAIR_SYM_SAT) {
+            if (sat != XAIR_SYM_UNSAT) {
+                if (sat == XAIR_SYM_UNKNOWN) {
+                    false_state->completeness = XAIR_SYM_INCOMPLETE;
+                    false_state->unresolved_operations++;
+                    initial->completeness = XAIR_SYM_INCOMPLETE;
+                    if (false_state->unresolved_operations > initial->unresolved_operations)
+                        initial->unresolved_operations = false_state->unresolved_operations;
+                }
                 status = xair_sym_state_assume(false_state, negated);
                 if (status != XAIR_SYM_OK) { xair_sym_state_destroy(false_state); goto fail; }
                 status = transfer(false_state, term.false_target, term.false_args, term.false_arg_count);

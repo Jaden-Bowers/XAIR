@@ -182,6 +182,11 @@ typedef enum {
 
 typedef xair_cancel_token xair_sym_cancel_token;
 
+typedef struct xair_sym_context xair_sym_context;
+typedef struct xair_sym_state xair_sym_state;
+typedef struct xair_sym_environment xair_sym_environment;
+typedef xair_sym_status (*xair_sym_terminal_cb)(xair_sym_state *state, void *user);
+
 typedef struct {
     xair_analysis_options analysis;
     size_t max_states;
@@ -191,6 +196,9 @@ typedef struct {
     xair_sym_search_policy search;
     xair_sym_execution_mode execution_mode;
     const xair_sym_cancel_token *cancel_token;
+    /* Called at each reached block entry, before its operations execute. */
+    xair_sym_terminal_cb visit_block;
+    void *visit_user;
 } xair_sym_explore_options;
 
 typedef enum {
@@ -218,13 +226,9 @@ typedef struct {
     size_t peak_memory_bytes;
 } xair_sym_explore_result;
 
-typedef struct xair_sym_context xair_sym_context;
-typedef struct xair_sym_state xair_sym_state;
 typedef struct xair_sym_trace xair_sym_trace;
-typedef struct xair_sym_environment xair_sym_environment;
 typedef struct xair_sym_program xair_sym_program;
 typedef struct xair_sym_snapshot xair_sym_snapshot;
-typedef xair_sym_status (*xair_sym_terminal_cb)(xair_sym_state *state, void *user);
 typedef xair_sym_status (*xair_sym_call_model_cb)(
     xair_sym_state *state, xair_op_id call_op, void *user);
 
@@ -245,6 +249,7 @@ typedef struct {
 typedef struct {
     xair_analysis_options analysis;
     uint64_t stack_base;
+    uint64_t heap_base;
     size_t stack_size;
     size_t max_segment_size;
     xair_calling_convention abi;
