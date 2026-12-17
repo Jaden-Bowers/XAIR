@@ -91,4 +91,6 @@ int main(int argc, char **argv) {
     rejects(c, "cycle", {"-x", "objective-c"});
     rejects(c, "cycle", {"-Xclang", "-load"});
     rejects(cpp, "test::effect");
+    rejects(cpp, "test::exceptional_cleanup");
+    rejects(cpp, "test::unmatched_throw");
 }

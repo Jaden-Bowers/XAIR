@@ -219,15 +219,23 @@ def parse_metadata(value: str) -> tuple[str, str, pathlib.Path]:
 
 def junit(path: pathlib.Path) -> tuple[set[str], int]:
     root = et.parse(path).getroot()
-    cases = list(root.iter("testcase"))
-    if not cases:
-        raise ValueError(f"JUnit report has no tests: {path}")
-    passed = {
-        str(case.get("name")) for case in cases
-        if case.find("failure") is None and case.find("error") is None and case.find("skipped") is None
-    }
-    if len(passed) != len(cases):
-        raise ValueError(f"JUnit report contains failed/skipped tests: {path}")
+    # CTest --output-junit emits a single suite. A disabled case can have
+    # status="notrun" without a failure element.
+    cases = root.findall("testcase")
+    if root.tag != "testsuite" or not cases or cases != list(root.iter("testcase")):
+        raise ValueError(f"expected a nonempty CTest JUnit suite: {path}")
+    if root.get("tests") != str(len(cases)) or any(
+        root.get(key, "0") != "0" for key in ("failures", "errors", "disabled", "skipped")
+    ):
+        raise ValueError(f"JUnit report contains failed, skipped or missing tests: {path}")
+    passed: set[str] = set()
+    for case in cases:
+        name = case.get("name", "")
+        if not name.strip() or name in passed:
+            raise ValueError(f"JUnit report contains unnamed or duplicate tests: {path}")
+        if case.get("status") != "run" or any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
+            raise ValueError(f"JUnit test did not pass: {path}: {name}")
+        passed.add(name)
     return passed, len(cases)
 
 
@@ -249,6 +257,9 @@ def main() -> int:
     records = {(platform_name, config): path for platform_name, config, path in args.record}
     metadata_paths = {(platform_name, config): path for platform_name, config, path in args.metadata}
     stamps = dict(args.strict_build_stamp)
+    for values, mapping in ((args.record, records), (args.metadata, metadata_paths), (args.strict_build_stamp, stamps)):
+        if len(values) != len(mapping) or len(set(path.resolve() for path in mapping.values())) != len(values):
+            parser.error("duplicate build evidence assignment or reused evidence file")
     if set(records) != {(p, c) for p in ("windows", "linux") for c in ("Debug", "Release")}:
         parser.error("exactly one Windows/Linux Debug/Release record is required")
     if set(metadata_paths) != set(records):
@@ -271,8 +282,11 @@ def main() -> int:
             path = records[(platform_name, config)]
             try:
                 passed, count = junit(path)
-                metadata = json.loads(metadata_paths[(platform_name, config)].read_text(encoding="utf-8"))
-                if metadata.get("schema") != 1 or metadata.get("platform") != platform_name or metadata.get("configuration") != config or metadata.get("strict_warnings") is not True:
+                metadata = strict_json(metadata_paths[(platform_name, config)])
+                if (not isinstance(metadata, dict) or metadata.get("schema") != 1
+                        or metadata.get("platform") != platform_name or metadata.get("configuration") != config
+                        or metadata.get("strict_warnings") is not True or metadata.get("build_all") is not True
+                        or metadata.get("static_msvc_runtime") is not (platform_name == "windows")):
                     raise ValueError(f"invalid build metadata: {metadata_paths[(platform_name, config)]}")
             except (OSError, ValueError, et.ParseError) as exc:
                 parser.error(str(exc))
@@ -283,8 +297,8 @@ def main() -> int:
                 "build_metadata_sha256": sha256(metadata_paths[(platform_name, config)]),
             }
         stamp = stamps[platform_name]
-        if not stamp.is_file() or stamp.stat().st_size == 0:
-            parser.error(f"strict warning build stamp is missing: {stamp}")
+        if not stamp.is_file() or stamp.read_text(encoding="utf-8") != "strict warnings build passed\n":
+            parser.error(f"strict warning build stamp is missing or invalid: {stamp}")
         platform_record["strict_warnings_passed"] = True
         platform_record["strict_build_stamp_sha256"] = sha256(stamp)
         platforms[platform_name] = platform_record

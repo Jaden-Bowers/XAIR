@@ -100,15 +100,15 @@ def build_evidence_fixture(root: pathlib.Path) -> tuple[dict[str, pathlib.Path],
     arguments: list[str] = []
     for platform_name in ("linux", "windows"):
         stamp = evidence / f"strict-{platform_name}.stamp"
-        stamp.write_text("passed\n", encoding="utf-8")
+        stamp.write_text("strict warnings build passed\n", encoding="utf-8")
         arguments.extend(("--strict-build-stamp", f"{platform_name}={stamp}"))
         for configuration in ("Debug", "Release"):
             junit = evidence / f"{platform_name}-{configuration}.xml"
-            junit.write_text('<testsuite><testcase name="xair_contract_tests"/></testsuite>\n', encoding="utf-8")
+            junit.write_text('<testsuite tests="1"><testcase name="xair_contract_tests" status="run"/></testsuite>\n', encoding="utf-8")
             metadata = evidence / f"{platform_name}-{configuration}.json"
             write(metadata, {
                 "schema": 1, "platform": platform_name, "configuration": configuration,
-                "strict_warnings": True, "static_msvc_runtime": platform_name == "windows",
+                "strict_warnings": True, "static_msvc_runtime": platform_name == "windows", "build_all": True,
             })
             arguments.extend(("--record", f"{platform_name}={configuration}={junit}"))
             arguments.extend(("--metadata", f"{platform_name}={configuration}={metadata}"))
@@ -268,6 +268,26 @@ def main() -> int:
         assert all(builds["contract_tests"].values())
         assert all(anchor["defined"] and anchor["invoked"] for anchor in builds["contract_test_anchors"])
         assert all(anchor["source_commit"] == builds["source_commits"][anchor["component"]] for anchor in builds["contract_test_anchors"])
+
+        report = pathlib.Path(temporary) / "evidence" / "linux-Debug.xml"
+        valid = report.read_text(encoding="utf-8")
+        generator = load("generate_build_evidence")
+        for invalid in (valid.replace('tests="1"', 'tests="2"'),
+                        valid.replace('tests="1"', 'tests="1" failures="1"'),
+                        valid.replace('status="run"', 'status="notrun"'),
+                        valid.replace('status="run"', ''),
+                        valid.replace('name="xair_contract_tests"', ''),
+                        valid.replace('/></testsuite>', '><skipped/></testcase></testsuite>')):
+            report.write_text(invalid, encoding="utf-8")
+            try:
+                generator.junit(report)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"accepted invalid CTest report {invalid}")
+        report.write_text(valid, encoding="utf-8")
+        result = run("generate_build_evidence.py", *arguments, "--record", f"linux=Debug={report}")
+        assert result.returncode != 0 and "duplicate build evidence" in result.stderr
 
         source = roots["xair"] / "tests" / "contracts.c"
         source.write_text(

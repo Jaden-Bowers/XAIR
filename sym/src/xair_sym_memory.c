@@ -449,10 +449,14 @@ xair_sym_status xair_sym_check_invalid_access8(xair_sym_state *state, xair_sym_e
         /* Mappings never wrap. Unsigned (address - base) >= size also
          * handles mappings ending at UINT64_MAX without adding one. */
         status = xair_sym_const(context, 64, object->base, &base);
-        if (status == XAIR_SYM_OK) status = xair_sym_const(context, 64, object->size, &extent);
-        if (status == XAIR_SYM_OK) status = xair_sym_binary(context, XAIR_OP_SUB, 64, address, base, &offset);
-        if (status == XAIR_SYM_OK) status = xair_sym_binary(context, XAIR_OP_ULE, 1, extent, offset, &outside);
-        if (status == XAIR_SYM_OK) status = xair_sym_binary(context, XAIR_OP_AND, 1, invalid, outside, &invalid);
+        if (status != XAIR_SYM_OK) return status;
+        status = xair_sym_const(context, 64, object->size, &extent);
+        if (status != XAIR_SYM_OK) return status;
+        status = xair_sym_binary(context, XAIR_OP_SUB, 64, address, base, &offset);
+        if (status != XAIR_SYM_OK) return status;
+        status = xair_sym_binary(context, XAIR_OP_ULE, 1, extent, offset, &outside);
+        if (status != XAIR_SYM_OK) return status;
+        status = xair_sym_binary(context, XAIR_OP_AND, 1, invalid, outside, &invalid);
         if (status != XAIR_SYM_OK) return status;
     }
     status = xair_sym_check(state, invalid, out_sat);

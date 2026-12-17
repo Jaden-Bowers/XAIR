@@ -231,6 +231,14 @@ The first check excludes 14 because writing 7 through left leaves right.x at 9. 
 
 ### Remaining limits
 
+The C++ frontend handles a direct integer throw at the end of a try block,
+optionally guarded by a simple `if`. It can end the lifetimes of initialized
+automatic integer locals before entering the first matching by-value handler
+or catch-all. It rejects unmatched throws, reference catches, destructor
+cleanup and propagation through calls. In partial mode, a path that invokes
+an unresolved external or virtual method can remain unknown while an
+independent path still returns a replayable result.
+
 The semantics cover a sequential, fixed-width integer subset, local objects and arrays, casts and promotions, byte views on little-endian integers, branches, loops, direct calls and selected resolved function pointers. A signed overflow encountered during replay stops that execution. Direct Clang and typed snapshots also support scalar IEEE binary32 and binary64 and selected enum types. Conservative rejection includes ambiguous symbols, many global and external effects, nontrivial C++ lifetime behavior and unsupported evaluation orders. Use trusted normalized graphs matching this ABI and trusted project build inputs. Treat verdicts as scoped to the selected frontend's lowered semantics.
 
 Direct import accepts up to 128 translation units sharing flags, 32 MiB of main files and 512 MiB of accounted AST storage. Lowering follows reachable dependencies. ASTs coexist during import. The default 64 MiB IR estimate is checked after lowering. These checks do not cap transient parsing memory. Supply flags explicitly.

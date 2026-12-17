@@ -11,6 +11,7 @@
 
 extern "C" void test_c_client(const char *);
 unsigned transform(unsigned);
+unsigned guarded_throw(unsigned);
 unsigned condition_loop(unsigned);
 unsigned mix(unsigned, unsigned);
 namespace fs = std::filesystem;
@@ -76,6 +77,19 @@ static void crossFrontend(const char *file, bool indexed, xair_arch arch) {
 }
 #endif
 static void compare(const char *file, bool indexed) {
+    {
+        auto guarded = openEntry(file, "guarded_throw", indexed);
+        for (uint64_t input = 0; input < 256; ++input) {
+            xv_request q{};
+            q.target = {"$return", "$result", XV_EQ, guarded_throw(unsigned(input))};
+            q.witness = &input;
+            q.witness_count = 1;
+            q.replay_only = 1;
+            assert(guarded.check(q).proposal == XV_ACCEPTED);
+            q.target.value ^= 1;
+            assert(guarded.check(q).proposal == XV_REJECTED);
+        }
+    }
 #if XAIR_HAVE_ZYDIS
     crossFrontend(file, indexed, XAIR_ARCH_X86_32);
     crossFrontend(file, indexed, XAIR_ARCH_X86_64);

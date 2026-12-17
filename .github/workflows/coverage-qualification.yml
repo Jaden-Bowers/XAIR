@@ -47,10 +47,11 @@ jobs:
             "$(git -C suite/xair/sym rev-parse HEAD)" > source-commits.json
           # GCC 15 can still emit invalid negative arc counts after atomic updates.
           # Warn once per affected file while retaining all real zero-count arcs.
+          # Filters are relative to the working directory. Keep alternative
+          # decoder implementations with the same function name distinct.
           gcovr --root suite \
-            --filter '^xair/src/' \
-            --filter '^xair/cfg/src/' \
-            --filter '^xair/sym/src/' \
+            --filter '^suite/xair/(cfg/|sym/)?src/' \
+            --merge-mode-functions separate \
             --gcov-ignore-parse-errors negative_hits.warn_once_per_file \
             --json coverage-raw.json \
             build-zydis-on build-zydis-off

@@ -1,3 +1,20 @@
+struct Service {
+    virtual void update(unsigned &) = 0;
+};
+extern Service &service();
+extern void external_update(unsigned &);
+unsigned dispatch_path(unsigned enabled) {
+    unsigned value = 42;
+    if (enabled)
+        service().update(value);
+    return value;
+}
+unsigned external_path(unsigned enabled) {
+    unsigned value = 42;
+    if (enabled)
+        external_update(value);
+    return value;
+}
 int caught(int x) {
     try {
         throw x;

@@ -283,7 +283,7 @@ static void test_seen_state(fixture *f) {
     DIFFER_SEEN_TYPED(control_taint, xair_sym_taint_id);
     DIFFER_SEEN_TYPED(memory_havoc_version, uint64_t);
     DIFFER_SEEN_TYPED(unresolved_operations, size_t);
-    DIFFER_SEEN_TYPED(completeness, uint8_t);
+    DIFFER_SEEN_TYPED(completeness, xair_sym_completion_reason);
     DIFFER_SEEN_TYPED(terminate_requested, uint8_t);
     DIFFER_SEEN_TYPED(model_output_confidence, uint8_t);
     DIFFER_SEEN_TYPED(control_scope_count, size_t);

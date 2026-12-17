@@ -2105,6 +2105,13 @@ class Lower {
             }
             return convert(eval(e, effects), scalar(c->getType()));
         case CK_LValueToRValue:
+            // Clang marks move-eligible integer locals as xvalues on throw.
+            // This conversion preserves both the storage and its qualifiers.
+            if (auto *move = dyn_cast<ImplicitCastExpr>(e);
+                move && move->isXValue() && move->getCastKind() == CK_NoOp &&
+                move->getType()->isIntegerType() &&
+                ctx.hasSameType(move->getType(), move->getSubExpr()->getType()))
+                return read(locate(move->getSubExpr()), e->getType());
             if (!overlays.empty())
                 if (auto *sub = dyn_cast<ArraySubscriptExpr>(e->IgnoreParens()))
                     if (auto id = overlayRead(sub); id != none)
@@ -2991,10 +2998,38 @@ class Lower {
             return;
         }
         if (auto *attempt = dyn_cast<CXXTryStmt>(s)) {
-            // Direct integer throws have no intermediate frames or objects
-            // to unwind. Do not approximate a potentially throwing call.
+            // Only automatic integer locals may need unwinding here. Reject
+            // constructors, calls and cleanups rather than skipping effects.
             auto *body = attempt->getTryBlock();
-            auto *raised = body->size() == 1 ? dyn_cast<CXXThrowExpr>(*body->body_begin()) : nullptr;
+            if (body->body_empty())
+                reject("empty exception path");
+            auto outer = live.size();
+            const Stmt *last = body->body_back();
+            for (auto *stmt : body->body()) {
+                if (stmt == last)
+                    break;
+                auto *decls = dyn_cast<DeclStmt>(stmt);
+                if (!decls)
+                    reject("unsupported exception prefix");
+                for (auto *decl : decls->decls()) {
+                    auto *v = dyn_cast<VarDecl>(decl);
+                    if (!v || !v->getType()->isIntegerType() || !v->hasLocalStorage() ||
+                        v->hasAttrs() || !v->hasInit() || v->getInit()->HasSideEffects(ctx))
+                        reject("unsupported exception local");
+                    declare(v, false);
+                }
+            }
+            Id branch = none;
+            if (auto *guard = dyn_cast<IfStmt>(last)) {
+                if (guard->getInit() || guard->getConditionVariable() || guard->getElse() ||
+                    guard->isConsteval() || guard->isConstexpr() || guard->getCond()->HasSideEffects(ctx))
+                    reject("unsupported exception guard");
+                branch = emit(Op::branch, none, eval(guard->getCond()));
+                last = guard->getThen();
+                if (auto *block = dyn_cast<CompoundStmt>(last); block && block->size() == 1)
+                    last = block->body_back();
+            }
+            auto *raised = dyn_cast<CXXThrowExpr>(last);
             auto *value = raised ? raised->getSubExpr() : nullptr;
             if (!value || !value->getType()->isIntegerType() || value->HasSideEffects(ctx))
                 reject("unsupported exception path");
@@ -3004,17 +3039,30 @@ class Lower {
                 if (var && !ctx.hasSameUnqualifiedType(var->getType().getNonReferenceType(),
                                                        value->getType()))
                     continue;
-                auto result = eval(value);
+                Id skip = none;
+                if (branch != none) {
+                    // The normal path ends the locals and skips the handler.
+                    f.code[branch].alt = pc();
+                    close(outer);
+                    skip = emit(Op::nop);
+                    f.code[branch].next = pc();
+                }
+                // The exception object outlives the variable it was copied from.
+                auto saved = result(scalar(value->getType()), Op::copy, eval(value));
+                close(outer);
+                live.resize(outer);
                 auto mark = live.size();
                 if (var) {
                     if (var->getType()->isReferenceType() || var->hasInit())
                         reject("unsupported exception binding");
                     declare(var, false);
-                    emit(Op::copy, locals.at(var), result);
+                    emit(Op::copy, locals.at(var), saved);
                 }
                 scope(handler->getHandlerBlock());
                 close(mark);
                 live.resize(mark);
+                if (skip != none)
+                    f.code[skip].next = pc();
                 return;
             }
             reject("uncaught exception");

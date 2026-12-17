@@ -115,6 +115,29 @@ alignment padding, omits other sections and gives every instruction equal weight
 Only the separate differential tests check hardware agreement. Local reports
 are under `D:\Datasets\XAIR-verify-audit16`.
 
+## Production qualification checks
+
+The Linux Release suite now has 38 checks, including a relocated installation.
+It runs both installed tools and links C and C++ clients, including a C object
+compiled against the frozen v1 header from `5d032e8`. This exercises the
+original header against the current library. There is no earlier published
+verifier package in the repository to use for a release-to-release test.
+
+The guarded throw oracle compares all 256 inputs with the compiler's result
+and rejects a changed result for both direct import and stored snapshots.
+Separate tests cover rejection of destructor cleanup and unmatched throws.
+On both source paths, a skipped external or virtual call permits replay and
+an executed unresolved call yields an incomplete result.
+
+The local Linux runs also passed the GCC Debug and Clang 21 Debug and Release
+core suites, the ThreadSanitizer suite, and the verifier and native oracle
+under ASan and UBSan. The sanitizer checks used existing dependency libraries.
+Windows MSVC and clang-cl passed the 32 core Release checks with Clang 21
+as the source parser. Those builds omit the optional LibTooling verifier.
+Two local Linux builds produced identical stripped CLI and debug file hashes
+with a shared static Z3 archive. The [release gate](../docs/release-qualification.md)
+requires independent dependency builds and CI evidence for a single commit.
+
 ## Remaining qualification gaps
 
-The oracle covers focused scalar and memory examples. It does not validate all compiler optimizations, Windows builds, arbitrary object graphs, external effects, C++ unwinding or dynamic dispatch. The mnemonic inventory records 170 of 1,885 exact entries for accepted forms. The static sample covers two libraries on x86-64. Compatibility across multiple independently packaged releases remains untested.
+The oracle covers focused scalar and memory examples. It does not validate all compiler optimizations, the Windows verifier, arbitrary object graphs, general external effects, cross-frame C++ unwinding or dynamic dispatch. The mnemonic inventory records 170 of 1,885 exact entries for accepted forms. The static sample covers two libraries on x86-64. Compatibility across multiple independently packaged releases remains untested.

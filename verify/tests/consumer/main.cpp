@@ -1,11 +1,13 @@
 #include <xair_verify.hpp>
 
 extern "C" void test_c_client(const char *);
+extern "C" void test_v1_client(const char *);
 
 int main(int argc, char **argv) {
     if (argc != 2)
         return 1;
     test_c_client(argv[1]);
+    test_v1_client(argv[1]);
     const char *file = argv[1];
     xv_config config{};
     config.files = &file;

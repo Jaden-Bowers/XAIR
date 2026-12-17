@@ -212,6 +212,10 @@ def validate(results: pathlib.Path, max_age_days: int = 30) -> None:
         record = builds.get("platforms", {}).get(platform_name, {})
         for configuration in ("Debug", "Release"):
             config = record.get(configuration, {})
+            for digest in ("junit_sha256", "build_metadata_sha256"):
+                value = config.get(digest)
+                require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None,
+                        f"{platform_name} {configuration} invalid {digest}")
             require(config.get("ctest_passed") is True, f"{platform_name} {configuration} CTest did not pass")
             require(integer(config.get("tests", -1), f"{platform_name} {configuration} test count") > 0, f"{platform_name} {configuration} ran no tests")
             test_names = config.get("test_names")
@@ -219,9 +223,14 @@ def validate(results: pathlib.Path, max_age_days: int = 30) -> None:
             require(len(test_names) == config["tests"], f"{platform_name} {configuration} test inventory count mismatch")
             passed_by_configuration.append(set(test_names))
             metadata = config.get("build_metadata", {})
+            require(metadata.get("schema") == 1 and metadata.get("build_all") is True,
+                    f"{platform_name} {configuration} missing full build metadata")
             require(metadata.get("platform") == platform_name and metadata.get("configuration") == configuration and metadata.get("strict_warnings") is True, f"{platform_name} {configuration} build metadata is invalid")
             require(platform_name != "windows" or metadata.get("static_msvc_runtime") is True, f"{platform_name} {configuration} did not use the static CRT")
         require(record.get("strict_warnings_passed") is True, f"{platform_name} strict warnings did not pass")
+        require(record.get("strict_build_stamp_sha256") in (
+            hashlib.sha256(b"strict warnings build passed" + ending).hexdigest() for ending in (b"\n", b"\r\n")
+        ), f"{platform_name} strict build stamp is invalid")
     canonical_sources, canonical_manifest_hash = canonical_contract_sources()
     require(builds.get("contract_manifest_schema") == 1, "build evidence contract manifest schema is invalid")
     require(builds.get("contract_manifest_commit") == manifest["source_commits"]["xair"], "build evidence contract manifest commit mismatch")
@@ -315,14 +324,18 @@ def validate(results: pathlib.Path, max_age_days: int = 30) -> None:
 
     coverage = documents["coverage.json"]
     require(coverage.get("all_subsystems_passed") is True, "one or more critical coverage subsystems failed")
-    require(number(coverage.get("line_threshold"), "coverage line threshold") >= COVERAGE_LINE_MIN, "coverage line threshold is too low")
-    require(number(coverage.get("branch_threshold"), "coverage branch threshold") >= COVERAGE_BRANCH_MIN, "coverage branch threshold is too low")
+    line_threshold = number(coverage.get("line_threshold"), "coverage line threshold")
+    branch_threshold = number(coverage.get("branch_threshold"), "coverage branch threshold")
+    require(COVERAGE_LINE_MIN <= line_threshold <= 100, "coverage line threshold is out of range")
+    require(COVERAGE_BRANCH_MIN <= branch_threshold <= 100, "coverage branch threshold is out of range")
     subsystems = coverage.get("subsystems", {})
     require(set(subsystems) == {"ir-core", "cfg", "symbolic"}, "coverage subsystem set mismatch")
     for name, record in subsystems.items():
         require(record.get("passed") is True and record.get("missing_files") == [], f"{name} coverage is incomplete")
-        require(number(record.get("line_percent"), f"{name} line coverage") >= COVERAGE_LINE_MIN, f"{name} line coverage is below 85%")
-        require(number(record.get("branch_percent"), f"{name} branch coverage") >= COVERAGE_BRANCH_MIN, f"{name} branch coverage is below 70%")
+        require(line_threshold <= number(record.get("line_percent"), f"{name} line coverage") <= 100,
+                f"{name} line coverage is outside [{line_threshold}, 100]")
+        require(branch_threshold <= number(record.get("branch_percent"), f"{name} branch coverage") <= 100,
+                f"{name} branch coverage is outside [{branch_threshold}, 100]")
 
     perf = documents["performance.json"]
     require(integer(perf.get("repetitions", -1), "performance repetitions") >= 3, "performance qualification needs at least three repetitions")

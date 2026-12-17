@@ -1,3 +1,17 @@
+unsigned guarded_throw(unsigned x) {
+    unsigned answer = 13;
+    try {
+        unsigned code = x + 1u;
+        if (code & 1u) {
+            throw code;
+        }
+    } catch (int) {
+        return 99;
+    } catch (unsigned reason) {
+        answer = reason ^ 42u;
+    }
+    return answer + 1u;
+}
 unsigned condition_loop(unsigned x) {
     unsigned total = 0;
     for (unsigned i = x & 15u; unsigned left = i; i = left - 1u) {

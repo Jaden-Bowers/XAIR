@@ -39,6 +39,25 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/XAIRVerifyConfig.cmake"
               "${CMAKE_CURRENT_BINARY_DIR}/XAIRVerifyConfigVersion.cmake"
         DESTINATION "${verify_cmake_dir}")
 if(BUILD_TESTING)
+    # Exercise a standalone downstream build without inheriting instrumentation.
+    if(NOT CMAKE_CROSSCOMPILING AND NOT XAIR_ENABLE_SANITIZERS
+       AND NOT XAIR_ENABLE_THREAD_SANITIZER AND NOT XAIR_ENABLE_COVERAGE)
+        set(consumer_z3_dir "${Z3_DIR}")
+        if(NOT consumer_z3_dir)
+            get_target_property(is_imported ${verify_z3} IMPORTED)
+            if(is_imported)
+                get_target_property(z3_location ${verify_z3} IMPORTED_LOCATION)
+                get_filename_component(consumer_z3_dir "${z3_location}" DIRECTORY)
+            else()
+                get_target_property(consumer_z3_dir ${verify_z3} BINARY_DIR)
+            endif()
+        endif()
+        configure_file(tests/consumer/install.cmake.in install-consumer.cmake @ONLY)
+        add_test(NAME xair_verify_installed_consumer COMMAND ${CMAKE_COMMAND}
+            "-Dconfig=$<CONFIG>" -P "${CMAKE_CURRENT_BINARY_DIR}/install-consumer.cmake")
+        set_tests_properties(xair_verify_installed_consumer PROPERTIES
+            TIMEOUT 300 LABELS "native;qualification;install")
+    endif()
     add_executable(xair_verify_qualification tests/qualification.cpp tests/oracle.cpp tests/client.c
                    tests/ordered_test.cpp tests/parse_reuse.cpp tests/partition_test.cpp
                    tests/nullable_test.cpp tests/control_paths_test.cpp tests/packed_test.cpp

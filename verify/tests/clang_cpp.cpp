@@ -31,6 +31,22 @@ unsigned char narrow(unsigned x) {
 struct Cleanup {
     ~Cleanup();
 };
+int exceptional_cleanup(int x) {
+    try {
+        Cleanup c;
+        throw x;
+    } catch (int) {
+        return 7;
+    }
+}
+int unmatched_throw(int x) {
+    try {
+        if (x) throw x;
+    } catch (unsigned) {
+        return 7;
+    }
+    return 0;
+}
 int effect() {
     Cleanup c;
     return 1;

@@ -99,6 +99,25 @@ int main(int argc, char **argv) {
     q.witness = &fortyOne;
     q.witness_count = 1;
     check(XV_REACHABLE, XV_ACCEPTED);
+    // Unresolved effects must stop only the path that invokes them.
+    auto dispatchIndex = tmp / "dispatch.xvi";
+    {
+        xv::Store db(dispatchIndex.string(), true);
+        db.lift((dir / "domains.cpp").string(), {"--partial"});
+    }
+    for (bool indexed : {false, true}) {
+        for (auto entry : {"dispatch_path", "external_path"}) {
+            open(entry, false, indexed, indexed ? dispatchIndex : dir / "domains.cpp",
+                 false, 0, 0, !indexed);
+            uint64_t enabled = 0;
+            q.witness = &enabled;
+            q.witness_count = 1;
+            q.replay_only = 1;
+            check(XV_REACHABLE, XV_ACCEPTED);
+            enabled = 1;
+            check(XV_UNKNOWN, XV_INCOMPLETE);
+        }
+    }
     open("guarded_update", false, false, domains, false, 1, 0, true);
     q.target = {"$exit", "$written", XV_EQ, 1};
     uint64_t gated[] = {1, 0, 0};

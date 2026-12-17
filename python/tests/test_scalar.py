@@ -67,7 +67,7 @@ class ScalarTests(unittest.TestCase):
         struct Hook { void (*fn)(void); };
         int optional_hook(struct Hook *h) { return h->fn == 0 ? 1 : 2; }
         int pointer_integer_roundtrip(struct Box *p) {
-            struct Box *q = (struct Box *)(unsigned long)(void *)p;
+            struct Box *q = (struct Box *)(__UINTPTR_TYPE__)(void *)p;
             return q->x;
         }
         struct Owner { struct Box *child; };
@@ -83,8 +83,8 @@ class ScalarTests(unittest.TestCase):
             external_update(changed);
             return separate->x;
         }
-        void *memset(void *, int, unsigned long);
-        void *memcpy(void *, const void *, unsigned long);
+        void *memset(void *, int, __SIZE_TYPE__);
+        void *memcpy(void *, const void *, __SIZE_TYPE__);
         struct Pair { int x; int y; };
         int copied_pair(struct Pair *p) {
             struct Pair q;

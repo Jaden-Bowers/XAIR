@@ -46,8 +46,14 @@ def complete_evidence(root: pathlib.Path) -> None:
     builds = base("xair-build-qualification/2") | {
         "platforms": {
             name: {
-                "Debug": {"ctest_passed": True, "tests": len(target_names), "test_names": target_names, "build_metadata": {"platform": name, "configuration": "Debug", "strict_warnings": True, "static_msvc_runtime": name == "windows"}},
-                "Release": {"ctest_passed": True, "tests": len(target_names), "test_names": target_names, "build_metadata": {"platform": name, "configuration": "Release", "strict_warnings": True, "static_msvc_runtime": name == "windows"}},
+                **{config: {
+                    "ctest_passed": True, "tests": len(target_names), "test_names": target_names,
+                    "junit_sha256": "a" * 64, "build_metadata_sha256": "b" * 64,
+                    "build_metadata": {"schema": 1, "build_all": True, "platform": name,
+                                       "configuration": config, "strict_warnings": True,
+                                       "static_msvc_runtime": name == "windows"},
+                } for config in ("Debug", "Release")},
+                "strict_build_stamp_sha256": hashlib.sha256(b"strict warnings build passed\n").hexdigest(),
                 "strict_warnings_passed": True,
             }
             for name in ("windows", "linux")
@@ -193,12 +199,37 @@ def main() -> int:
         finally:
             READINESS.CONTRACT_MANIFEST_PATH = original_contract_manifest
 
+        for field in ("junit_sha256", "build_metadata_sha256", "strict_build_stamp_sha256"):
+            builds = json.loads((root / "builds.json").read_text())
+            linux = builds["platforms"]["linux"]
+            if field == "strict_build_stamp_sha256":
+                linux[field] = hashlib.sha256(b"build failed\n").hexdigest()
+            else:
+                del linux["Release"][field]
+            write(root / "builds.json", builds)
+            manifest(root)
+            expect_failure(root, "strict build stamp" if field == "strict_build_stamp_sha256" else field)
+            complete_evidence(root)
+
         coverage = json.loads((root / "coverage.json").read_text())
         coverage["subsystems"]["cfg"]["branch_percent"] = 69.999
         write(root / "coverage.json", coverage)
         expect_failure(root, "hash does not match")
         manifest(root)
         expect_failure(root, "cfg branch coverage")
+
+        for metric in ("line", "branch"):
+            complete_evidence(root)
+            coverage = json.loads((root / "coverage.json").read_text())
+            coverage["subsystems"]["cfg"][metric + "_percent"] = 100.01
+            write(root / "coverage.json", coverage)
+            manifest(root)
+            expect_failure(root, f"cfg {metric} coverage")
+            coverage["subsystems"]["cfg"][metric + "_percent"] = 90.0
+            coverage[metric + "_threshold"] = 95.0
+            write(root / "coverage.json", coverage)
+            manifest(root)
+            expect_failure(root, f"{metric} coverage")
 
         complete_evidence(root)
         coverage = json.loads((root / "coverage.json").read_text())

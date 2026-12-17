@@ -5,11 +5,15 @@ find_dependency(XAIRSym CONFIG)
 find_dependency(SQLite3)
 find_dependency(LLVM 21.1 CONFIG)
 if(NOT TARGET XAIRVerify::clang_cpp)
-    find_library(XAIR_VERIFY_CLANG_CPP NAMES clang-cpp clang-cpp21 libclang-cpp.so.21.1
-                 HINTS ${LLVM_LIBRARY_DIRS})
+    # An unversioned system clang-cpp may belong to a different LLVM release.
+    find_library(XAIR_VERIFY_CLANG_CPP NAMES clang-cpp21 libclang-cpp.so.21.1 clang-cpp
+                 PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH)
+    if(NOT XAIR_VERIFY_CLANG_CPP)
+        find_library(XAIR_VERIFY_CLANG_CPP NAMES clang-cpp21 libclang-cpp.so.21.1)
+    endif()
     if(NOT XAIR_VERIFY_CLANG_CPP)
         set(XAIRVerify_FOUND FALSE)
-        set(XAIRVerify_NOT_FOUND_MESSAGE "XAIRVerify needs the Clang 21.1 clang-cpp library")
+        set(XAIRVerify_NOT_FOUND_MESSAGE "Set XAIR_VERIFY_CLANG_CPP to the Clang 21.1 clang-cpp library")
         return()
     endif()
     add_library(XAIRVerify::clang_cpp UNKNOWN IMPORTED)
