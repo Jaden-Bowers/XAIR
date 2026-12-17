@@ -15,6 +15,8 @@ struct Store {
     Store(const std::string &path, bool create);
     Store(const Store &) = delete;
     ~Store();
+    static void createSnapshot(const std::string &target, const std::string &source,
+                               const std::vector<std::string> &flags = {});
     void build(const std::string &json);
     void lift(const std::string &path, const std::vector<std::string> &flags);
     Changes refresh(const std::string &path, const std::vector<std::string> &flags);

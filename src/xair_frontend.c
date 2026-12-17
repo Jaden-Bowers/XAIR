@@ -1458,17 +1458,19 @@ static xair_status x86_lift_alu_decoded(x86_lift_state *state, const xair_x86_de
         status = xair_build_unary(state->module, state->block, XAIR_OP_FLAGS_LOGIC, xair_type_flags(6), value,
             "carry_result_flags", &logic_flags); if (status != XAIR_OK) return status;
         status = x86_set_zf_from_flags(state, logic_flags); if (status != XAIR_OK) return status;
-#define MERGE_CARRY_FLAG(flag_index, extract_opcode, label) do { \
+        /* The two stages can overflow in opposite signed directions.
+           In that case their wraps cancel. CF and AF propagate instead. */
+#define MERGE_CARRY_FLAG(flag_index, extract_opcode, merge_opcode, label) do { \
         status = xair_build_unary(state->module, state->block, (extract_opcode), xair_type_i(1), first_flags, #label "0", &first_##label); \
         if (status != XAIR_OK) return status; \
         status = xair_build_unary(state->module, state->block, (extract_opcode), xair_type_i(1), carry_flags, #label "1", &second_##label); \
         if (status != XAIR_OK) return status; \
-        status = xair_build_binary(state->module, state->block, XAIR_OP_OR, xair_type_i(1), first_##label, second_##label, #label, &state->flag_values[(flag_index)]); \
+        status = xair_build_binary(state->module, state->block, (merge_opcode), xair_type_i(1), first_##label, second_##label, #label, &state->flag_values[(flag_index)]); \
         if (status != XAIR_OK) return status; \
     } while (0)
-        MERGE_CARRY_FLAG(X86_FLAG_CF, XAIR_OP_FLAG_CF, cf);
-        MERGE_CARRY_FLAG(X86_FLAG_OF, XAIR_OP_FLAG_OF, of);
-        MERGE_CARRY_FLAG(X86_FLAG_AF, XAIR_OP_FLAG_AF, af);
+        MERGE_CARRY_FLAG(X86_FLAG_CF, XAIR_OP_FLAG_CF, XAIR_OP_OR, cf);
+        MERGE_CARRY_FLAG(X86_FLAG_OF, XAIR_OP_FLAG_OF, XAIR_OP_XOR, of);
+        MERGE_CARRY_FLAG(X86_FLAG_AF, XAIR_OP_FLAG_AF, XAIR_OP_OR, af);
 #undef MERGE_CARRY_FLAG
         return x86_write_operand(state, dst, state->pc + inst->length, value);
     }

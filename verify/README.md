@@ -273,7 +273,7 @@ Refresh prints tab-separated change kinds and names. Delete results for removed 
 
 ### C and C++ clients
 
-Link the build-tree target `XAIR::verify`. The [C header](include/xair_verify.h) exposes `xair_verify_v1()` for version and structure size negotiation. Check for a null table before calling through it. Zero-initialize configurations and requests. A zero return from `api->check` indicates an invalid or failed API call. A successful call can produce `XV_UNKNOWN`. The session owns the C result pointers until the next check or close. Existing direct functions remain available.
+Link `XAIR::verify` in the build tree or use `find_package(XAIRVerify 0.3 CONFIG REQUIRED)` with the [installed package](../docs/building.md). The [C header](include/xair_verify.h) exposes `xair_verify_v1()` for version and structure size negotiation. Check for a null table before calling through it. Zero-initialize configurations and requests. A zero return from `api->check` indicates an invalid or failed API call. A successful call can produce `XV_UNKNOWN`. The session owns the C result pointers until the next check or close. Existing direct functions remain available.
 
 The [C++17 wrapper](include/xair_verify.hpp) manages session lifetime and copies results, including trace and witness storage. Use one thread per session. The [C client](tests/client.c) and [C++ qualification test](tests/qualification.cpp) show both APIs in use.
 

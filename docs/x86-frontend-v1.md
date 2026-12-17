@@ -37,7 +37,7 @@ The frontend tests include:
 - PUSHFQ/POPFQ flag restoration;
 - 10,000 arbitrary 15-byte decoder inputs;
 - 10,000 generated reference cases for each of ADD, SUB, AND, OR and XOR (50,000 total);
-- 10,000 native hardware cases per family for ADD, SUB, ADC, SBB, AND, OR, XOR, SHL, IMUL, SHR, SAR, ROL, ROR, NEG and 32/64-bit BSWAP (160,000 total) on supported x86-64 hosts
+- 10,000 native hardware cases per operation and width for 64-bit ADD, SUB, AND, OR, XOR, IMUL and NEG, 8/16/32/64-bit ADC and SBB, and 32/64-bit SHL, SHR, SAR, ROL, ROR and BSWAP (270,000 total) on supported x86-64 hosts
 - concrete divide success, divide-by-zero fault, multiply, CMPXCHG, cross-unit bit memory, REP, SSE and LOCK/XADD contracts;
 - reproducible PE64 corpus hashes and exact/control-flow coverage gates.
 

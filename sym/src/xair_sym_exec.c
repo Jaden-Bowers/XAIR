@@ -1073,7 +1073,10 @@ xair_sym_status xair_sym_explore_detailed(xair_sym_state *initial,
     xair_sym_stats before, after;
     xair_analysis_result analysis;
     xair_sym_status status;
-    if (result != NULL) memset(result, 0, sizeof(*result));
+    if (result != NULL) {
+        memset(result, 0, sizeof(*result));
+        result->completion_reason = XAIR_SYM_FAILED;
+    }
     if (diagnostic != NULL) xair_diagnostic_init(diagnostic);
     if (initial == NULL || options == NULL || result == NULL) return XAIR_SYM_ERR_BAD_ARG;
     xair_sym_context_stats(initial->context, &before);

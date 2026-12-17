@@ -137,6 +137,8 @@ static xair_status build_rpo(xair_cfg_function_analysis *a,
           !a->member[edge->dst] || a->reachable[edge->dst])
         continue;
       a->reachable[edge->dst] = 1;
+      /* Reusing a depth after a sibling finished must restart its cursor. */
+      stack[depth].edge = 0;
       stack[depth++].node = edge->dst;
       advanced = 1;
       break;
@@ -353,6 +355,7 @@ static xair_status build_postdom(xair_cfg_function_analysis *a) {
     }
     if (next != XAIR_CFG_INVALID_ID && !seen[next]) {
       seen[next] = 1;
+      frames[depth].edge = 0;
       frames[depth++].node = next;
     } else if (next == XAIR_CFG_INVALID_ID) {
       post[post_count++] = frame->node;
@@ -775,6 +778,7 @@ static xair_status build_scc(xair_cfg_function_analysis *a) {
     index[root] = low[root] = ++next;
     stack[sc++] = root;
     on[root] = 1;
+    frames[depth].edge = 0;
     frames[depth++].node = root;
     while (depth != 0) {
       dfs_frame *frame = &frames[depth - 1u];

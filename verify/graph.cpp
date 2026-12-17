@@ -26,16 +26,14 @@ int main(int argc, char **argv) try {
         filesystem::path target = argv[3];
         if (target.extension() != ".xvi" || filesystem::exists(target))
             throw runtime_error("choose a new .xvi snapshot");
-        xv::Store db(argv[3], true);
-        db.lift(argv[2], vector<string>(argv + 4, argv + argc));
+        xv::Store::createSnapshot(argv[3], argv[2], vector<string>(argv + 4, argv + argc));
         return 0;
     }
     if (argc == 4 && string(argv[1]) == "pack") {
         filesystem::path target = argv[3];
         if (target.extension() != ".xvg" || filesystem::exists(target))
             throw runtime_error("choose a new .xvg snapshot");
-        xv::Store db(argv[3], true);
-        db.build(argv[2]);
+        xv::Store::createSnapshot(argv[3], argv[2]);
         return 0;
     }
     if (argc < 3)
@@ -144,11 +142,17 @@ int main(int argc, char **argv) try {
         while (getline(previous, line)) {
             istringstream row(line);
             string unit, id, pc, status;
-            if (!(row >> unit >> id >> pc >> status))
+            if (line.find('\t') != string::npos) {
+                if (!getline(row, unit, '\t') || !getline(row, id, '\t') ||
+                    !getline(row, pc, '\t') || !(row >> status) || unit.empty() || id.empty())
+                    throw runtime_error("bad baseline");
+            } else if (!(row >> unit >> id >> pc >> status))
                 throw runtime_error("bad baseline");
             if (unit == filesystem::path(path).stem().string() && status == "skip")
                 measure(id, [&](const string &entry) { return xv::from_json(path, entry); });
         }
+        if (previous.bad())
+            throw runtime_error("cannot read baseline");
     } else if (nonnull || string(argv[1]) == "source" || string(argv[1]) == "source-objects" ||
                string(argv[1]) == "source-heap" || string(argv[1]) == "source-buffer")
         xv::each_source(path, vector<string>(argv + 3, argv + argc), measure);

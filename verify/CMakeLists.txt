@@ -7,8 +7,11 @@ target_include_directories(xair_graph PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../in
 target_compile_features(xair_graph PRIVATE cxx_std_17)
 target_link_libraries(xair_graph PRIVATE xair_verify SQLite::SQLite3)
 add_library(XAIR::verify ALIAS xair_verify)
+set_target_properties(xair_verify PROPERTIES EXPORT_NAME verify)
 target_compile_features(xair_verify PRIVATE cxx_std_17)
-target_include_directories(xair_verify PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(xair_verify PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 target_include_directories(xair_verify PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../include")
 target_include_directories(xair_verify SYSTEM PRIVATE "${XAIR_VERIFY_JSON}" "${XAIR_CLANG_INCLUDE_DIR}" ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(xair_verify PRIVATE XAIR_CLANG_RESOURCE_DIR="${XAIR_CLANG_RESOURCE_DIR}")
@@ -17,10 +20,24 @@ if(TARGET z3::libz3)
 else()
     set(verify_z3 libz3)
 endif()
-target_link_libraries(xair_verify PRIVATE xair_sym ${verify_z3} "${XAIR_CLANG_CPP_LIBRARY}" LLVM)
+target_link_libraries(xair_verify PRIVATE xair_sym ${verify_z3}
+    "$<BUILD_INTERFACE:${XAIR_CLANG_CPP_LIBRARY}>"
+    "$<INSTALL_INTERFACE:XAIRVerify::clang_cpp>" LLVM)
 add_executable(xair_check main.cpp)
 target_compile_features(xair_check PRIVATE cxx_std_17)
 target_link_libraries(xair_check PRIVATE xair_verify)
+set(verify_cmake_dir "${CMAKE_INSTALL_LIBDIR}/cmake/XAIRVerify")
+install(TARGETS xair_verify EXPORT XAIRVerifyTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(TARGETS xair_check xair_graph RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT XAIRVerifyTargets NAMESPACE XAIR:: DESTINATION "${verify_cmake_dir}")
+configure_package_config_file(XAIRVerifyConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/XAIRVerifyConfig.cmake" INSTALL_DESTINATION "${verify_cmake_dir}")
+write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/XAIRVerifyConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}" COMPATIBILITY SameMinorVersion)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/XAIRVerifyConfig.cmake"
+              "${CMAKE_CURRENT_BINARY_DIR}/XAIRVerifyConfigVersion.cmake"
+        DESTINATION "${verify_cmake_dir}")
 if(BUILD_TESTING)
     add_executable(xair_verify_qualification tests/qualification.cpp tests/oracle.cpp tests/client.c
                    tests/ordered_test.cpp tests/parse_reuse.cpp tests/partition_test.cpp

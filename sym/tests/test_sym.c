@@ -789,6 +789,17 @@ static void test_parallel_isolated_workers(void) {
     assert(memory_terminal.counts.count == 2 && result.peak_memory_bytes != 0 &&
         result.peak_memory_bytes <= options.explore.analysis.max_memory);
     assert(memory_terminal.counts.seen_true && memory_terminal.counts.seen_false);
+    options.explore.analysis.max_memory = 1;
+    assert(xair_sym_parallel_explore_detailed(snapshot, &options, NULL, NULL,
+        &result, &diagnostic) == XAIR_SYM_ERR_RESOURCE_LIMIT);
+    assert(result.completion_reason == XAIR_SYM_LIMIT_REACHED && result.limits_reached == 1);
+    assert(result.workers_started == 0 && result.states_processed == 0);
+    assert(xair_sym_parallel_explore_detailed(NULL, &options, NULL, NULL,
+        &result, &diagnostic) == XAIR_SYM_ERR_BAD_ARG);
+    assert(result.completion_reason == XAIR_SYM_FAILED);
+    assert(xair_sym_explore_detailed(NULL, &options.explore, NULL, NULL,
+        &result, &diagnostic) == XAIR_SYM_ERR_BAD_ARG);
+    assert(result.completion_reason == XAIR_SYM_FAILED);
     options.explore.analysis.max_memory = 0;
     options.explore.max_states = 3; options.explore.max_block_steps = 8;
     memset(&counts, 0, sizeof(counts));

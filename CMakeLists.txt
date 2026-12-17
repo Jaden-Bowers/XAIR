@@ -299,6 +299,10 @@ add_test(
         --report ${CMAKE_CURRENT_BINARY_DIR}/xair-phase3-corpus-report.json
 )
 set_tests_properties(xair_phase3_corpus PROPERTIES LABELS "phase3;corpus")
+add_test(NAME xair_phase3_raw_modes COMMAND ${CMAKE_COMMAND}
+    -DMEASURE=$<TARGET_FILE:xair_corpus_measure>
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/corpus/phase3/raw_modes.cmake)
+set_tests_properties(xair_phase3_raw_modes PROPERTIES LABELS "phase3;corpus")
 endif()
 
 install(TARGETS xair EXPORT XAIRTargets

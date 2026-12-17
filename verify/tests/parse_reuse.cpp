@@ -8,6 +8,25 @@ void test_parse_reuse(const std::filesystem::path &dir) {
     auto file = (dir / "main.c").string();
     auto helper = (dir / "helper.c").string();
     auto path = (dir / "incremental.xvi").string();
+    auto fails = [](auto action) {
+        try {
+            action();
+        } catch (const std::exception &) {
+            return true;
+        }
+        return false;
+    };
+    auto retry = (dir / "initial retry.xvi").string();
+    std::ofstream(file) << "int before(void){return 1;}\n";
+    auto missing = (dir / "missing.c").string();
+    assert(fails([&] { xv::Store::createSnapshot(retry, file, {"--unit=" + missing}); }));
+    assert(!fs::exists(retry));
+    xv::Store::createSnapshot(retry, file);
+    assert(fails([&] { xv::Store::createSnapshot(retry, file); }));
+    assert(xv::Store(retry, false).load("before").functions.count("before"));
+    auto bad = (dir / "malformed.xvg").string();
+    assert(fails([&] { xv::Store::createSnapshot(bad, file); }));
+    assert(!fs::exists(bad));
     fs::create_directory(dir / "a");
     fs::create_directory(dir / "b");
     auto value = dir / "b" / "constant.h";
@@ -19,6 +38,10 @@ void test_parse_reuse(const std::filesystem::path &dir) {
     std::vector<std::string> args{"--unit=" + helper, "-I" + (dir / "a").string(),
                                   "-I" + (dir / "b").string(), "-DOFFSET=0"};
     xv::Store db(path, true);
+    auto unavailable = args;
+    unavailable.front() = "--unit=" + missing;
+    assert(fails([&] { db.lift(file, unavailable); }));
+    assert(sqlite3_get_autocommit(db.db));
     db.lift(file, args);
     auto first = db.refresh(file, args);
     assert(first.reused_parse && first.unchanged == 1);
@@ -40,6 +63,9 @@ void test_parse_reuse(const std::filesystem::path &dir) {
     std::ofstream(dir / "new.h") << "\n";
     auto added = db.refresh(file, args);
     assert(!added.reused_parse && added.added == std::vector<std::string>{"g"});
+    assert(fails([&] { db.refresh(file, unavailable); }));
+    assert(db.load("g").functions.count("g"));
+    assert(db.rows("SELECT id FROM last_delta WHERE kind='added'") == added.added);
     assert(db.refresh(file, args).reused_parse);
     assert(sqlite3_exec(db.db, "DELETE FROM f WHERE id='g'", nullptr, nullptr, nullptr) == SQLITE_OK);
     auto repaired = db.refresh(file, args);

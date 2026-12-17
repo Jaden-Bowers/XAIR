@@ -1,6 +1,7 @@
 #include "store.hpp"
 #include "engine.hpp"
 #include "source_key.hpp"
+#include <cstdio>
 #include <fstream>
 #include <filesystem>
 #include <iomanip>
@@ -20,6 +21,15 @@ void exec(sqlite3 *db, const char *sql) {
     if (sqlite3_exec(db, sql, nullptr, nullptr, nullptr) != SQLITE_OK)
         throw std::runtime_error(sqlite3_errmsg(db));
 }
+struct Transaction {
+    sqlite3 *db;
+    explicit Transaction(sqlite3 *connection) : db(connection) { exec(db, "BEGIN IMMEDIATE"); }
+    ~Transaction() {
+        if (!sqlite3_get_autocommit(db))
+            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+    }
+    void commit() { exec(db, "COMMIT"); }
+};
 struct Statement {
     sqlite3_stmt *s = nullptr;
     Statement(sqlite3 *db, const char *sql) {
@@ -141,10 +151,32 @@ Store::Store(const std::string &path, bool create) {
 Store::~Store() {
     sqlite3_close(db);
 }
+void Store::createSnapshot(const std::string &target, const std::string &source,
+                           const std::vector<std::string> &flags) {
+    const auto extension = std::filesystem::path(target).extension();
+    check(extension == ".xvi" || (extension == ".xvg" && flags.empty()), "bad snapshot type");
+    check(std::filesystem::is_regular_file(source), "cannot open snapshot source");
+    // Reserve exclusively so only the creator can clean up a failed build.
+    auto *file = std::fopen(target.c_str(), "wbx");
+    check(file, "cannot create new snapshot");
+    try {
+        check(std::fclose(file) == 0, "cannot close new snapshot");
+        Store store(target, true);
+        if (extension == ".xvi")
+            store.lift(source, flags);
+        else
+            store.build(source);
+    } catch (...) {
+        std::error_code ec;
+        std::filesystem::remove(target, ec);
+        throw;
+    }
+}
 void Store::build(const std::string &json) {
     std::ifstream input(json, std::ios::binary);
     check(bool(input), "cannot open graph");
-    exec(db, "BEGIN; CREATE TABLE meta(data TEXT); CREATE TABLE n(id TEXT PRIMARY KEY,data TEXT);"
+    Transaction transaction(db);
+    exec(db, "CREATE TABLE meta(data TEXT); CREATE TABLE n(id TEXT PRIMARY KEY,data TEXT);"
              "CREATE TABLE e(src TEXT REFERENCES n(id) DEFERRABLE INITIALLY DEFERRED,dst TEXT "
              "REFERENCES n(id) DEFERRABLE INITIALLY DEFERRED,data TEXT);"
              "CREATE TABLE f(id TEXT PRIMARY KEY,name TEXT,symbol TEXT);");
@@ -162,7 +194,8 @@ void Store::build(const std::string &json) {
           "invalid graph header");
     Statement(db, "INSERT INTO meta VALUES(?)").insert({split.header.GetString()});
     exec(db, "CREATE INDEX outgoing ON e(src); CREATE INDEX incoming ON e(dst); CREATE INDEX symbols ON "
-             "f(symbol); CREATE INDEX names ON f(name); PRAGMA user_version=1; COMMIT;");
+             "f(symbol); CREATE INDEX names ON f(name); PRAGMA user_version=1;");
+    transaction.commit();
 }
 std::vector<std::string> Store::rows(const char *sql, std::string_view key) const {
     Statement q(db, sql);
@@ -362,7 +395,8 @@ void saveKey(sqlite3 *db, const std::string &key, const std::string &path,
 } // namespace
 void Store::lift(const std::string &path, const std::vector<std::string> &flags) {
     auto inputs = incremental::sourceKey(path, flags);
-    exec(db, "BEGIN; CREATE TABLE f(id TEXT PRIMARY KEY,body TEXT,checksum TEXT,error TEXT);"
+    Transaction transaction(db);
+    exec(db, "CREATE TABLE f(id TEXT PRIMARY KEY,body TEXT,checksum TEXT,error TEXT);"
              "CREATE TABLE source_identity(path TEXT NOT NULL);");
     Statement(db, "INSERT INTO source_identity VALUES(?)").insert({std::filesystem::canonical(path).string()});
     Statement insert(db, "INSERT INTO f VALUES(?,?,?,?)");
@@ -376,7 +410,8 @@ void Store::lift(const std::string &path, const std::vector<std::string> &flags)
         insert.insert({id, data, digest(id + "\n" + data), error});
     });
     saveKey(db, inputs, path, flags);
-    exec(db, "PRAGMA user_version=2; COMMIT;");
+    exec(db, "PRAGMA user_version=2;");
+    transaction.commit();
 }
 Changes Store::refresh(const std::string &path, const std::vector<std::string> &flags) {
     // Rescan includes before reusing a parse. On a miss compare complete

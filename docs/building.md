@@ -19,6 +19,19 @@ libraries are position independent on Linux. Windows release packaging uses
 `XAIR_STATIC_MSVC_RUNTIME=ON`. Install rules export `XAIR::xair`, `XAIR::cfg`,
 and `XAIR::sym` and install their public headers.
 
+With [the optional verifier](../verify/README.md#build-and-try-it) enabled, installation
+also exports `XAIR::verify` and includes `xair_check` and `xair_graph`. Consumers need
+the Z3 CMake package, SQLite development files, LLVM 21.1 and clang-cpp.
+Supply `Z3_DIR` and `LLVM_DIR` if their CMake packages are outside the search path.
+From the repository root, test the installed C and C++ interfaces independently.
+
+```sh
+cmake --install build --config Release --prefix "$PWD/stage"
+cmake -S verify/tests/consumer -B client-build -DCMAKE_PREFIX_PATH="$PWD/stage"
+cmake --build client-build --config Release
+ctest --test-dir client-build -C Release --output-on-failure
+```
+
 Configure `cfg/` or `sym/` directly to build a component with its dependencies.
 Use `-DXAIR_BUILD_ALL=OFF` at the root for a core-only build.
 

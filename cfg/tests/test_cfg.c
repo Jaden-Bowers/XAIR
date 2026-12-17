@@ -365,6 +365,39 @@ static void test_block_budget_repairs_partial_conditional(void) {
   xair_cfg_builder_destroy(builder);
 }
 
+static void test_phase5_deep_diamond(void) {
+  /* Both arms have a private successor, in forward and reverse DFS. */
+  uint8_t bytes[] = {0x75, 0x04, 0xeb, 0x00, 0xeb, 0x04,
+                     0xeb, 0x00, 0xeb, 0x00, 0xc3};
+  xair_binary_segment segment;
+  xair_binary_view view;
+  xair_cfg_stats stats;
+  xair_cfg_function_analysis *analysis = NULL;
+  xair_cfg *cfg;
+  xair_cfg_node_id nodes[6];
+  size_t i;
+  init_view(&view, &segment, bytes, sizeof(bytes), 0x7a00, 0x7a00);
+  cfg = build_default_from_roots(&view, NULL, 0, &stats);
+  for (i = 0; i < 6; ++i) {
+    nodes[i] = xair_cfg_find_node_start(cfg, 0x7a00 + i * 2);
+    assert(nodes[i] != XAIR_CFG_INVALID_ID);
+  }
+  require_ok(xair_cfg_analyze_function(cfg, 0, &analysis));
+  assert(xair_cfg_analysis_reverse_postorder(analysis, NULL) == 6);
+  assert(xair_cfg_analysis_scc_count(analysis) == 6);
+  for (i = 1; i <= 3; i += 2) {
+    assert(xair_cfg_analysis_immediate_dominator(analysis, nodes[i + 1]) ==
+           nodes[i]);
+    assert(xair_cfg_analysis_immediate_postdominator(analysis, nodes[i]) ==
+           nodes[i + 1]);
+  }
+  assert(xair_cfg_analysis_immediate_postdominator(analysis, nodes[0]) ==
+         nodes[5]);
+  assert(xair_cfg_analysis_control_dependents(analysis, nodes[0], NULL) == 4);
+  xair_cfg_function_analysis_destroy(analysis);
+  xair_cfg_destroy(cfg);
+}
+
 static void test_phase5_graph_algorithms_and_deterministic_serialization(void) {
   static const size_t adversarial_offsets[] = {32u, 36u, 40u, 44u, 48u,
                                                 52u, 56u, 60u, 64u, 68u,
@@ -4512,6 +4545,7 @@ int main(void) {
   test_function_budget_returns_bounded_partial_cfg();
   test_block_budget_repairs_partial_conditional();
   test_phase5_graph_algorithms_and_deterministic_serialization();
+  test_phase5_deep_diamond();
   test_phase5_cache_identity_is_framed_and_complete();
   test_phase5_loop_and_scc_queries();
   test_phase5_relative_switch_metadata_is_structured();

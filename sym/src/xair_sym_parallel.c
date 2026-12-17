@@ -322,6 +322,17 @@ void xair_sym_parallel_options_init(xair_sym_parallel_options *options) {
     options->workers = 1; xair_sym_explore_options_init(&options->explore);
 }
 
+static xair_sym_status finish_parallel(xair_sym_explore_result *result, xair_sym_status status) {
+    result->completion_reason = status == XAIR_SYM_ERR_CANCELED ? XAIR_SYM_CANCELED :
+        status == XAIR_SYM_ERR_RESOURCE_LIMIT ? XAIR_SYM_LIMIT_REACHED :
+        status != XAIR_SYM_OK ? XAIR_SYM_FAILED :
+        result->unresolved_operations != 0 ? XAIR_SYM_INCOMPLETE : XAIR_SYM_COMPLETED;
+    /* A limit can stop setup or cloning before a worker records it. */
+    if (status == XAIR_SYM_ERR_RESOURCE_LIMIT && result->limits_reached == 0)
+        result->limits_reached = 1;
+    return status;
+}
+
 xair_sym_status xair_sym_parallel_explore_detailed(const xair_sym_snapshot *snapshot,
     const xair_sym_parallel_options *options, xair_sym_terminal_cb callback, void *user,
     xair_sym_explore_result *result, xair_diagnostic *diagnostic) {
@@ -330,7 +341,10 @@ xair_sym_status xair_sym_parallel_explore_detailed(const xair_sym_snapshot *snap
     xair_thread *threads;
     size_t i, created = 0, worker_count, program_bytes = 0, support_bytes = 0;
     xair_sym_status status = XAIR_SYM_OK;
-    if (result != NULL) memset(result, 0, sizeof(*result));
+    if (result != NULL) {
+        memset(result, 0, sizeof(*result));
+        result->completion_reason = XAIR_SYM_FAILED;
+    }
     if (diagnostic != NULL) xair_diagnostic_init(diagnostic);
     if (snapshot == NULL || options == NULL || result == NULL || options->workers == 0 || options->workers > 256)
         return XAIR_SYM_ERR_BAD_ARG;
@@ -350,7 +364,7 @@ xair_sym_status xair_sym_parallel_explore_detailed(const xair_sym_snapshot *snap
     if (!program_allocation_estimate(snapshot->state->module, &program_bytes) ||
         (shared.budget.max_memory != 0 && program_bytes > shared.budget.remaining_memory)) {
         xair_mutex_destroy(&shared.budget.lock); xair_mutex_destroy(&shared.lock);
-        return XAIR_SYM_ERR_RESOURCE_LIMIT;
+        return finish_parallel(result, XAIR_SYM_ERR_RESOURCE_LIMIT);
     }
     if (shared.budget.max_memory != 0) {
         shared.budget.remaining_memory -= program_bytes;
@@ -358,7 +372,8 @@ xair_sym_status xair_sym_parallel_explore_detailed(const xair_sym_snapshot *snap
     }
     status = xair_sym_program_compile(snapshot->state->module, &shared.program);
     if (status != XAIR_SYM_OK) {
-        xair_mutex_destroy(&shared.budget.lock); xair_mutex_destroy(&shared.lock); return status;
+        xair_mutex_destroy(&shared.budget.lock); xair_mutex_destroy(&shared.lock);
+        return finish_parallel(result, status);
     }
     shared.budget.block_count = xair_module_block_count(snapshot->state->module);
     if (!add_allocation(&support_bytes,
@@ -366,7 +381,9 @@ xair_sym_status xair_sym_parallel_explore_detailed(const xair_sym_snapshot *snap
         !add_allocation(&support_bytes, worker_count, sizeof(*workers) + sizeof(*threads)) ||
         !budget_memory_reserve(&shared.budget, support_bytes)) {
         xair_sym_program_destroy(shared.program); xair_mutex_destroy(&shared.budget.lock);
-        xair_mutex_destroy(&shared.lock); return XAIR_SYM_ERR_RESOURCE_LIMIT;
+        result->peak_memory_bytes = shared.budget.peak_memory;
+        xair_mutex_destroy(&shared.lock);
+        return finish_parallel(result, XAIR_SYM_ERR_RESOURCE_LIMIT);
     }
     shared.budget.covered_blocks = (uint8_t *)calloc(shared.budget.block_count != 0 ? shared.budget.block_count : 1u, 1);
     if (shared.budget.covered_blocks == NULL) {
@@ -410,10 +427,6 @@ xair_sym_status xair_sym_parallel_explore_detailed(const xair_sym_snapshot *snap
         if (shared.budget.covered_blocks[i]) result->coverage_blocks++;
     result->terminal_states = shared.terminal_count;
     result->duplicate_terminal_states = shared.duplicates;
-    result->completion_reason = status == XAIR_SYM_ERR_CANCELED ? XAIR_SYM_CANCELED :
-        status == XAIR_SYM_ERR_RESOURCE_LIMIT ? XAIR_SYM_LIMIT_REACHED :
-        status != XAIR_SYM_OK ? XAIR_SYM_FAILED :
-        result->unresolved_operations != 0 ? XAIR_SYM_INCOMPLETE : XAIR_SYM_COMPLETED;
     if (diagnostic != NULL && status != XAIR_SYM_OK) {
         for (i = 0; i < created; ++i) if (workers[i].status == status) { *diagnostic = workers[i].diagnostic; break; }
     }
@@ -425,7 +438,7 @@ xair_sym_status xair_sym_parallel_explore_detailed(const xair_sym_snapshot *snap
     xair_sym_program_destroy(shared.program);
     free(shared.budget.covered_blocks); xair_mutex_destroy(&shared.budget.lock);
     free(threads); free(workers); xair_mutex_destroy(&shared.lock);
-    return status;
+    return finish_parallel(result, status);
 }
 
 xair_sym_status xair_sym_parallel_explore(const xair_sym_snapshot *snapshot,

@@ -1225,6 +1225,35 @@ static void test_shift_mask_flags_setcc_and_bit_count_execute(void) {
 #endif
 }
 
+static void test_carry_stage_overflows_cancel(void) {
+#if XAIR_HAVE_ZYDIS
+    uint8_t bytes[] = {
+        0xb8, 0x80, 0, 0, 0,          /* mov eax, 128 */
+        0xba, 0xff, 0xff, 0xff, 0xff, /* mov edx, -1 */
+        0xbb, 0, 0, 0, 0,             /* mov ebx, 0 */
+        0x39, 0xd0,                   /* cmp eax, edx sets CF */
+        0x10, 0xd0,                   /* adc al, dl (or sbb al, dl) */
+        0x0f, 0x90, 0xc3,             /* seto bl */
+        0x0f, 0x92, 0xc7,             /* setc bh */
+        0xc3
+    };
+    for (unsigned sub = 0; sub < 2; ++sub) {
+        xair_module *module = NULL; xair_exec_state *state = NULL;
+        xair_image image; xair_lift_options options; xair_lift_result lift; xair_exec_result exec;
+        bytes[1] = sub ? 0x7f : 0x80;
+        bytes[17] = sub ? 0x18 : 0x10;
+        require_ok(xair_image_init(&image, bytes, sizeof(bytes), 0x5000));
+        memset(&options, 0, sizeof(options)); options.arch = XAIR_ARCH_X86_64; options.address = image.base;
+        require_ok(xair_module_create(&module)); require_ok(xair_lift_basic_block(module, &image, &options, &lift));
+        require_ok(xair_exec_state_create(module, &state)); require_ok(xair_exec_run(module, lift.block, state, 512, &exec));
+        assert(exec.kind == XAIR_EXEC_HALTED_RETURN);
+        assert(exec.returns[return_index_for_value(&lift, output_reg_value(&lift, XAIR_X86_RAX))].lo == bytes[1]);
+        assert(exec.returns[return_index_for_value(&lift, output_reg_value(&lift, XAIR_X86_RBX))].lo == 0x100u);
+        xair_exec_state_destroy(state); xair_module_destroy(module);
+    }
+#endif
+}
+
 static void test_pushf_popf_restore_condition_flags(void) {
 #if XAIR_HAVE_ZYDIS
     static const uint8_t bytes[] = {
@@ -1600,7 +1629,8 @@ static void test_flagless_shifts(void) {
 
 static void test_movbe_memory(void) {
 #if XAIR_HAVE_ZYDIS
-    unsigned mode, width, store;
+    uint16_t mode;
+    unsigned width, store;
     for (mode = 32; mode <= 64; mode += 32)
     for (width = 16; width <= mode; width *= 2)
     for (store = 0; store <= 1; ++store) {
@@ -1857,6 +1887,7 @@ int main(void) {
     test_partial_register_aliases_execute_exactly();
     test_all_gpr_alias_descriptors();
     test_shift_mask_flags_setcc_and_bit_count_execute();
+    test_carry_stage_overflows_cancel();
     test_pushf_popf_restore_condition_flags();
     test_loopne_has_counter_and_flag_semantics();
     test_multiply_forms_execute();
