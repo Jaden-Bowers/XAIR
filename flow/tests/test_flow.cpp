@@ -1,0 +1,368 @@
+#include "xair_flow/xair_flow.h"
+
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+
+namespace {
+
+void put_u32(uint8_t *bytes, size_t offset, uint32_t value) {
+  for (size_t i = 0; i < 4; ++i)
+    bytes[offset + i] = static_cast<uint8_t>(value >> (i * 8u));
+}
+
+void test_store_load_indirect_call() {
+  uint8_t code[0x100];
+  uint8_t global[8]{};
+  std::memset(code, 0xcc, sizeof(code));
+  const uint8_t program[] = {
+      0x48, 0xb8, 0x80, 0x00, 0x01, 0x00, 0, 0, 0, 0,
+      0x48, 0x89, 0x05, 0, 0, 0, 0,
+      0x48, 0x8b, 0x05, 0, 0, 0, 0,
+      0xff, 0xd0, 0xc3};
+  std::memcpy(code, program, sizeof(program));
+  put_u32(code, 13, 0x11000u - 0x10011u);
+  put_u32(code, 20, 0x11000u - 0x10018u);
+  code[0x80] = 0xc3;
+
+  xair_binary_segment segments[2]{};
+  segments[0].va = 0x10000;
+  segments[0].mem_size = sizeof(code);
+  segments[0].file_size = sizeof(code);
+  segments[0].perms = XAIR_BINARY_PERM_READ | XAIR_BINARY_PERM_EXEC;
+  segments[0].bytes = code;
+  segments[1].va = 0x11000;
+  segments[1].mem_size = sizeof(global);
+  segments[1].file_size = sizeof(global);
+  segments[1].perms = XAIR_BINARY_PERM_READ | XAIR_BINARY_PERM_WRITE;
+  segments[1].bytes = global;
+  xair_binary_view binary{};
+  binary.format = XAIR_BINARY_FORMAT_PE;
+  binary.arch = XAIR_ARCH_X86_64;
+  binary.entry = 0x10000;
+  binary.image_base = 0x10000;
+  binary.segments = segments;
+  binary.segment_count = 2;
+  xair_cfg_options options{};
+  xair_cfg_options_init(&options, XAIR_CFG_PROFILE_BALANCED);
+  options.flags = XAIR_CFG_BUILD_FAST_DIRECT;
+  options.arch = XAIR_ARCH_X86_64;
+  options.entry = binary.entry;
+  xair_cfg_builder *builder = nullptr;
+  xair_cfg *cfg = nullptr;
+  xair_cfg_stats stats{};
+  xair_error error{};
+  assert(xair_cfg_builder_create(&binary, &options, &builder) == XAIR_OK);
+  assert(xair_cfg_add_root(builder, binary.entry) == XAIR_OK);
+  assert(xair_cfg_build(builder, &cfg, &stats, &error) == XAIR_OK);
+  assert(cfg != nullptr);
+  assert(xair_cfg_indirect_count(cfg) >= 1);
+  const uint8_t original_byte = code[0];
+  code[0] ^= 1u;
+  xair_flow_analysis *mismatched = nullptr;
+  assert(xair_flow_analysis_create(cfg, &binary, &mismatched) ==
+         XAIR_ERR_BAD_ARG);
+  assert(mismatched == nullptr);
+  code[0] = original_byte;
+  xair_flow_analysis *analysis = nullptr;
+  assert(xair_flow_analysis_create(cfg, &binary, &analysis) == XAIR_OK);
+  bool found_writer = false;
+  bool saw_open = false;
+  for (size_t i = 0; i < xair_cfg_indirect_count(cfg); ++i) {
+    const xair_flow_result *result = nullptr;
+    assert(xair_flow_query_indirect(analysis, i, &result) == XAIR_OK);
+    saw_open |= result->has_unknown_remainder != 0;
+    for (size_t j = 0; j < result->fact_count; ++j)
+      found_writer |= result->facts[j].kind == XAIR_FLOW_FACT_STORE_WRITER &&
+                      result->facts[j].evidence_va != 0;
+  }
+#if XAIR_HAVE_ZYDIS
+  assert(found_writer);
+#endif
+  assert(saw_open);
+  xair_flow_analysis_destroy(analysis);
+  xair_cfg_destroy(cfg);
+  xair_cfg_builder_destroy(builder);
+}
+
+void check_cross_call_program(const uint8_t *code, size_t code_size,
+                              uint64_t expected,
+                              xair_flow_fact_kind expected_provenance,
+                              bool expect_concrete,
+                              bool require_caller_open = false) {
+  uint8_t global[8]{};
+  xair_binary_segment segments[2]{};
+  segments[0].va = 0x10000;
+  segments[0].mem_size = code_size;
+  segments[0].file_size = code_size;
+  segments[0].perms = XAIR_BINARY_PERM_READ | XAIR_BINARY_PERM_EXEC;
+  segments[0].bytes = const_cast<uint8_t *>(code);
+  segments[1].va = 0x11000;
+  segments[1].mem_size = sizeof(global);
+  segments[1].file_size = sizeof(global);
+  segments[1].perms = XAIR_BINARY_PERM_READ | XAIR_BINARY_PERM_WRITE;
+  segments[1].bytes = global;
+  xair_binary_view binary{};
+  binary.format = XAIR_BINARY_FORMAT_PE;
+  binary.arch = XAIR_ARCH_X86_64;
+  binary.entry = 0x10000;
+  binary.image_base = 0x10000;
+  binary.segments = segments;
+  binary.segment_count = 2;
+  xair_cfg_options options{};
+  xair_cfg_options_init(&options, XAIR_CFG_PROFILE_BALANCED);
+  options.flags = XAIR_CFG_BUILD_FAST_DIRECT;
+  options.arch = XAIR_ARCH_X86_64;
+  options.entry = binary.entry;
+  xair_cfg_builder *builder = nullptr;
+  xair_cfg *cfg = nullptr;
+  xair_cfg_stats stats{};
+  xair_error error{};
+  assert(xair_cfg_builder_create(&binary, &options, &builder) == XAIR_OK);
+  assert(xair_cfg_add_root(builder, binary.entry) == XAIR_OK);
+  assert(xair_cfg_build(builder, &cfg, &stats, &error) == XAIR_OK);
+  xair_flow_analysis *analysis = nullptr;
+  assert(xair_flow_analysis_create(cfg, &binary, &analysis) == XAIR_OK);
+  bool found = false;
+  bool found_provenance = false;
+  bool saw_open = false;
+  bool caller_open = false;
+  for (size_t i = 0; i < xair_cfg_indirect_count(cfg); ++i) {
+    const xair_flow_result *result = nullptr;
+    assert(xair_flow_query_indirect(analysis, i, &result) == XAIR_OK);
+    saw_open |= result->has_unknown_remainder != 0;
+    const xair_indirect_resolution *resolution = xair_cfg_get_indirect(cfg, i);
+    const xair_cfg_edge *edge = xair_cfg_get_edge(cfg, resolution->edge);
+    const xair_cfg_node *node = edge ? xair_cfg_get_node(cfg, edge->src) : nullptr;
+    if (node && node->end == 0x10007u)
+      caller_open |= result->has_unknown_remainder != 0;
+    for (size_t j = 0; j < result->fact_count; ++j) {
+      const auto &fact = result->facts[j];
+      if (fact.kind != expected_provenance) continue;
+      if (expected_provenance == XAIR_FLOW_FACT_PARAMETER_ORIGIN)
+        found_provenance |= fact.argument_index == 0;
+      else if (expected_provenance == XAIR_FLOW_FACT_ENTRY_REGISTER)
+        found_provenance |= fact.argument_index == UINT32_MAX &&
+                            fact.base_register == XAIR_X86_RCX;
+      else found_provenance |= fact.evidence_va != 0;
+    }
+    for (size_t j = 0; j < result->candidate_count; ++j)
+      found |= result->candidates[j] == expected;
+  }
+#if XAIR_HAVE_ZYDIS
+  if (expect_concrete) assert(found);
+  else {
+    if (expected_provenance != XAIR_FLOW_FACT_STORE_WRITER) assert(!found);
+    assert(saw_open);
+  }
+  assert(found_provenance);
+  if (require_caller_open) assert(caller_open);
+#else
+  // The bootstrap frontend leaves this indirect transfer opaque.
+  (void)expect_concrete;
+  assert(saw_open);
+#endif
+  xair_flow_analysis_destroy(analysis);
+  xair_cfg_destroy(cfg);
+  xair_cfg_builder_destroy(builder);
+}
+
+void test_cross_call_return() {
+  uint8_t code[0x100];
+  std::memset(code, 0xcc, sizeof(code));
+  const uint8_t caller[] = {0xe8, 0x7b, 0, 0, 0, 0xff, 0xd0, 0xc3};
+  const uint8_t callee[] = {
+      0x48, 0xb8, 0xc0, 0x00, 0x01, 0x00, 0, 0, 0, 0, 0xc3};
+  std::memcpy(code, caller, sizeof(caller));
+  std::memcpy(code + 0x80, callee, sizeof(callee));
+  code[0xc0] = 0xc3;
+  check_cross_call_program(code, sizeof(code), 0x100c0,
+                           XAIR_FLOW_FACT_CALL_RETURN, true);
+}
+
+void test_cross_call_global_store() {
+  uint8_t code[0x100];
+  std::memset(code, 0xcc, sizeof(code));
+  const uint8_t caller[] = {
+      0xe8, 0x7b, 0, 0, 0,             // call helper
+      0x48, 0x8b, 0x05, 0, 0, 0, 0,    // mov rax,[global]
+      0xff, 0xd0, 0xc3};              // call rax; ret
+  const uint8_t callee[] = {
+      0x48, 0xb8, 0xc0, 0x00, 0x01, 0x00, 0, 0, 0, 0,
+      0x48, 0x89, 0x05, 0, 0, 0, 0,
+      0xc3};
+  std::memcpy(code, caller, sizeof(caller));
+  std::memcpy(code + 0x80, callee, sizeof(callee));
+  put_u32(code, 8, 0x11000u - 0x1000cu);
+  put_u32(code, 0x8d, 0x11000u - 0x10091u);
+  code[0xc0] = 0xc3;
+  check_cross_call_program(code, sizeof(code), 0x100c0,
+                           XAIR_FLOW_FACT_STORE_WRITER, false);
+}
+
+void test_bound_caller_argument() {
+  uint8_t code[0x100];
+  std::memset(code, 0xcc, sizeof(code));
+  const uint8_t caller[] = {
+      0x48, 0xb9, 0xc0, 0x00, 0x01, 0x00, 0, 0, 0, 0,
+      0xe8, 0x71, 0, 0, 0, 0xff, 0xd0, 0xc3};
+  const uint8_t callee[] = {0x48, 0x89, 0xc8, 0xc3};
+  std::memcpy(code, caller, sizeof(caller));
+  std::memcpy(code + 0x80, callee, sizeof(callee));
+  code[0xc0] = 0xc3;
+  check_cross_call_program(code, sizeof(code), 0x100c0,
+                           XAIR_FLOW_FACT_PARAMETER_ORIGIN, true);
+}
+
+void test_unbound_entry_register() {
+  uint8_t code[0x100];
+  std::memset(code, 0xcc, sizeof(code));
+  code[0] = 0xff;
+  code[1] = 0xd1;  // call rcx
+  code[2] = 0xc3;
+  check_cross_call_program(code, sizeof(code), 0,
+                           XAIR_FLOW_FACT_ENTRY_REGISTER, false);
+}
+
+void test_non_rax_callee_write_is_not_return() {
+  uint8_t code[0x100];
+  std::memset(code, 0xcc, sizeof(code));
+  const uint8_t caller[] = {0xe8, 0x7b, 0, 0, 0, 0xff, 0xd0, 0xc3};
+  const uint8_t callee[] = {
+      0x48, 0xb9, 0xc0, 0x00, 0x01, 0x00, 0, 0, 0, 0, 0xc3};
+  std::memcpy(code, caller, sizeof(caller));
+  std::memcpy(code + 0x80, callee, sizeof(callee));
+  code[0xc0] = 0xc3;
+  check_cross_call_program(code, sizeof(code), 0x100c0,
+                           XAIR_FLOW_FACT_CALL_RETURN, false);
+}
+
+void test_unresolved_callee_exit_keeps_return_open() {
+  uint8_t code[0x100];
+  std::memset(code, 0xcc, sizeof(code));
+  const uint8_t caller[] = {0xe8, 0x7b, 0, 0, 0, 0xff, 0xd0, 0xc3};
+  const uint8_t callee[] = {
+      0x85, 0xc9, 0x74, 0x0b,                 // test ecx,ecx; je indirect
+      0x48, 0xb8, 0xc0, 0x00, 0x01, 0x00, 0, 0, 0, 0,
+      0xc3,                                   // return concrete target
+      0xff, 0xe1};                            // jmp rcx
+  std::memcpy(code, caller, sizeof(caller));
+  std::memcpy(code + 0x80, callee, sizeof(callee));
+  code[0xc0] = 0xc3;
+  check_cross_call_program(code, sizeof(code), 0x100c0,
+                           XAIR_FLOW_FACT_CALL_RETURN, false, true);
+}
+
+void check_unresolved_global_transfer(const uint8_t *code,
+                                      size_t terminal_end,
+                                      uint64_t forbidden_candidate) {
+  uint8_t global[8]{};
+  uint8_t imports[8]{};
+  xair_binary_segment segments[3]{};
+  segments[0].va = 0x10000;
+  segments[0].mem_size = 0x100;
+  segments[0].file_size = 0x100;
+  segments[0].perms = XAIR_BINARY_PERM_READ | XAIR_BINARY_PERM_EXEC;
+  segments[0].bytes = const_cast<uint8_t *>(code);
+  segments[1].va = 0x11000;
+  segments[1].mem_size = sizeof(global);
+  segments[1].file_size = sizeof(global);
+  segments[1].perms = XAIR_BINARY_PERM_READ | XAIR_BINARY_PERM_WRITE;
+  segments[1].bytes = global;
+  segments[2].va = 0x12000;
+  segments[2].mem_size = sizeof(imports);
+  segments[2].file_size = sizeof(imports);
+  segments[2].perms = XAIR_BINARY_PERM_READ | XAIR_BINARY_PERM_WRITE;
+  segments[2].bytes = imports;
+  xair_binary_symbol symbol{};
+  symbol.va = 0x12000;
+  symbol.size = 8;
+  symbol.flags = XAIR_BINARY_SYMBOL_IMPORT | XAIR_BINARY_SYMBOL_EXTERNAL;
+  symbol.name = "MmAllocateContiguousMemory";
+  symbol.library = "ntoskrnl.exe";
+  xair_binary_view binary{};
+  binary.format = XAIR_BINARY_FORMAT_PE;
+  binary.arch = XAIR_ARCH_X86_64;
+  binary.entry = 0x10000;
+  binary.image_base = 0x10000;
+  binary.segments = segments;
+  binary.segment_count = 3;
+  binary.symbols = &symbol;
+  binary.symbol_count = 1;
+  xair_cfg_options options{};
+  xair_cfg_options_init(&options, XAIR_CFG_PROFILE_BALANCED);
+  options.flags = XAIR_CFG_BUILD_FAST_DIRECT;
+  options.arch = XAIR_ARCH_X86_64;
+  options.entry = binary.entry;
+  xair_cfg_builder *builder = nullptr;
+  xair_cfg *cfg = nullptr;
+  xair_cfg_stats stats{};
+  xair_error error{};
+  assert(xair_cfg_builder_create(&binary, &options, &builder) == XAIR_OK);
+  assert(xair_cfg_add_root(builder, binary.entry) == XAIR_OK);
+  assert(xair_cfg_build(builder, &cfg, &stats, &error) == XAIR_OK);
+  xair_flow_analysis *analysis = nullptr;
+  assert(xair_flow_analysis_create(cfg, &binary, &analysis) == XAIR_OK);
+  bool saw_site = false;
+  for (size_t i = 0; i < xair_cfg_indirect_count(cfg); ++i) {
+    const xair_indirect_resolution *resolution = xair_cfg_get_indirect(cfg, i);
+    const xair_cfg_edge *edge = xair_cfg_get_edge(cfg, resolution->edge);
+    const xair_cfg_node *node = xair_cfg_get_node(cfg, edge->src);
+    if (!node || node->end != 0x10000u + terminal_end) continue;
+    const xair_flow_result *result = nullptr;
+    assert(xair_flow_query_indirect(analysis, i, &result) == XAIR_OK);
+    assert(result->has_unknown_remainder != 0);
+    for (size_t j = 0; j < result->candidate_count; ++j)
+      assert(result->candidates[j] != forbidden_candidate);
+    saw_site = true;
+  }
+  assert(saw_site);
+  xair_flow_analysis_destroy(analysis);
+  xair_cfg_destroy(cfg);
+  xair_cfg_builder_destroy(builder);
+}
+
+void test_allocator_result_is_not_code_target() {
+  uint8_t code[0x100];
+  std::memset(code, 0xcc, sizeof(code));
+  const uint8_t program[] = {
+      0xff, 0x15, 0, 0, 0, 0,         // call [allocator import]
+      0x48, 0x89, 0x05, 0, 0, 0, 0,  // mov [global],rax
+      0xff, 0x25, 0, 0, 0, 0};        // jmp [global]
+  std::memcpy(code, program, sizeof(program));
+  put_u32(code, 2, 0x12000u - 0x10006u);
+  put_u32(code, 9, 0x11000u - 0x1000du);
+  put_u32(code, 15, 0x11000u - 0x10013u);
+  check_unresolved_global_transfer(code, 0x13, 0x10013);
+}
+
+void test_callback_stack_argument_is_not_target() {
+  uint8_t code[0x100];
+  std::memset(code, 0xcc, sizeof(code));
+  const uint8_t program[] = {
+      0x48, 0x8d, 0x0d, 0, 0, 0, 0,  // lea rcx,[callback]
+      0x48, 0x89, 0x4c, 0x24, 0x20,  // mov [rsp+0x20],rcx
+      0xff, 0x15, 0, 0, 0, 0,        // call [import]
+      0xff, 0x25, 0, 0, 0, 0};       // jmp [global]
+  std::memcpy(code, program, sizeof(program));
+  put_u32(code, 3, 0x10080u - 0x10007u);
+  put_u32(code, 14, 0x12000u - 0x10012u);
+  put_u32(code, 20, 0x11000u - 0x10018u);
+  code[0x80] = 0xc3;
+  check_unresolved_global_transfer(code, 0x18, 0x10080);
+}
+
+}  // namespace
+
+int main() {
+  test_store_load_indirect_call();
+  test_cross_call_return();
+  test_cross_call_global_store();
+  test_bound_caller_argument();
+  test_unbound_entry_register();
+  test_non_rax_callee_write_is_not_return();
+  test_unresolved_callee_exit_keeps_return_open();
+  test_allocator_result_is_not_code_target();
+  test_callback_stack_argument_is_not_target();
+  return 0;
+}

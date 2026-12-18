@@ -265,6 +265,7 @@ install(FILES
 
 if(XAIR_BUILD_ALL)
     add_subdirectory(cfg xair_cfg)
+    add_subdirectory(flow xair_flow)
     add_subdirectory(sym xair_sym)
     include(cmake/XAIRProgramExport.cmake)
 endif()

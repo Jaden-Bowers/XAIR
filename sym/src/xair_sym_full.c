@@ -105,8 +105,52 @@ xair_sym_status xair_sym_check_target_set(
         if (status == XAIR_SYM_OK)
             status = xair_sym_binary(state->context, XAIR_OP_AND, 1,
                 other, unequal, &next);
-        if (status != XAIR_SYM_OK) return status;
+        if (status != XAIR_SYM_OK) {
+            size_t reset;
+            for (reset = 0; reset < count; ++reset)
+                out_candidates[reset] = XAIR_SYM_UNKNOWN;
+            return status;
+        }
         other = next;
     }
-    return xair_sym_check_full(state, other, out_other, NULL, 0, NULL, NULL);
+    status = xair_sym_check_full(state, other, out_other, NULL, 0, NULL, NULL);
+    if (status != XAIR_SYM_OK) {
+        for (i = 0; i < count; ++i) out_candidates[i] = XAIR_SYM_UNKNOWN;
+        *out_other = XAIR_SYM_UNKNOWN;
+    }
+    return status;
+}
+
+xair_sym_status xair_sym_check_cfg_indirect_targets(
+    xair_sym_state *state, const xair_cfg *cfg, size_t indirect_index,
+    const uint64_t *candidates, size_t count,
+    xair_sym_sat *out_candidates, xair_sym_sat *out_other) {
+    const xair_indirect_resolution *resolution;
+    xair_sym_expr_id target = XAIR_SYM_INVALID_ID;
+    xair_sym_status status;
+    size_t i;
+    if (state == NULL || cfg == NULL || out_other == NULL ||
+        (count != 0 && (candidates == NULL || out_candidates == NULL)) ||
+        count > SIZE_MAX / sizeof(*out_candidates) ||
+        count > SIZE_MAX / sizeof(*candidates) ||
+        state->module != xair_cfg_module(cfg)) return XAIR_SYM_ERR_BAD_ARG;
+    if (count != 0 &&
+        (ranges_overlap(out_candidates, count * sizeof(*out_candidates),
+                        out_other, sizeof(*out_other)) ||
+         ranges_overlap(candidates, count * sizeof(*candidates),
+                        out_candidates, count * sizeof(*out_candidates)) ||
+         ranges_overlap(candidates, count * sizeof(*candidates),
+                        out_other, sizeof(*out_other)))) return XAIR_SYM_ERR_BAD_ARG;
+    *out_other = XAIR_SYM_UNKNOWN;
+    for (i = 0; i < count; ++i) out_candidates[i] = XAIR_SYM_UNKNOWN;
+    resolution = xair_cfg_get_indirect(cfg, indirect_index);
+    if (resolution == NULL)
+        return XAIR_SYM_ERR_BAD_ARG;
+    if (resolution->target_expr == XAIR_INVALID_ID)
+        return XAIR_SYM_ERR_UNSUPPORTED;
+    status = xair_sym_state_get_value(state, resolution->target_expr, &target);
+    if (status == XAIR_SYM_ERR_BAD_ARG) return XAIR_SYM_ERR_UNSUPPORTED;
+    if (status != XAIR_SYM_OK) return status;
+    return xair_sym_check_target_set(state, target, candidates, count,
+                                     out_candidates, out_other);
 }

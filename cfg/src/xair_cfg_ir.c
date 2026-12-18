@@ -660,10 +660,16 @@ static xair_status set_cbranch_for_node(xair_cfg *cfg,
 
 static xair_status set_return_for_node(xair_cfg *cfg,
                                        xair_cfg_lift_state *states,
-                                       xair_cfg_node_id src) {
-  return xair_set_return(cfg->module, cfg->nodes[src].ir_block,
-                         states[src].lift.return_values,
-                         states[src].lift.return_count);
+                                       xair_arch arch, xair_cfg_node_id src) {
+  xair_value_id values[XAIR_LIFT_MAX_RETURNS + 1u];
+  xair_status status = source_reg_value(cfg, states, arch, src, XAIR_X86_RAX,
+                                        &values[0]);
+  if (status != XAIR_OK)
+    return status;
+  memcpy(values + 1u, states[src].lift.return_values,
+         states[src].lift.return_count * sizeof(values[0]));
+  return xair_set_return(cfg->module, cfg->nodes[src].ir_block, values,
+                         states[src].lift.return_count + 1u);
 }
 
 static xair_status set_tailcall_for_node(const xair_binary_view *binary,
@@ -783,7 +789,7 @@ static xair_status set_terminator_for_node(const xair_binary_view *binary,
   }
   edge = find_edge_mut(cfg, node, XAIR_EDGE_RETURN);
   if (edge != NULL) {
-    return set_return_for_node(cfg, states, src);
+    return set_return_for_node(cfg, states, arch, src);
   }
   edge = find_edge_mut(cfg, node, XAIR_EDGE_INDIRECT_CALL);
   if (edge != NULL) {
@@ -853,6 +859,14 @@ xair_status xair_cfg_integrate_ir(const xair_binary_view *binary,
   }
   for (i = 0; i < cfg->indirect_count; ++i) {
     xair_indirect_resolution *resolution = &cfg->indirects[i];
+    if (resolution->edge < cfg->edge_count) {
+      xair_cfg_edge *edge = &cfg->edges[resolution->edge];
+      if (edge->src < cfg->node_count && states[edge->src].lifted &&
+          states[edge->src].lift.indirect_target != XAIR_INVALID_ID) {
+        resolution->target_expr = states[edge->src].lift.indirect_target;
+        edge->target_expr = resolution->target_expr;
+      }
+    }
     if (resolution->kind == XAIR_INDIRECT_SWITCH &&
         resolution->index_register < XAIR_X86_REG_COUNT &&
         resolution->edge < cfg->edge_count) {
@@ -869,6 +883,20 @@ xair_status xair_cfg_integrate_ir(const xair_binary_view *binary,
           free(states);
           return status;
         }
+      }
+    }
+  }
+  /* A CFG return carries the architectural return register first. Create its
+   * block parameter before predecessor arguments are wired. */
+  for (i = 0; i < cfg->node_count; ++i) {
+    if (states[i].lifted &&
+        node_has_edge_kind(cfg, &cfg->nodes[i], XAIR_EDGE_RETURN)) {
+      xair_value_id ignored = XAIR_INVALID_ID;
+      status = source_reg_value(cfg, states, arch, (xair_cfg_node_id)i,
+                                XAIR_X86_RAX, &ignored);
+      if (status != XAIR_OK) {
+        free(states);
+        return status;
       }
     }
   }

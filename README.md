@@ -7,6 +7,8 @@ it across function calls, and check whether a program can reach a particular sta
 ## Capabilities
 
 - Read PE and ELF binaries and recover [control-flow graphs](cfg/README.md).
+- Trace indirect call and jump targets with [XAIR Flow](flow/README.md),
+  including pointer origins, direct-call effects, and open target sets.
 - Parse C and C++ with Clang and export [program graphs](python/README.md) for
   Python queries or downstream tools.
 - Track data dependencies, memory operations, and path constraints with
@@ -19,6 +21,8 @@ it across function calls, and check whether a program can reach a particular sta
 XAIR lifts machine instructions into an intermediate representation of values,
 operations, and control transfers. The source frontend uses Clang to recover
 types, expressions, and control flow. Both can export a common program graph.
+XAIR Flow traces a queried transfer backward through the lifted representation
+and keeps unresolved inputs explicit.
 
 The optional source verifier checks a condition under the supplied input bounds
 and memory assumptions. A **reachable** result includes a concrete witness.
@@ -42,6 +46,7 @@ command requires Clang on your path.
 
 ```sh
 ./build/xair analyze --json --fast --graph-only ./build/xair_case_run
+./build/xair_flow/xair_flow_dump ./driver.sys
 cd python
 python -m xair examples/main.c examples/helper.c -o graph.json -- -std=c11
 ```
@@ -105,10 +110,12 @@ For a symbolic callback pointer, `xair_sym_wdm_dispatch_target_expr` returns
 the 64-bit expression so the caller can check candidate entry addresses with
 the solver. `xair_sym_check_target_set` tests each proposed address against
 the full path constraints and reports whether another target remains feasible.
-The CLI does not automate this handoff.
+`xair_sym_check_cfg_indirect_targets` uses the transfer's lifted target value
+for a path state at that call or jump. Use it with candidates returned by
+`xair_flow_query_indirect`; `xair_flow_dump` reports the static evidence.
 
 With Visual Studio, use `build/Release/xair.exe`. For an embedded application,
-link the CMake targets `XAIR::xair`, `XAIR::cfg`, and `XAIR::sym`. The optional
+link the CMake targets `XAIR::xair`, `XAIR::cfg`, `XAIR::flow`, and `XAIR::sym`. The optional
 [`XAIR::verify` target](verify/README.md) provides a C API and C++ wrapper.
 
 ## Attribution

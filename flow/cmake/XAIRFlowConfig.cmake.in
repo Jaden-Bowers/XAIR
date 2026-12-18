@@ -1,0 +1,6 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(XAIRCFG CONFIG)
+include("${CMAKE_CURRENT_LIST_DIR}/XAIRFlowTargets.cmake")
+check_required_components(XAIRFlow)

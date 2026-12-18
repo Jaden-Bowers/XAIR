@@ -448,6 +448,15 @@ xair_sym_status xair_sym_check_target_set(
     xair_sym_state *state, xair_sym_expr_id target,
     const uint64_t *candidates, size_t count,
     xair_sym_sat *out_candidates, xair_sym_sat *out_other);
+/* Check candidate addresses for a lifted CFG indirect transfer using the
+ * transfer's target expression in this state. The caller must have executed
+ * to the transfer and bound that expression. Results are conditional on this
+ * path; they do not establish whole-binary coverage. `out_other` checks all
+ * targets outside the supplied set for the modeled path. */
+xair_sym_status xair_sym_check_cfg_indirect_targets(
+    xair_sym_state *state, const xair_cfg *cfg, size_t indirect_index,
+    const uint64_t *candidates, size_t count,
+    xair_sym_sat *out_candidates, xair_sym_sat *out_other);
 /* Call before a load/store adds its validity assumption. SAT means the path
  * permits an unmapped byte or a missing permission. Pass XAIR_BINARY_PERM_READ
  * or XAIR_BINARY_PERM_WRITE. Addresses up to 64 bits are zero-extended.

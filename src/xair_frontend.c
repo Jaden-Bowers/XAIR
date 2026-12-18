@@ -943,7 +943,9 @@ static xair_status x86_lift_direct_call(x86_lift_state *state, uint64_t target) 
 }
 
 static xair_status x86_lift_indirect_call(x86_lift_state *state, xair_value_id target) {
-    return x86_lift_call(state, 0, target);
+    xair_status status = x86_lift_call(state, 0, target);
+    if (status == XAIR_OK) state->result->indirect_target = target;
+    return status;
 }
 
 static xair_status x86_finish_fallthrough(x86_lift_state *state) {

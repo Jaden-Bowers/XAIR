@@ -1,0 +1,995 @@
+#include "xair_flow/xair_flow.h"
+#include "xair/xair_frontend.h"
+
+#include "xair_flow_targets.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <deque>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr size_t kMaxValues = 64;
+constexpr size_t kMaxSteps = 4096;
+constexpr size_t kMaxPredecessors = 256;
+
+xair_flow_fact empty_fact() {
+  xair_flow_fact fact{};
+  fact.argument_index = UINT32_MAX;
+  fact.base_register = UINT8_MAX;
+  return fact;
+}
+
+struct Values {
+  std::vector<uint64_t> numbers;
+  std::vector<xair_flow_fact> facts;
+  bool open = false;
+  bool budget_limited = false;
+};
+
+void add_fact(Values &values, const xair_flow_fact &fact) {
+  for (const xair_flow_fact &existing : values.facts) {
+    if (existing.kind == fact.kind && existing.address == fact.address &&
+        existing.slot_address == fact.slot_address &&
+        existing.byte_offset == fact.byte_offset &&
+        existing.argument_index == fact.argument_index &&
+        existing.base_register == fact.base_register &&
+        existing.evidence_va == fact.evidence_va) return;
+  }
+  if (values.facts.size() == kMaxValues) {
+    values.open = true;
+    values.budget_limited = true;
+    return;
+  }
+  values.facts.push_back(fact);
+}
+
+void add_number(Values &values, uint64_t number) {
+  if (std::find(values.numbers.begin(), values.numbers.end(), number) !=
+      values.numbers.end()) return;
+  if (values.numbers.size() == kMaxValues) {
+    values.open = true;
+    values.budget_limited = true;
+    return;
+  }
+  values.numbers.push_back(number);
+}
+
+void merge(Values &dst, const Values &src) {
+  dst.open |= src.open;
+  dst.budget_limited |= src.budget_limited;
+  for (uint64_t number : src.numbers) add_number(dst, number);
+  for (const auto &fact : src.facts) add_fact(dst, fact);
+}
+
+struct ResultStorage {
+  std::vector<xair_flow_fact> facts;
+  std::vector<uint64_t> candidates;
+  std::deque<std::string> names;
+  xair_flow_result view{};
+  bool ready = false;
+
+  void add_candidate(uint64_t target) {
+    if (std::find(candidates.begin(), candidates.end(), target) ==
+        candidates.end()) candidates.push_back(target);
+  }
+
+  void finish(bool open, bool budget_limited = false) {
+    std::sort(candidates.begin(), candidates.end());
+    view.facts = facts.empty() ? nullptr : facts.data();
+    view.fact_count = facts.size();
+    view.candidates = candidates.empty() ? nullptr : candidates.data();
+    view.candidate_count = candidates.size();
+    view.has_unknown_remainder = open ? 1u : 0u;
+    view.budget_limited = budget_limited ? 1u : 0u;
+    ready = true;
+  }
+};
+
+}  // namespace
+
+struct xair_flow_analysis {
+  const xair_cfg *cfg = nullptr;
+  const xair_binary_view *binary = nullptr;
+  const xair_module *module = nullptr;
+  std::unordered_multimap<uint64_t, xair_flow::TargetHint> hints;
+  std::vector<std::unique_ptr<ResultStorage>> results;
+  std::mutex query_mutex;
+  struct ParamOwner {
+    xair_block_id block = XAIR_INVALID_ID;
+    uint32_t index = 0;
+  };
+  std::vector<ParamOwner> parameters;
+  std::vector<std::vector<xair_block_id>> predecessors;
+  std::unordered_map<uint64_t, size_t> function_by_entry;
+  std::vector<std::vector<xair_block_id>> function_returns;
+  std::vector<uint8_t> function_incomplete;
+  std::vector<xair_block_id> function_entry_blocks;
+};
+
+namespace {
+
+class Tracer {
+ public:
+  explicit Tracer(const xair_flow_analysis &analysis) : analysis_(analysis) {}
+
+  Values trace(xair_value_id value) {
+    if (!analysis_.module || value == XAIR_INVALID_ID ||
+        value >= xair_module_value_count(analysis_.module)) return unknown();
+    if (++steps_ > kMaxSteps) return limited();
+    if (!active_.insert(value).second) return unknown();
+    Values result = trace_impl(value);
+    active_.erase(value);
+    return result;
+  }
+
+ private:
+  const xair_flow_analysis &analysis_;
+  size_t steps_ = 0;
+  std::unordered_set<xair_value_id> active_;
+  std::unordered_set<uint64_t> active_calls_;
+  using Binding = std::pair<xair_value_id, uint32_t>;
+  std::vector<std::unordered_map<std::string, Binding>> frames_;
+  std::vector<xair_block_id> frame_entry_blocks_;
+
+  static Values unknown() {
+    Values result;
+    result.open = true;
+    return result;
+  }
+
+  static Values limited() {
+    Values result = unknown();
+    result.budget_limited = true;
+    return result;
+  }
+
+  uint64_t evidence(xair_op_id op) const {
+    xair_op_view_v3 view{};
+    xair_source_record source{};
+    if (xair_module_get_op_v3(analysis_.module, op, &view) != XAIR_OK ||
+        view.source == XAIR_INVALID_SOURCE_ID ||
+        xair_module_get_source(analysis_.module, view.source, &source) !=
+            XAIR_OK) return 0;
+    return source.location.instruction_va;
+  }
+
+  static uint8_t register_id(const char *name) {
+    if (!name) return UINT8_MAX;
+    for (uint8_t i = 0; i < XAIR_X86_REG_COUNT; ++i)
+      if (std::string(name) == xair_x86_reg_name(static_cast<xair_x86_reg>(i)))
+        return i;
+    return UINT8_MAX;
+  }
+
+  Values trace_parameter(xair_value_id value) {
+    const xair_module *module = analysis_.module;
+    if (value >= analysis_.parameters.size()) return unknown();
+    const auto owner = analysis_.parameters[value];
+    if (owner.block == XAIR_INVALID_ID ||
+        owner.block >= analysis_.predecessors.size()) return unknown();
+    const auto &predecessors = analysis_.predecessors[owner.block];
+    if (predecessors.empty()) return trace_call_argument(value);
+    if (predecessors.size() > kMaxPredecessors) return limited();
+    Values joined;
+    for (xair_block_id predecessor : predecessors) {
+      xair_term_view term{};
+      if (xair_block_terminator(module, predecessor, &term) != XAIR_OK) {
+        joined.open = true;
+        continue;
+      }
+      bool matched = false;
+      if (term.true_target == owner.block &&
+          owner.index < term.true_arg_count) {
+        merge(joined, trace(term.true_args[owner.index]));
+        matched = true;
+      }
+      if (term.kind == XAIR_TERM_VIEW_CBRANCH &&
+          term.false_target == owner.block &&
+          owner.index < term.false_arg_count) {
+        merge(joined, trace(term.false_args[owner.index]));
+        matched = true;
+      }
+      if (!matched) joined.open = true;
+    }
+    return joined;
+  }
+
+  Values trace_call_argument(xair_value_id value) {
+    const char *name = xair_value_name(analysis_.module, value);
+    Values result = unknown();
+    if (!name) return result;
+    xair_flow_fact fact = empty_fact();
+    fact.kind = XAIR_FLOW_FACT_ENTRY_REGISTER;
+    fact.argument_index = UINT32_MAX;
+    fact.base_register = register_id(name);
+    if (!frames_.empty() && value < analysis_.parameters.size() &&
+        analysis_.parameters[value].block == frame_entry_blocks_.back()) {
+      const auto it = frames_.back().find(name);
+      if (it != frames_.back().end()) {
+        result = trace(it->second.first);
+        fact.kind = XAIR_FLOW_FACT_PARAMETER_ORIGIN;
+        fact.argument_index = it->second.second;
+      }
+    }
+    add_fact(result, fact);
+    return result;
+  }
+
+  const xair_function *find_function(uint64_t address, size_t *out_index) {
+    auto it = analysis_.function_by_entry.find(address);
+    if (it == analysis_.function_by_entry.end() ||
+        it->second == SIZE_MAX) return nullptr;
+    *out_index = it->second;
+    return xair_cfg_get_function(analysis_.cfg,
+                                 static_cast<xair_function_id>(*out_index));
+  }
+
+  std::unordered_map<std::string, Binding> call_bindings(
+      xair_op_id op, const xair_op_attributes &attributes) {
+    static const char *win64[] = {"rcx", "rdx", "r8", "r9"};
+    static const char *sysv[] = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+    const char *const *names = nullptr;
+    size_t name_count = 0;
+    if (attributes.calling_convention == XAIR_CC_WIN64) {
+      names = win64;
+      name_count = 4;
+    } else if (attributes.calling_convention == XAIR_CC_SYSV_X64) {
+      names = sysv;
+      name_count = 6;
+    }
+    const xair_value_id *inputs = nullptr;
+    size_t count = 0;
+    std::unordered_map<std::string, Binding> bindings;
+    if (xair_op_inputs(analysis_.module, op, &inputs, &count) != XAIR_OK)
+      return bindings;
+    for (size_t i = 0; i < std::min(count, name_count); ++i)
+      bindings.emplace(names[i], Binding{inputs[i], static_cast<uint32_t>(i)});
+    return bindings;
+  }
+
+  Values trace_call_return(xair_op_id op) {
+    xair_op_attributes attributes{};
+    if (xair_op_attributes_get(analysis_.module, op, &attributes) != XAIR_OK)
+      return unknown();
+    if (attributes.call_kind != XAIR_CALL_DIRECT_INTERNAL ||
+        attributes.direct_target == 0) {
+      Values result = unknown();
+      xair_flow_fact fact = empty_fact();
+      fact.kind = XAIR_FLOW_FACT_EXTERNAL_RETURN;
+      fact.address = attributes.direct_target;
+      fact.evidence_va = evidence(op);
+      add_fact(result, fact);
+      return result;
+    }
+    size_t function_index = 0;
+    const xair_function *function = find_function(attributes.direct_target,
+                                                  &function_index);
+    if (!function || !active_calls_.insert(attributes.direct_target).second)
+      return unknown();
+    frames_.push_back(call_bindings(op, attributes));
+    frame_entry_blocks_.push_back(analysis_.function_entry_blocks[function_index]);
+    Values joined;
+    joined.open = analysis_.function_incomplete[function_index] != 0;
+    const auto &returns = analysis_.function_returns[function_index];
+    if (returns.empty()) joined.open = true;
+    if (returns.size() > kMaxSteps) {
+      joined.open = true;
+      joined.budget_limited = true;
+    }
+    else for (xair_block_id block : returns) {
+      xair_term_view term{};
+      if (xair_block_terminator(analysis_.module, block, &term) !=
+          XAIR_OK) {
+        joined.open = true;
+        continue;
+      }
+      if (term.true_arg_count == 0)
+        joined.open = true;
+      else merge(joined, trace(term.true_args[0]));
+    }
+    frames_.pop_back();
+    frame_entry_blocks_.pop_back();
+    active_calls_.erase(attributes.direct_target);
+    xair_flow_fact fact = empty_fact();
+    fact.kind = XAIR_FLOW_FACT_CALL_RETURN;
+    fact.address = attributes.direct_target;
+    fact.evidence_va = evidence(op);
+    add_fact(joined, fact);
+    return joined;
+  }
+
+  Values trace_call_store(xair_op_id op, uint64_t location, size_t bytes) {
+    xair_op_attributes attributes{};
+    if (xair_op_attributes_get(analysis_.module, op, &attributes) != XAIR_OK ||
+        attributes.call_kind != XAIR_CALL_DIRECT_INTERNAL ||
+        attributes.direct_target == 0)
+      return unknown();
+    size_t function_index = 0;
+    const xair_function *function = find_function(attributes.direct_target,
+                                                  &function_index);
+    if (!function || !active_calls_.insert(attributes.direct_target).second)
+      return unknown();
+    frames_.push_back(call_bindings(op, attributes));
+    frame_entry_blocks_.push_back(analysis_.function_entry_blocks[function_index]);
+    size_t node_count = 0;
+    const xair_cfg_node_id *nodes = xair_cfg_function_nodes(
+        analysis_.cfg, static_cast<xair_function_id>(function_index),
+        &node_count);
+    Values joined;
+    joined.open = true;  // A callee write is only a may-effect here.
+    if (node_count > kMaxSteps) joined.budget_limited = true;
+    if (nodes && node_count <= kMaxSteps) for (size_t i = 0; i < node_count; ++i) {
+      const xair_cfg_node *node = xair_cfg_get_node(analysis_.cfg, nodes[i]);
+      if (!node || node->ir_block == XAIR_INVALID_ID) continue;
+      const xair_op_id *ops = nullptr;
+      size_t op_count = 0;
+      if (xair_block_ops(analysis_.module, node->ir_block, &ops, &op_count) !=
+          XAIR_OK) continue;
+      for (size_t j = 0; j < op_count && ++steps_ <= kMaxSteps; ++j) {
+        xair_op_view_v3 view{};
+        const xair_value_id *inputs = nullptr;
+        size_t count = 0;
+        if (xair_module_get_op_v3(analysis_.module, ops[j], &view) != XAIR_OK ||
+            view.opcode != XAIR_OP_STORE ||
+            xair_op_inputs(analysis_.module, ops[j], &inputs, &count) !=
+                XAIR_OK || count < 3)
+          continue;
+        Values addresses = trace(inputs[1]);
+        xair_op_attributes store_attributes{};
+        if (xair_op_attributes_get(analysis_.module, ops[j],
+                                   &store_attributes) != XAIR_OK) continue;
+        if (store_attributes.width_bits / 8u != bytes) continue;
+        if (!addresses.open && addresses.numbers.size() == 1 &&
+            addresses.numbers[0] == location) {
+          Values data = trace(inputs[2]);
+          if (!data.open && !data.numbers.empty()) {
+            merge(joined, data);
+            xair_flow_fact fact = empty_fact();
+            fact.kind = XAIR_FLOW_FACT_STORE_WRITER;
+            fact.slot_address = location;
+            fact.evidence_va = evidence(ops[j]);
+            add_fact(joined, fact);
+          }
+        }
+      }
+    }
+    if (steps_ > kMaxSteps) joined.budget_limited = true;
+    frames_.pop_back();
+    frame_entry_blocks_.pop_back();
+    active_calls_.erase(attributes.direct_target);
+    return joined;
+  }
+
+  bool object_origin(xair_value_id value, uint8_t *out_register,
+                     int64_t *out_offset, unsigned depth = 0) {
+    if (depth > 8 || value == XAIR_INVALID_ID ||
+        value >= xair_module_value_count(analysis_.module)) return false;
+    xair_op_id op = XAIR_INVALID_ID;
+    if (xair_value_definition(analysis_.module, value, &op) != XAIR_OK)
+      return false;
+    if (op == XAIR_INVALID_ID) {
+      const uint8_t reg = register_id(xair_value_name(analysis_.module, value));
+      if (reg == UINT8_MAX) return false;
+      *out_register = reg;
+      *out_offset = 0;
+      return true;
+    }
+    xair_op_view_v3 view{};
+    const xair_value_id *inputs = nullptr;
+    size_t count = 0;
+    if (xair_module_get_op_v3(analysis_.module, op, &view) != XAIR_OK ||
+        xair_op_inputs(analysis_.module, op, &inputs, &count) != XAIR_OK)
+      return false;
+    if ((view.opcode == XAIR_OP_INT_TO_ADDR ||
+         view.opcode == XAIR_OP_ADDR_TO_INT || view.opcode == XAIR_OP_ZEXT) &&
+        count >= 1)
+      return object_origin(inputs[0], out_register, out_offset, depth + 1);
+    if ((view.opcode == XAIR_OP_ADD || view.opcode == XAIR_OP_SUB ||
+         view.opcode == XAIR_OP_ADDR_ADD || view.opcode == XAIR_OP_ADDR_SUB) &&
+        count >= 2) {
+      for (size_t constant_side = 0; constant_side < 2; ++constant_side) {
+        if (constant_side == 0 &&
+            (view.opcode == XAIR_OP_SUB ||
+             view.opcode == XAIR_OP_ADDR_SUB)) continue;
+        xair_op_id constant_op = XAIR_INVALID_ID;
+        if (xair_value_definition(analysis_.module, inputs[constant_side],
+                                  &constant_op) != XAIR_OK ||
+            constant_op == XAIR_INVALID_ID) continue;
+        xair_op_view_v3 constant_view{};
+        if (xair_module_get_op_v3(analysis_.module, constant_op,
+                                  &constant_view) != XAIR_OK ||
+            constant_view.opcode != XAIR_OP_CONST_U64) continue;
+        uint64_t constant = 0, high = 0;
+        if (xair_op_immediate_wide(analysis_.module, constant_op, &constant,
+                                   &high) != XAIR_OK) continue;
+        const int64_t signed_constant = static_cast<int64_t>(constant);
+        if (signed_constant < -1048576 || signed_constant > 1048576) continue;
+        int64_t base_offset = 0;
+        uint8_t base_register = UINT8_MAX;
+        if (!object_origin(inputs[1 - constant_side], &base_register,
+                           &base_offset, depth + 1)) continue;
+        const int64_t delta = (view.opcode == XAIR_OP_SUB ||
+                               view.opcode == XAIR_OP_ADDR_SUB) ?
+            -signed_constant : signed_constant;
+        if (base_offset + delta < -1048576 ||
+            base_offset + delta > 1048576) continue;
+        *out_register = base_register;
+        *out_offset = base_offset + delta;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Values trace_load(xair_op_id load_op, xair_value_id memory, xair_value_id address,
+                    const xair_op_attributes &attributes) {
+    Values addresses = trace(address);
+    Values result;
+    result.open = addresses.open;
+    result.budget_limited = addresses.budget_limited;
+    for (const auto &fact : addresses.facts) add_fact(result, fact);
+    uint8_t base_register = UINT8_MAX;
+    int64_t byte_offset = 0;
+    if (object_origin(address, &base_register, &byte_offset)) {
+      xair_flow_fact fact = empty_fact();
+      fact.kind = (base_register == XAIR_X86_RSP ||
+                   base_register == XAIR_X86_RBP) ?
+          XAIR_FLOW_FACT_STACK_SLOT : XAIR_FLOW_FACT_OBJECT_SLOT;
+      fact.base_register = base_register;
+      fact.byte_offset = byte_offset;
+      fact.evidence_va = evidence(load_op);
+      add_fact(result, fact);
+    }
+    const uint16_t width = attributes.width_bits;
+    const size_t bytes = width == 0 ?
+        (analysis_.binary->arch == XAIR_ARCH_X86_64 ? 8u : 4u) : width / 8u;
+    if (bytes != 4u && bytes != 8u) return unknown();
+    for (uint64_t location : addresses.numbers) {
+      Values at = trace_memory(memory, location, bytes);
+      const xair_binary_segment *segment = xair_binary_view_find_segment(
+          analysis_.binary, location, 0);
+      if (segment) {
+        xair_flow_fact slot_fact = empty_fact();
+        slot_fact.kind = XAIR_FLOW_FACT_GLOBAL_SLOT;
+        slot_fact.slot_address = location;
+        slot_fact.evidence_va = evidence(load_op);
+        add_fact(result, slot_fact);
+      }
+      if (segment && (segment->perms & XAIR_BINARY_PERM_WRITE))
+        at.open = true;
+      if (at.open) {
+        if (segment && (segment->perms & XAIR_BINARY_PERM_READ) &&
+            !(segment->perms & XAIR_BINARY_PERM_WRITE)) {
+          uint8_t raw[8]{};
+          if (xair_binary_view_read(analysis_.binary, location, raw, bytes) ==
+              XAIR_OK) {
+            uint64_t loaded = 0;
+            for (size_t i = 0; i < bytes; ++i)
+              loaded |= static_cast<uint64_t>(raw[i]) << (i * 8u);
+            add_number(at, loaded);
+          }
+        }
+      }
+      merge(result, at);
+    }
+    if (addresses.numbers.empty()) result.open = true;
+    return result;
+  }
+
+  Values trace_memory(xair_value_id memory, uint64_t location, size_t bytes) {
+    if (memory == XAIR_INVALID_ID ||
+        memory >= xair_module_value_count(analysis_.module)) return unknown();
+    if (++steps_ > kMaxSteps) return limited();
+    if (!active_.insert(memory).second) return unknown();
+    xair_op_id op = XAIR_INVALID_ID;
+    Values result = unknown();
+    if (xair_value_definition(analysis_.module, memory, &op) == XAIR_OK &&
+        op == XAIR_INVALID_ID) {
+      result = trace_memory_parameter(memory, location, bytes);
+    } else if (op != XAIR_INVALID_ID) {
+      xair_op_view_v3 view{};
+      const xair_value_id *inputs = nullptr;
+      size_t count = 0;
+      if (xair_module_get_op_v3(analysis_.module, op, &view) == XAIR_OK &&
+          xair_op_inputs(analysis_.module, op, &inputs, &count) == XAIR_OK) {
+        if (view.opcode == XAIR_OP_STORE && count >= 3) {
+          Values addresses = trace(inputs[1]);
+          xair_op_attributes store_attributes{};
+          if (xair_op_attributes_get(analysis_.module, op,
+                                     &store_attributes) != XAIR_OK) {
+            active_.erase(memory);
+            return unknown();
+          }
+          const size_t store_bytes = store_attributes.width_bits / 8u;
+          const bool exact_match = !addresses.open &&
+              addresses.numbers.size() == 1 &&
+              addresses.numbers[0] == location && store_bytes == bytes;
+          if (exact_match) {
+            result = trace(inputs[2]);
+            xair_flow_fact fact = empty_fact();
+            fact.kind = XAIR_FLOW_FACT_STORE_WRITER;
+            fact.slot_address = location;
+            fact.evidence_va = evidence(op);
+            add_fact(result, fact);
+          } else {
+            result = trace_memory(inputs[0], location, bytes);
+            result.budget_limited |= addresses.budget_limited;
+            bool may_overlap = addresses.open ||
+                               addresses.numbers.size() != 1 ||
+                               store_bytes == 0;
+            for (uint64_t store_address : addresses.numbers) {
+              may_overlap |= store_address <= location ?
+                  location - store_address < store_bytes :
+                  store_address - location < bytes;
+            }
+            if (may_overlap)
+              result.open = true;
+          }
+        } else if (view.opcode == XAIR_OP_MEMORY_BARRIER && count >= 1) {
+          result = trace_memory(inputs[0], location, bytes);
+        } else if (view.opcode == XAIR_OP_CALL && count >= 1) {
+          result = trace_call_store(op, location, bytes);
+          for (size_t input = 0; input < count; ++input) {
+            if (xair_value_type(analysis_.module, inputs[input]).kind ==
+                XAIR_TYPE_MEM) {
+              merge(result, trace_memory(inputs[input], location, bytes));
+              break;
+            }
+          }
+          result.open = true;
+        }
+      }
+    }
+    active_.erase(memory);
+    return result;
+  }
+
+  Values trace_memory_parameter(xair_value_id value, uint64_t location,
+                                size_t bytes) {
+    const xair_module *module = analysis_.module;
+    if (value >= analysis_.parameters.size()) return unknown();
+    const auto owner = analysis_.parameters[value];
+    if (owner.block == XAIR_INVALID_ID ||
+        owner.block >= analysis_.predecessors.size()) return unknown();
+    const auto &predecessors = analysis_.predecessors[owner.block];
+    if (predecessors.empty()) return unknown();
+    if (predecessors.size() > kMaxPredecessors) return limited();
+    Values joined;
+    for (xair_block_id predecessor : predecessors) {
+      xair_term_view term{};
+      if (xair_block_terminator(module, predecessor, &term) != XAIR_OK) {
+        joined.open = true;
+        continue;
+      }
+      bool matched = false;
+      if (term.true_target == owner.block &&
+          owner.index < term.true_arg_count) {
+        merge(joined, trace_memory(term.true_args[owner.index], location,
+                                   bytes));
+        matched = true;
+      }
+      if (term.kind == XAIR_TERM_VIEW_CBRANCH &&
+          term.false_target == owner.block &&
+          owner.index < term.false_arg_count) {
+        merge(joined, trace_memory(term.false_args[owner.index], location,
+                                   bytes));
+        matched = true;
+      }
+      if (!matched) joined.open = true;
+    }
+    return joined;
+  }
+
+  Values trace_impl(xair_value_id value) {
+    xair_op_id op = XAIR_INVALID_ID;
+    if (xair_value_definition(analysis_.module, value, &op) != XAIR_OK)
+      return unknown();
+    if (op == XAIR_INVALID_ID) return trace_parameter(value);
+    xair_op_view_v3 view{};
+    const xair_value_id *inputs = nullptr;
+    size_t count = 0;
+    if (xair_module_get_op_v3(analysis_.module, op, &view) != XAIR_OK ||
+        xair_op_inputs(analysis_.module, op, &inputs, &count) != XAIR_OK)
+      return unknown();
+    if (view.opcode == XAIR_OP_CONST_U64) {
+      uint64_t low = 0, high = 0;
+      if (xair_op_immediate_wide(analysis_.module, op, &low, &high) != XAIR_OK)
+        return unknown();
+      Values result;
+      add_number(result, low);
+      return result;
+    }
+    if (view.opcode == XAIR_OP_SELECT && count >= 3) {
+      Values condition = trace(inputs[0]);
+      if (!condition.open && !condition.numbers.empty()) {
+        const bool has_zero = std::find(condition.numbers.begin(),
+            condition.numbers.end(), 0) != condition.numbers.end();
+        const bool has_nonzero = std::any_of(condition.numbers.begin(),
+            condition.numbers.end(), [](uint64_t n) { return n != 0; });
+        if (!has_zero) return trace(inputs[1]);
+        if (!has_nonzero) return trace(inputs[2]);
+      }
+      Values result = trace(inputs[1]);
+      merge(result, trace(inputs[2]));
+      result.open |= condition.open || condition.numbers.empty();
+      result.budget_limited |= condition.budget_limited;
+      for (const auto &fact : condition.facts) add_fact(result, fact);
+      return result;
+    }
+    if ((view.opcode == XAIR_OP_INT_TO_ADDR ||
+         view.opcode == XAIR_OP_ADDR_TO_INT || view.opcode == XAIR_OP_ZEXT ||
+         view.opcode == XAIR_OP_TRUNC) && count >= 1) {
+      Values result = trace(inputs[0]);
+      const xair_type type = xair_value_type(analysis_.module, value);
+      if (type.bits > 0 && type.bits < 64) {
+        const uint64_t mask = (UINT64_C(1) << type.bits) - 1;
+        for (uint64_t &number : result.numbers) number &= mask;
+      }
+      return result;
+    }
+    if ((view.opcode == XAIR_OP_ADD || view.opcode == XAIR_OP_SUB ||
+         view.opcode == XAIR_OP_ADDR_ADD || view.opcode == XAIR_OP_ADDR_SUB ||
+         view.opcode == XAIR_OP_AND || view.opcode == XAIR_OP_OR) && count >= 2) {
+      Values lhs = trace(inputs[0]);
+      Values rhs = trace(inputs[1]);
+      Values result;
+      result.open = lhs.open || rhs.open;
+      result.budget_limited = lhs.budget_limited || rhs.budget_limited;
+      for (const auto &fact : lhs.facts) add_fact(result, fact);
+      for (const auto &fact : rhs.facts) add_fact(result, fact);
+      // A Cartesian product invents combinations when two independently
+      // traced values have correlated paths. Only identical SSA operands are
+      // known to share the same choice.
+      if (inputs[0] != inputs[1] && lhs.numbers.size() > 1 &&
+          rhs.numbers.size() > 1) {
+        result.open = true;
+        return result;
+      }
+      const xair_type result_type = xair_value_type(analysis_.module, value);
+      if (result_type.bits == 0 || result_type.bits > 64) {
+        result.open = true;
+        return result;
+      }
+      const uint64_t mask = result_type.bits < 64 ?
+          (UINT64_C(1) << result_type.bits) - 1 : UINT64_MAX;
+      for (uint64_t left : lhs.numbers) for (uint64_t right : rhs.numbers) {
+        if (inputs[0] == inputs[1] && left != right) continue;
+        uint64_t value_out = 0;
+        switch (view.opcode) {
+          case XAIR_OP_ADD: case XAIR_OP_ADDR_ADD: value_out = left + right; break;
+          case XAIR_OP_SUB: case XAIR_OP_ADDR_SUB: value_out = left - right; break;
+          case XAIR_OP_AND: value_out = left & right; break;
+          default: value_out = left | right; break;
+        }
+        add_number(result, value_out & mask);
+      }
+      return result;
+    }
+    if (view.opcode == XAIR_OP_LOAD && count >= 2) {
+      xair_op_attributes attributes{};
+      if (xair_op_attributes_get(analysis_.module, op, &attributes) != XAIR_OK)
+        return unknown();
+      return trace_load(op, inputs[0], inputs[1], attributes);
+    }
+    if (view.opcode == XAIR_OP_CALL) {
+      const xair_value_id *results = nullptr;
+      size_t result_count = 0;
+      if (xair_op_results(analysis_.module, op, &results, &result_count) ==
+              XAIR_OK && result_count > 0 && results[0] == value)
+        return trace_call_return(op);
+    }
+    return unknown();
+  }
+};
+
+uint64_t site_va(const xair_flow_analysis &analysis,
+                 const xair_indirect_resolution &resolution) {
+  const xair_cfg_edge *edge = xair_cfg_get_edge(analysis.cfg, resolution.edge);
+  if (!edge) return 0;
+  const xair_cfg_node *node = xair_cfg_get_node(analysis.cfg, edge->src);
+  return node ? node->end : 0;
+}
+
+void add_hint(ResultStorage &storage, const xair_flow::TargetHint &hint) {
+  xair_flow_fact fact = empty_fact();
+  fact.slot_address = hint.slot_va;
+  fact.byte_offset = hint.byte_offset;
+  fact.argument_index = hint.argument_index;
+  fact.evidence_va = hint.evidence_va;
+  switch (hint.kind) {
+    case xair_flow::TargetHintKind::INPUT_OBJECT_SLOT:
+      fact.kind = XAIR_FLOW_FACT_INPUT_OBJECT_SLOT;
+      fact.base_register = hint.base_register;
+      break;
+    case xair_flow::TargetHintKind::INPUT_TABLE_SLOT:
+      fact.kind = XAIR_FLOW_FACT_OBJECT_SLOT;
+      fact.base_register = hint.base_register;
+      break;
+    case xair_flow::TargetHintKind::RUNTIME_LOOKUP:
+      fact.kind = XAIR_FLOW_FACT_DYNAMIC_EXPORT;
+      break;
+    case xair_flow::TargetHintKind::MODULE_TABLE:
+      fact.kind = XAIR_FLOW_FACT_MODULE_TABLE;
+      fact.base_register = hint.base_register;
+      break;
+    case xair_flow::TargetHintKind::EXTERNAL_RETURN:
+      fact.kind = XAIR_FLOW_FACT_EXTERNAL_RETURN;
+      break;
+  }
+  if (!hint.export_name.empty()) {
+    storage.names.push_back(hint.export_name);
+    fact.export_name = storage.names.back().c_str();
+  }
+  storage.facts.push_back(fact);
+  for (uint64_t candidate : hint.candidate_addresses)
+    storage.add_candidate(candidate);
+}
+
+bool executable(const xair_binary_view *binary, uint64_t address) {
+  return xair_binary_view_find_segment(binary, address,
+                                       XAIR_BINARY_PERM_EXEC) != nullptr;
+}
+
+void build_result(xair_flow_analysis &analysis, size_t index,
+                  ResultStorage &storage) {
+  const xair_indirect_resolution *resolution =
+      xair_cfg_get_indirect(analysis.cfg, index);
+  if (!resolution) {
+    storage.finish(true);
+    return;
+  }
+  bool open = (resolution->flags &
+               (XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET |
+                XAIR_INDIRECT_RESOLUTION_TRUNCATED |
+                XAIR_INDIRECT_RESOLUTION_BUDGET_LIMITED)) != 0 ||
+              resolution->abstract_target.kind == XAIR_ABS_TOP ||
+              resolution->abstract_target.kind == XAIR_ABS_EXTERNAL;
+  bool budget_limited = (resolution->flags &
+      (XAIR_INDIRECT_RESOLUTION_BUDGET_LIMITED |
+       XAIR_INDIRECT_RESOLUTION_TRUNCATED)) != 0;
+  bool mandatory_open = false;
+  mandatory_open |= (resolution->flags &
+      (XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET |
+       XAIR_INDIRECT_RESOLUTION_TRUNCATED |
+       XAIR_INDIRECT_RESOLUTION_BUDGET_LIMITED)) != 0;
+  mandatory_open |= resolution->abstract_target.kind == XAIR_ABS_EXTERNAL;
+  bool hint_open = false;
+  const xair_cfg_edge *site_edge = xair_cfg_get_edge(analysis.cfg,
+                                                     resolution->edge);
+  const xair_cfg_node *site_node = site_edge ?
+      xair_cfg_get_node(analysis.cfg, site_edge->src) : nullptr;
+  if (!site_node || site_node->semantic_coverage != XAIR_CFG_SEMANTICS_EXACT)
+    mandatory_open = true;
+  if (site_node && analysis.module &&
+      site_node->ir_block != XAIR_INVALID_ID) {
+    const xair_op_id *ops = nullptr;
+    size_t op_count = 0;
+    if (xair_block_ops(analysis.module, site_node->ir_block, &ops,
+                       &op_count) == XAIR_OK && op_count != 0) {
+      xair_op_view_v3 last{};
+      if (xair_module_get_op_v3(analysis.module, ops[op_count - 1],
+                                &last) == XAIR_OK &&
+          (last.opcode == XAIR_OP_OPAQUE_PURE ||
+           last.opcode == XAIR_OP_OPAQUE_EFFECT ||
+           last.opcode == XAIR_OP_UNKNOWN))
+        mandatory_open = true;
+    }
+  }
+  size_t count = 0;
+  const uint64_t *known = xair_cfg_indirect_candidates(analysis.cfg, index,
+                                                        &count);
+  bool traced_exact = false;
+
+  xair_cfg_indirect_operand operand{};
+  if (xair_cfg_indirect_operand_get(analysis.cfg, analysis.binary, index,
+                                    &operand) == XAIR_OK) {
+    xair_flow_fact fact = empty_fact();
+    if (operand.has_base) fact.base_register = operand.base_register;
+    fact.byte_offset = operand.displacement;
+    fact.evidence_va = operand.instruction_end;
+    if (!operand.is_memory) {
+      fact.kind = XAIR_FLOW_FACT_REGISTER_VALUE;
+    } else if (operand.rip_relative) {
+      fact.kind = XAIR_FLOW_FACT_GLOBAL_SLOT;
+      fact.slot_address = operand.instruction_end +
+                          static_cast<uint64_t>(operand.displacement);
+      const xair_binary_segment *segment = xair_binary_view_find_segment(
+          analysis.binary, fact.slot_address, 0);
+      if (!segment || (segment->perms & XAIR_BINARY_PERM_WRITE))
+        mandatory_open = true;
+    } else if (operand.has_base &&
+               (operand.base_register == XAIR_X86_RSP ||
+                operand.base_register == XAIR_X86_RBP)) {
+      fact.kind = XAIR_FLOW_FACT_STACK_SLOT;
+      mandatory_open = true;
+    } else {
+      fact.kind = XAIR_FLOW_FACT_OBJECT_SLOT;
+      mandatory_open = true;
+    }
+    storage.facts.push_back(fact);
+  } else {
+    mandatory_open = true;
+  }
+
+  const uint64_t address = site_va(analysis, *resolution);
+  auto hints = analysis.hints.equal_range(address);
+  for (auto it = hints.first; it != hints.second; ++it) {
+    add_hint(storage, it->second);
+    hint_open |= it->second.open;
+  }
+
+  if (resolution->target_expr != XAIR_INVALID_ID && analysis.module) {
+    Tracer tracer(analysis);
+    Values traced = tracer.trace(resolution->target_expr);
+    budget_limited |= traced.budget_limited;
+    for (const auto &fact : traced.facts)
+      storage.facts.push_back(fact);
+    bool all_executable = !traced.numbers.empty();
+    for (uint64_t target : traced.numbers)
+      all_executable &= executable(analysis.binary, target);
+    traced_exact = !traced.open && all_executable;
+    if (traced_exact) open = false;
+    else open = true;
+    for (uint64_t target : traced.numbers) {
+      if (traced.open || !all_executable) continue;
+      if (!executable(analysis.binary, target)) continue;
+      storage.add_candidate(target);
+      xair_flow_fact fact = empty_fact();
+      fact.kind = XAIR_FLOW_FACT_CONCRETE;
+      fact.address = target;
+      fact.evidence_va = address;
+      storage.facts.push_back(fact);
+    }
+  }
+  // A finite SSA proof supersedes the CFG's coarser candidate scan. Keep the
+  // CFG candidates when the proof is open, so they remain useful may-targets.
+  if (!traced_exact) for (size_t i = 0; i < count; ++i) {
+    storage.add_candidate(known[i]);
+    xair_flow_fact fact = empty_fact();
+    fact.kind = XAIR_FLOW_FACT_CONCRETE;
+    fact.address = known[i];
+    storage.facts.push_back(fact);
+  }
+  open |= mandatory_open || hint_open;
+  if (storage.candidates.empty()) open = true;
+  storage.finish(open, budget_limited);
+}
+
+}  // namespace
+
+extern "C" xair_status xair_flow_analysis_create(
+    const xair_cfg *cfg, const xair_binary_view *binary,
+    xair_flow_analysis **out_analysis) {
+  if (!cfg || !binary || !out_analysis) return XAIR_ERR_BAD_ARG;
+  *out_analysis = nullptr;
+  const uint64_t cfg_hash = xair_cfg_binary_hash(cfg);
+  const uint64_t binary_hash = xair_cfg_binary_view_hash(binary);
+  if (cfg_hash != 0 && binary_hash != 0 && cfg_hash != binary_hash)
+    return XAIR_ERR_BAD_ARG;
+  try {
+    std::unique_ptr<xair_flow_analysis> analysis(new xair_flow_analysis);
+    analysis->cfg = cfg;
+    analysis->binary = binary;
+    analysis->module = xair_cfg_module(cfg);
+    analysis->results.resize(xair_cfg_indirect_count(cfg));
+    if (analysis->module) {
+      const size_t value_count = xair_module_value_count(analysis->module);
+      const size_t block_count = xair_module_block_count(analysis->module);
+      analysis->parameters.resize(value_count);
+      analysis->predecessors.resize(block_count);
+      for (size_t block = 0; block < block_count; ++block) {
+        const auto id = static_cast<xair_block_id>(block);
+        for (size_t i = 0; i < xair_block_param_count(analysis->module, id);
+             ++i) {
+          xair_value_id value = XAIR_INVALID_ID;
+          if (xair_block_param_value(analysis->module, id, i, &value) ==
+                  XAIR_OK && value < value_count) {
+            analysis->parameters[value].block = id;
+            analysis->parameters[value].index = static_cast<uint32_t>(i);
+          }
+        }
+        xair_term_view term{};
+        if (xair_block_terminator(analysis->module, id, &term) != XAIR_OK)
+          continue;
+        if ((term.kind == XAIR_TERM_VIEW_JUMP ||
+             term.kind == XAIR_TERM_VIEW_CBRANCH) &&
+            term.true_target < block_count)
+          analysis->predecessors[term.true_target].push_back(id);
+        if (term.kind == XAIR_TERM_VIEW_CBRANCH &&
+            term.false_target < block_count &&
+            term.false_target != term.true_target)
+          analysis->predecessors[term.false_target].push_back(id);
+      }
+      const size_t function_count = xair_cfg_function_count(cfg);
+      analysis->function_returns.resize(function_count);
+      analysis->function_incomplete.resize(function_count);
+      analysis->function_entry_blocks.resize(function_count, XAIR_INVALID_ID);
+      for (size_t i = 0; i < function_count && i <= UINT32_MAX; ++i) {
+        const xair_function *function = xair_cfg_get_function(
+            cfg, static_cast<xair_function_id>(i));
+        if (!function) continue;
+        auto inserted = analysis->function_by_entry.emplace(function->entry, i);
+        if (!inserted.second) inserted.first->second = SIZE_MAX;
+        const xair_cfg_node_id entry_node = xair_cfg_find_node_start(
+            cfg, function->entry);
+        const xair_cfg_node *entry = xair_cfg_get_node(cfg, entry_node);
+        if (entry) analysis->function_entry_blocks[i] = entry->ir_block;
+        size_t node_count = 0;
+        const xair_cfg_node_id *nodes = xair_cfg_function_nodes(
+            cfg, static_cast<xair_function_id>(i), &node_count);
+        if (!nodes) continue;
+        for (size_t j = 0; j < node_count; ++j) {
+          const xair_cfg_node *node = xair_cfg_get_node(cfg, nodes[j]);
+          if (!node || node->ir_block == XAIR_INVALID_ID) {
+            analysis->function_incomplete[i] = 1;
+            continue;
+          }
+          if (node->semantic_coverage != XAIR_CFG_SEMANTICS_EXACT)
+            analysis->function_incomplete[i] = 1;
+          size_t edge_count = 0;
+          const xair_cfg_edge *edges = xair_cfg_node_edges(cfg, nodes[j],
+                                                            &edge_count);
+          for (size_t e = 0; edges && e < edge_count; ++e)
+            if (edges[e].kind == XAIR_EDGE_INDIRECT_JUMP ||
+                edges[e].kind == XAIR_EDGE_UNRESOLVED ||
+                edges[e].kind == XAIR_EDGE_EXCEPTION ||
+                edges[e].kind == XAIR_EDGE_TAILCALL ||
+                edges[e].kind == XAIR_EDGE_EXTERNAL)
+              analysis->function_incomplete[i] = 1;
+          xair_term_view term{};
+          if (xair_block_terminator(analysis->module, node->ir_block, &term) !=
+              XAIR_OK || term.kind == XAIR_TERM_VIEW_TRAP ||
+              term.kind == XAIR_TERM_VIEW_FAULT)
+            analysis->function_incomplete[i] = 1;
+          else if (term.kind == XAIR_TERM_VIEW_RETURN)
+            analysis->function_returns[i].push_back(node->ir_block);
+        }
+      }
+    }
+    for (auto &hint : xair_flow::recover_target_hints(cfg, binary))
+      analysis->hints.emplace(hint.site_va, std::move(hint));
+    *out_analysis = analysis.release();
+    return XAIR_OK;
+  } catch (const std::bad_alloc &) {
+    return XAIR_ERR_OOM;
+  } catch (...) {
+    return XAIR_ERR_INTERNAL;
+  }
+}
+
+extern "C" void xair_flow_analysis_destroy(xair_flow_analysis *analysis) {
+  delete analysis;
+}
+
+extern "C" xair_status xair_flow_query_indirect(
+    xair_flow_analysis *analysis, size_t site_index,
+    const xair_flow_result **out_result) {
+  if (!analysis || !out_result || site_index >= analysis->results.size())
+    return XAIR_ERR_BAD_ARG;
+  *out_result = nullptr;
+  try {
+    std::lock_guard<std::mutex> lock(analysis->query_mutex);
+    auto &storage = analysis->results[site_index];
+    if (!storage) {
+      std::unique_ptr<ResultStorage> pending(new ResultStorage);
+      build_result(*analysis, site_index, *pending);
+      storage = std::move(pending);
+    }
+    *out_result = &storage->view;
+    return XAIR_OK;
+  } catch (const std::bad_alloc &) {
+    return XAIR_ERR_OOM;
+  } catch (...) {
+    return XAIR_ERR_INTERNAL;
+  }
+}

@@ -550,7 +550,7 @@ xair_status xair_cfg_verify(const xair_cfg *cfg, xair_error *error);
 xair_status xair_cfg_fingerprint(const xair_cfg *cfg, uint64_t *out_hash);
 xair_status xair_cfg_serialize_json(const xair_cfg *cfg, xair_blob *out_blob);
 #define XAIR_CFG_CACHE_MAGIC UINT32_C(0x47464358)
-#define XAIR_CFG_CACHE_SCHEMA 2u
+#define XAIR_CFG_CACHE_SCHEMA 3u
 #define XAIR_CFG_CACHE_DEFAULT_MAX_BYTES (UINT64_C(256) * 1024u * 1024u)
 #define XAIR_CFG_CACHE_DEFAULT_MAX_MEMORY (UINT64_C(512) * 1024u * 1024u)
 #define XAIR_CFG_CACHE_DEFAULT_MAX_MODULE_BYTES                            \
