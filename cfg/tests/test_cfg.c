@@ -1765,6 +1765,18 @@ static void test_indirect_call_keeps_known_join_path_open(void) {
   candidates = xair_cfg_indirect_candidates(cfg, 0, &count);
   assert(candidates != NULL && count == 1 && candidates[0] == 0xd060);
   xair_cfg_destroy(cfg);
+
+  /* Replay each path when a merged block jumps to the call block. */
+  bytes[0x30] = 0xeb; bytes[0x31] = 0x0e;
+  bytes[0x40] = 0xff; bytes[0x41] = 0xd0; bytes[0x42] = 0xc3;
+  cfg = build_default_from_roots(&view, NULL, 0, &stats);
+  assert(xair_cfg_indirect_count(cfg) == 1);
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL &&
+         (resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0);
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &count);
+  assert(candidates != NULL && count == 1 && candidates[0] == 0xd060);
+  xair_cfg_destroy(cfg);
 }
 
 static void test_indirect_jump_resolves_absolute_indexed_pointer_table(void) {
@@ -2303,6 +2315,65 @@ static void test_indirect_jump_invalidates_modified_index(void) {
       XAIR_CFG_DECODER_ZYDIS_MINI);
 #if XAIR_CFG_HAVE_ZYDIS
   assert_indirect_jump_invalidates_modified_index(XAIR_CFG_DECODER_ZYDIS);
+#endif
+}
+
+static void assert_indirect_jump_recovers_strided_range(
+    xair_cfg_decoder_backend decoder) {
+  uint8_t bytes[0x60];
+  xair_binary_segment segment;
+  xair_binary_view view;
+  xair_cfg_builder *builder = NULL;
+  xair_cfg_options options;
+  xair_error error;
+  xair_cfg_stats stats;
+  xair_cfg *cfg;
+  const xair_indirect_resolution *resolution;
+  const uint64_t *candidates;
+  size_t count = 0;
+  size_t i;
+  const uint8_t code[] = {
+      0x49, 0x83, 0xe1, 0x07,             /* and r9, 7 */
+      0x74, 0x1c,                         /* je end */
+      0x49, 0x83, 0xe9, 0x08,             /* sub r9, 8 */
+      0x4a, 0x8d, 0x0c, 0xc9,             /* lea rcx, [rcx+r9*8] */
+      0x49, 0xf7, 0xd9,                   /* neg r9 */
+      0x49, 0xff, 0xc2,                   /* inc r10 */
+      0x4c, 0x8d, 0x1d, 0x06, 0, 0, 0,    /* lea r11, [rip+6] */
+      0x4f, 0x8d, 0x1c, 0x8b,             /* lea r11, [r11+r9*4] */
+      0x41, 0xff, 0xe3                    /* jmp r11 */
+  };
+  memset(bytes, 0xcc, sizeof(bytes));
+  memcpy(bytes, code, sizeof(code));
+  bytes[0x22] = 0xc3;
+  for (i = 1; i <= 7; ++i)
+    bytes[0x21 + i * 4u] = 0xc3;
+  init_view(&view, &segment, bytes, sizeof(bytes), 0xe000, 0xe000);
+  memset(&options, 0, sizeof(options));
+  memset(&error, 0, sizeof(error));
+  options.arch = view.arch;
+  options.entry = view.entry;
+  options.flags = XAIR_CFG_BUILD_FAST_DIRECT;
+  options.decoder = decoder;
+  require_ok(xair_cfg_builder_create(&view, &options, &builder));
+  require_ok(xair_cfg_build(builder, &cfg, &stats, &error));
+  require_ok(xair_cfg_verify(cfg, &error));
+  assert(xair_cfg_indirect_count(cfg) == 1);
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL &&
+         (resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) == 0);
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &count);
+  assert(candidates != NULL && count == 7);
+  for (i = 0; i < count; ++i)
+    assert(candidates[i] == 0xe025 + i * 4u);
+  xair_cfg_destroy(cfg);
+  xair_cfg_builder_destroy(builder);
+}
+
+static void test_indirect_jump_recovers_strided_range(void) {
+  assert_indirect_jump_recovers_strided_range(XAIR_CFG_DECODER_ZYDIS_MINI);
+#if XAIR_CFG_HAVE_ZYDIS
+  assert_indirect_jump_recovers_strided_range(XAIR_CFG_DECODER_ZYDIS);
 #endif
 }
 
@@ -5112,6 +5183,7 @@ int main(void) {
   test_indirect_jump_uses_branch_bound_for_relative_table();
   test_indirect_jump_uses_mask_bound_for_pointer_table();
   test_indirect_jump_invalidates_modified_index();
+  test_indirect_jump_recovers_strided_range();
   test_indirect_jump_resolves_rex_extended_indexed_pointer_table();
   test_indirect_jump_resolves_register_based_pointer_table();
   test_indirect_jump_reads_address_before_overwriting_base();

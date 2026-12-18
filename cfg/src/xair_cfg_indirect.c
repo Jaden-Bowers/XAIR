@@ -11,6 +11,7 @@ typedef enum {
   XAIR_INDIRECT_REG_UNKNOWN = 0,
   XAIR_INDIRECT_REG_CONST,
   XAIR_INDIRECT_REG_CONST_PAIR,
+  XAIR_INDIRECT_REG_STRIDED_RANGE,
   XAIR_INDIRECT_REG_REL32_TABLE,
   XAIR_INDIRECT_REG_EXTERNAL_SLOT
 } xair_indirect_reg_kind;
@@ -342,6 +343,32 @@ static void set_reg_const_pair(xair_indirect_context *context, uint8_t reg,
     context->regs[reg].addend = first < second ? second : first;
     context->regs[reg].index_reg = 0;
   }
+}
+
+static void set_reg_strided_range(xair_indirect_context *context, uint8_t reg,
+                                  uint64_t first, uint64_t last,
+                                  uint8_t stride) {
+  uint64_t span;
+  if (!reg_index_valid(reg)) return;
+  if (first == last) {
+    set_reg_const(context, reg, first);
+    return;
+  }
+  if (stride == 0 || first > last) {
+    set_reg_unknown(context, reg);
+    return;
+  }
+  span = last - first;
+  if (span % stride != 0 ||
+      span / stride >= XAIR_CFG_MAX_INDIRECT_CANDIDATES) {
+    set_reg_unknown(context, reg);
+    return;
+  }
+  clear_reg_facts(context, reg);
+  context->regs[reg].kind = XAIR_INDIRECT_REG_STRIDED_RANGE;
+  context->regs[reg].value = first;
+  context->regs[reg].addend = last;
+  context->regs[reg].index_reg = stride;
 }
 
 static void set_reg_rel32_table(xair_indirect_context *context, uint8_t reg,
@@ -733,6 +760,29 @@ static void update_context_for_lea(xair_arch arch,
   dst = decoded_modrm_reg(arch, inst);
   if (memory_address_from_context(inst, context, 0, &address, NULL)) {
     set_reg_const(context, dst, address);
+  } else if (inst->mem_has_index &&
+             inst->address_bits == pointer_width(arch) * 8u &&
+             reg_index_valid(inst->mem_index_reg) &&
+             context->regs[inst->mem_index_reg].kind ==
+                 XAIR_INDIRECT_REG_STRIDED_RANGE &&
+             inst->mem_scale != 0) {
+    const xair_indirect_reg_state range =
+        context->regs[inst->mem_index_reg];
+    xair_indirect_context variant = *context;
+    uint64_t first, last;
+    uint32_t stride = (uint32_t)range.index_reg * inst->mem_scale;
+    set_reg_const(&variant, inst->mem_index_reg, range.value);
+    if (!memory_address_from_context(inst, &variant, 0, &first, NULL)) {
+      set_reg_unknown(context, dst);
+      return;
+    }
+    set_reg_const(&variant, inst->mem_index_reg, range.addend);
+    if (!memory_address_from_context(inst, &variant, 0, &last, NULL) ||
+        stride > UINT8_MAX) {
+      set_reg_unknown(context, dst);
+      return;
+    }
+    set_reg_strided_range(context, dst, first, last, (uint8_t)stride);
   } else {
     set_reg_unknown(context, dst);
   }
@@ -866,11 +916,73 @@ static void update_context_for_and_imm(xair_arch arch,
   mask = inst->imm;
   if (context->regs[dst].kind == XAIR_INDIRECT_REG_CONST) {
     set_reg_const(context, dst, context->regs[dst].value & mask);
+  } else if (is_contiguous_low_mask(mask) &&
+             mask < XAIR_CFG_MAX_INDIRECT_CANDIDATES) {
+    set_reg_strided_range(context, dst, 0, mask, 1u);
   } else {
     set_reg_unknown(context, dst);
   }
   if (is_contiguous_low_mask(mask)) {
     set_index_limit(context, dst, mask + 1u);
+  }
+  context->have_pending_cmp = 1;
+  context->pending_cmp_reg = dst;
+  context->pending_cmp_imm = 0;
+}
+
+static void update_context_for_sub_imm(xair_arch arch,
+                                       const xair_cfg_decoded_inst *inst,
+                                       xair_indirect_context *context) {
+  uint8_t dst;
+  uint64_t delta;
+  uint64_t mask;
+  xair_indirect_reg_state prior;
+  if (!inst->has_modrm || !inst->mem_is_reg ||
+      raw_modrm_group(inst) != 5u || inst->imm_size == 0 ||
+      (inst->operand_bits != 32u && inst->operand_bits != 64u))
+    return;
+  dst = decoded_modrm_rm(arch, inst);
+  if (!reg_index_valid(dst)) return;
+  delta = inst->imm_size == 1u
+              ? (uint64_t)(int64_t)(int8_t)(uint8_t)inst->imm
+              : inst->operand_bits == 64u
+                    ? (uint64_t)(int64_t)(int32_t)(uint32_t)inst->imm
+                    : (uint32_t)inst->imm;
+  mask = inst->operand_bits == 32u ? UINT32_MAX : UINT64_MAX;
+  prior = context->regs[dst];
+  if (prior.kind == XAIR_INDIRECT_REG_CONST) {
+    set_reg_const(context, dst, (prior.value - delta) & mask);
+  } else if (prior.kind == XAIR_INDIRECT_REG_STRIDED_RANGE) {
+    uint64_t first = (prior.value - delta) & mask;
+    uint64_t last = (prior.addend - delta) & mask;
+    set_reg_strided_range(context, dst, first, last, prior.index_reg);
+  } else {
+    set_reg_unknown(context, dst);
+  }
+}
+
+static void update_context_for_neg(xair_arch arch,
+                                   const xair_cfg_decoded_inst *inst,
+                                   xair_indirect_context *context) {
+  uint8_t dst;
+  uint64_t mask;
+  xair_indirect_reg_state prior;
+  if (inst->opcode != 0xf7u || !inst->has_modrm || !inst->mem_is_reg ||
+      raw_modrm_group(inst) != 3u ||
+      (inst->operand_bits != 32u && inst->operand_bits != 64u))
+    return;
+  dst = decoded_modrm_rm(arch, inst);
+  if (!reg_index_valid(dst)) return;
+  mask = inst->operand_bits == 32u ? UINT32_MAX : UINT64_MAX;
+  prior = context->regs[dst];
+  if (prior.kind == XAIR_INDIRECT_REG_CONST) {
+    set_reg_const(context, dst, (0u - prior.value) & mask);
+  } else if (prior.kind == XAIR_INDIRECT_REG_STRIDED_RANGE) {
+    uint64_t first = (0u - prior.addend) & mask;
+    uint64_t last = (0u - prior.value) & mask;
+    set_reg_strided_range(context, dst, first, last, prior.index_reg);
+  } else {
+    set_reg_unknown(context, dst);
   }
 }
 
@@ -982,8 +1094,21 @@ static void update_context_for_inst(const xair_binary_view *binary,
           inst->mem_is_reg && inst->imm_size != 0)
         modeled_reg = decoded_modrm_rm(arch, inst);
       update_context_for_and_imm(arch, inst, context);
+    } else if (inst->has_modrm && raw_modrm_group(inst) == 5u &&
+               inst->mem_is_reg &&
+               (inst->operand_bits == 32u || full_width)) {
+      modeled_reg = decoded_modrm_rm(arch, inst);
+      update_context_for_sub_imm(arch, inst, context);
     } else {
       update_context_for_cmp_imm(arch, inst, context);
+    }
+    break;
+  case 0xf7u:
+    if (inst->has_modrm && inst->mem_is_reg &&
+        raw_modrm_group(inst) == 3u &&
+        (inst->operand_bits == 32u || full_width)) {
+      modeled_reg = decoded_modrm_rm(arch, inst);
+      update_context_for_neg(arch, inst, context);
     }
     break;
   case 0x63u:
@@ -1189,15 +1314,23 @@ static xair_status collect_global_hints(
           uint8_t src = decoded_modrm_reg(decoder->arch, &inst);
           uint64_t slot;
           if (reg_index_valid(src) &&
-              context.regs[src].kind == XAIR_INDIRECT_REG_CONST &&
+              (context.regs[src].kind == XAIR_INDIRECT_REG_CONST ||
+               context.regs[src].kind == XAIR_INDIRECT_REG_CONST_PAIR) &&
               memory_address_from_context(&inst, &context, 0, &slot, NULL) &&
               xair_binary_view_find_segment(binary, slot,
-                                            XAIR_BINARY_PERM_WRITE) != NULL &&
-              xair_binary_view_find_segment(
-                  binary, context.regs[src].value,
-                  XAIR_BINARY_PERM_READ) != NULL) {
-            status = record_global_hint(hints, slot, context.regs[src].value);
-            if (status != XAIR_OK) return status;
+                                            XAIR_BINARY_PERM_WRITE) != NULL) {
+            uint64_t values[2] = {context.regs[src].value,
+                                  context.regs[src].addend};
+            size_t value_count = context.regs[src].kind ==
+                                         XAIR_INDIRECT_REG_CONST_PAIR ? 2u : 1u;
+            size_t value_i;
+            for (value_i = 0; value_i < value_count; ++value_i) {
+              if (xair_binary_view_find_segment(binary, values[value_i],
+                                                XAIR_BINARY_PERM_READ) == NULL)
+                continue;
+              status = record_global_hint(hints, slot, values[value_i]);
+              if (status != XAIR_OK) return status;
+            }
           }
         } else if (inst.opcode == 0xc7u && inst.has_modrm &&
                    !inst.mem_is_reg && raw_modrm_group(&inst) == 0u &&
@@ -1416,6 +1549,14 @@ branch_is_unsigned_above_equal(const xair_cfg_decoded_inst *terminal) {
            terminal->opcode == 0x83u));
 }
 
+static int branch_is_equal(const xair_cfg_decoded_inst *terminal) {
+  return terminal->kind == XAIR_CFG_DECODE_DIRECT_CBRANCH &&
+         ((terminal->opcode_map == XAIR_CFG_OPCODE_MAP_ONE_BYTE &&
+           terminal->opcode == 0x74u) ||
+          (terminal->opcode_map == XAIR_CFG_OPCODE_MAP_0F &&
+           terminal->opcode == 0x84u));
+}
+
 static void refine_context_for_edge(const xair_indirect_context *node_out,
                                     const xair_cfg_decoded_inst *terminal,
                                     xair_cfg_edge_kind edge_kind,
@@ -1435,6 +1576,19 @@ static void refine_context_for_edge(const xair_indirect_context *node_out,
     if (limit != 0 && limit <= XAIR_CFG_MAX_INDIRECT_CANDIDATES) {
       out_context->have_index_limit[node_out->pending_cmp_reg] = 1;
       out_context->index_limits[node_out->pending_cmp_reg] = limit;
+    }
+    if (branch_is_equal(terminal) && node_out->pending_cmp_imm == 0) {
+      uint8_t reg = node_out->pending_cmp_reg;
+      const xair_indirect_reg_state *state = &node_out->regs[reg];
+      if (state->kind == XAIR_INDIRECT_REG_STRIDED_RANGE &&
+          state->value == 0 && state->addend >= state->index_reg &&
+          state->index_reg != 0) {
+        uint8_t had_limit = node_out->have_index_limit[reg];
+        uint64_t old_limit = node_out->index_limits[reg];
+        set_reg_strided_range(out_context, reg, state->index_reg,
+                              state->addend, state->index_reg);
+        if (had_limit) set_index_limit(out_context, reg, old_limit);
+      }
     }
   }
   out_context->have_pending_cmp = 0;
@@ -1822,6 +1976,27 @@ static xair_status recover_candidates_from_context(
         return append_candidate(candidates, candidate_count, candidate_cap,
                                 second);
       }
+    } else if (context->regs[reg].kind ==
+               XAIR_INDIRECT_REG_STRIDED_RANGE) {
+      uint64_t first = context->regs[reg].value;
+      uint64_t last = context->regs[reg].addend;
+      uint8_t stride = context->regs[reg].index_reg;
+      uint64_t count = stride != 0 && first <= last &&
+                               (last - first) % stride == 0
+                           ? (last - first) / stride + 1u : 0;
+      uint64_t j;
+      if (count == 0 || count > XAIR_CFG_MAX_INDIRECT_CANDIDATES)
+        return XAIR_OK;
+      for (j = 0; j < count; ++j) {
+        uint64_t candidate = first + j * stride;
+        if (!target_is_executable(binary, candidate)) return XAIR_OK;
+      }
+      *out_used_abstract = 1;
+      for (j = 0; j < count; ++j) {
+        status = append_candidate(candidates, candidate_count, candidate_cap,
+                                  first + j * stride);
+        if (status != XAIR_OK) return status;
+      }
     } else if (context->regs[reg].kind == XAIR_INDIRECT_REG_REL32_TABLE) {
       size_t max_count = 0;
       uint8_t index_reg = context->regs[reg].index_reg;
@@ -1980,6 +2155,7 @@ static xair_status recover_join_predecessor_candidates(
     size_t *candidate_count, size_t *candidate_cap) {
   size_t start = *candidate_count;
   size_t examined = 0;
+  size_t replayed = 0;
   size_t incoming_i;
   for (incoming_i = incoming_index->offsets[site];
        incoming_i < incoming_index->offsets[site + 1u] && examined < 64u;
@@ -2019,6 +2195,45 @@ static xair_status recover_join_predecessor_candidates(
         candidate_count, candidate_cap, &indexed_table, &used_abstract,
         &external_target, &external_slot);
     if (status != XAIR_OK) return status;
+    if (incoming_index->offsets[incoming->src + 1u] -
+            incoming_index->offsets[incoming->src] > 1u) {
+      size_t parent_i;
+      for (parent_i = incoming_index->offsets[incoming->src];
+           parent_i < incoming_index->offsets[incoming->src + 1u] &&
+           replayed < 64u; ++parent_i) {
+        const xair_cfg_edge *parent =
+            &cfg->edges[incoming_index->edge_ids[parent_i]];
+        xair_indirect_context path_context;
+        xair_cfg_decoded_inst path_terminal;
+        xair_cfg_decoded_inst path_inst;
+        xair_indirect_context site_context;
+        int path_indexed = 0;
+        int path_abstract = 0;
+        int path_external = 0;
+        uint64_t path_external_slot = 0;
+        if (parent->src >= cfg->node_count || parent->src == site ||
+            parent->src == incoming->src ||
+            !sparse->have_out[parent->src])
+          continue;
+        ++replayed;
+        if (decode_node_context_with_terminal(
+                binary, imports, decoder, &cfg->nodes[incoming->src],
+                &sparse->out[parent->src], &path_context,
+                &path_terminal) != XAIR_OK ||
+            path_terminal.kind == XAIR_CFG_DECODE_DIRECT_CALL ||
+            path_terminal.kind == XAIR_CFG_DECODE_INDIRECT_CALL ||
+            decode_terminal_indirect(binary, imports, decoder,
+                                     &cfg->nodes[site], &path_context,
+                                     indirect_kind, &path_inst,
+                                     &site_context) != XAIR_OK)
+          continue;
+        status = recover_candidates_for_inst(
+            binary, imports, decoder->arch, &path_inst, &site_context,
+            candidates, candidate_count, candidate_cap, &path_indexed,
+            &path_abstract, &path_external, &path_external_slot);
+        if (status != XAIR_OK) return status;
+      }
+    }
   }
   if (*candidate_count != start) {
     size_t read_i;
@@ -2344,8 +2559,8 @@ xair_status xair_cfg_resolve_indirects(const xair_cfg_builder *builder,
         }
         if (candidate_count == start && !external_target &&
             incoming_index.offsets != NULL &&
-            incoming_index.offsets[edge->src + 1u] -
-                incoming_index.offsets[edge->src] > 1u) {
+            incoming_index.offsets[edge->src + 1u] >
+                incoming_index.offsets[edge->src]) {
           status = recover_join_predecessor_candidates(
               binary, imports, decoder, cfg, &sparse_state,
               &incoming_index, edge->src, edge->kind, &candidates,
