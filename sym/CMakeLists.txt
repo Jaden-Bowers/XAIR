@@ -49,6 +49,7 @@ add_library(xair_sym STATIC
     src/xair_sym_parallel.c
     src/xair_sym_solver_z3.c
     src/xair_sym_full.c
+    src/xair_sym_indirect.c
     src/xair_sym_exec.c
 )
 target_include_directories(xair_sym PUBLIC
@@ -87,6 +88,11 @@ target_link_libraries(xair_sym_cfg_target_bridge_tests PRIVATE xair_sym)
 xair_apply_warnings(xair_sym_cfg_target_bridge_tests)
 xair_keep_asserts(xair_sym_cfg_target_bridge_tests)
 add_test(NAME xair_sym_cfg_target_bridge_tests COMMAND xair_sym_cfg_target_bridge_tests)
+add_executable(xair_sym_indirect_scenario_tests tests/test_indirect_scenario.c)
+target_link_libraries(xair_sym_indirect_scenario_tests PRIVATE xair_sym)
+xair_apply_warnings(xair_sym_indirect_scenario_tests)
+xair_keep_asserts(xair_sym_indirect_scenario_tests)
+add_test(NAME xair_sym_indirect_scenario_tests COMMAND xair_sym_indirect_scenario_tests)
 add_executable(xair_sym_wdm_tests tests/test_wdm.c)
 target_link_libraries(xair_sym_wdm_tests PRIVATE xair_sym)
 xair_apply_warnings(xair_sym_wdm_tests)

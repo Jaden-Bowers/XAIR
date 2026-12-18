@@ -113,6 +113,9 @@ the full path constraints and reports whether another target remains feasible.
 `xair_sym_check_cfg_indirect_targets` uses the transfer's lifted target value
 for a path state at that call or jump. Use it with candidates returned by
 `xair_flow_query_indirect`; `xair_flow_dump` reports the static evidence.
+`xair_indirect_verify` accepts a bounded entry state with register values,
+memory objects, and pointer slots, then checks candidates across paths that
+reach a selected transfer. Its answers are conditional on that supplied state.
 
 With Visual Studio, use `build/Release/xair.exe`. For an embedded application,
 link the CMake targets `XAIR::xair`, `XAIR::cfg`, `XAIR::flow`, and `XAIR::sym`. The optional

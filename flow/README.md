@@ -26,6 +26,9 @@ For a path state at the transfer, pass `result->candidates` and
 solver result checks whether a target outside the candidate set is feasible
 on that modeled path. Whole-program completeness still depends on the CFG,
 memory model, and the result's open-set status.
+`xair_sym_verify_indirect_paths` explores from a supplied entry state and
+performs these checks at the transfer block; `xair_indirect_verify` exposes the
+same path through a command-line interface.
 
 Build from the main XAIR repository. The CMake target is `XAIR::flow`; installed
 consumers can use `find_package(XAIRFlow CONFIG REQUIRED)`.

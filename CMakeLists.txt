@@ -303,6 +303,15 @@ if(XAIR_BUILD_ALL AND XAIR_BUILD_TOOLS)
     target_link_libraries(xair_binary_verify PRIVATE xair_sym)
     xair_apply_warnings(xair_binary_verify)
     install(TARGETS xair_binary_verify RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    add_executable(xair_indirect_verify tools/xair_indirect_verify.c)
+    target_link_libraries(xair_indirect_verify PRIVATE xair_sym xair_flow)
+    xair_apply_warnings(xair_indirect_verify)
+    install(TARGETS xair_indirect_verify RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    if(BUILD_TESTING AND XAIR_BUILD_TESTS)
+        add_test(NAME xair_indirect_verify_oracle
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/indirect_verify.py"
+                "$<TARGET_FILE:xair_indirect_verify>")
+    endif()
     if(BUILD_TESTING AND XAIR_BUILD_TESTS)
         add_test(NAME xair_binary_verify_oracle
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/binary_verify.py"

@@ -1061,6 +1061,10 @@ xair_sym_status xair_sym_explore_with_options_ex(xair_sym_state *initial, const 
             initial->completeness = XAIR_SYM_INCOMPLETE;
         if (state->unresolved_operations > initial->unresolved_operations)
             initial->unresolved_operations = state->unresolved_operations;
+        if (options->visit_block_exit != NULL) {
+            status = options->visit_block_exit(state, options->visit_exit_user);
+            if (status != XAIR_SYM_OK) goto fail;
+        }
         if (state->terminate_requested) {
             state->context->stats.states_completed++;
             if (callback != NULL) { status = callback(state, user); if (status != XAIR_SYM_OK) goto fail; }

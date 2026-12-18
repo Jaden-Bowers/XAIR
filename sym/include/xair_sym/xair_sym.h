@@ -199,6 +199,9 @@ typedef struct {
     /* Called at each reached block entry, before its operations execute. */
     xair_sym_terminal_cb visit_block;
     void *visit_user;
+    /* Called after block operations and before its terminator is processed. */
+    xair_sym_terminal_cb visit_block_exit;
+    void *visit_exit_user;
 } xair_sym_explore_options;
 
 typedef enum {
