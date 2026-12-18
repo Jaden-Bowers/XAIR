@@ -654,10 +654,12 @@ static void update_context_for_mov(const xair_binary_view *binary,
       int unknown_index = 0;
       int table_address_valid = 0;
       if (arch == XAIR_ARCH_X86_64 && inst->operand_bits == 32u &&
-          inst->mem_has_index && inst->mem_scale == 4u) {
+          inst->mem_has_index && inst->mem_scale == 4u &&
+          reg_index_valid(inst->mem_index_reg) &&
+          context->regs[inst->mem_index_reg].kind !=
+              XAIR_INDIRECT_REG_CONST) {
         xair_indirect_context table_context = *context;
-        /* The table starts at the base address, even if this path currently
-         * has a concrete index. Preserve the old base when dst == base. */
+        /* Preserve the old base when the load also overwrites its base reg. */
         set_reg_unknown(&table_context, inst->mem_index_reg);
         table_address_valid = memory_address_from_context(
             inst, &table_context, 1, &table_address, &unknown_index);
@@ -759,8 +761,10 @@ static void update_context_for_lea(xair_arch arch,
   }
   dst = decoded_modrm_reg(arch, inst);
   if (memory_address_from_context(inst, context, 0, &address, NULL)) {
-    set_reg_const(context, dst, address);
-  } else if (inst->mem_has_index &&
+    set_reg_const(context, dst, inst->operand_bits == 32u
+                                    ? (uint32_t)address : address);
+  } else if (inst->operand_bits == pointer_width(arch) * 8u &&
+             inst->mem_has_index &&
              inst->address_bits == pointer_width(arch) * 8u &&
              reg_index_valid(inst->mem_index_reg) &&
              context->regs[inst->mem_index_reg].kind ==
@@ -788,21 +792,39 @@ static void update_context_for_lea(xair_arch arch,
   }
 }
 
-static void update_context_for_movsxd(xair_arch arch,
+static void update_context_for_movsxd(const xair_binary_view *binary,
+                                      xair_arch arch,
                                       const xair_cfg_decoded_inst *inst,
                                       xair_indirect_context *context) {
   uint8_t dst;
   uint64_t table;
   int unknown_index = 0;
 
-  if (arch != XAIR_ARCH_X86_64 || inst->opcode != 0x63u || !inst->has_modrm ||
-      inst->mem_is_reg) {
+  if (arch != XAIR_ARCH_X86_64 || inst->opcode != 0x63u || !inst->has_modrm) {
     return;
   }
   dst = decoded_modrm_reg(arch, inst);
-  if (memory_address_from_context(inst, context, 1, &table, &unknown_index) &&
-      unknown_index) {
-    set_reg_rel32_table(context, dst, table, table, inst->mem_index_reg);
+  if (inst->operand_bits != 64u || inst->mem_is_reg) {
+    set_reg_unknown(context, dst);
+    return;
+  }
+  if (memory_address_from_context(inst, context, 1, &table, &unknown_index)) {
+    if (unknown_index) {
+      set_reg_rel32_table(context, dst, table, table, inst->mem_index_reg);
+    } else {
+      uint64_t stored_value = 0;
+      int32_t signed_value;
+      int stored = context_memory_read(context, table, 4u, &stored_value);
+      if (stored > 0) {
+        signed_value = (int32_t)(uint32_t)stored_value;
+        set_reg_const(context, dst, (uint64_t)(int64_t)signed_value);
+      } else if (stored == 0 &&
+                 read_s32(binary, table, &signed_value) == XAIR_OK) {
+        set_reg_const(context, dst, (uint64_t)(int64_t)signed_value);
+      } else {
+        set_reg_unknown(context, dst);
+      }
+    }
   } else {
     set_reg_unknown(context, dst);
   }
@@ -839,7 +861,7 @@ static void update_context_for_add(xair_arch arch,
   uint8_t src;
   xair_indirect_reg_state lhs;
   xair_indirect_reg_state rhs;
-  uint64_t value;
+  uint64_t mask = inst->operand_bits == 32u ? UINT32_MAX : UINT64_MAX;
 
   if (!inst->has_modrm || !inst->mem_is_reg ||
       (inst->opcode != 0x01u && inst->opcode != 0x03u)) {
@@ -856,28 +878,25 @@ static void update_context_for_add(xair_arch arch,
     set_reg_unknown(context, dst);
     return;
   }
+  if (inst->operand_bits != pointer_width(arch) * 8u) {
+    set_reg_unknown(context, dst);
+    return;
+  }
   lhs = context->regs[dst];
   rhs = context->regs[src];
   if (lhs.kind == XAIR_INDIRECT_REG_CONST &&
-      rhs.kind == XAIR_INDIRECT_REG_CONST &&
-      add_u64_checked(lhs.value, rhs.value, &value)) {
-    set_reg_const(context, dst, value);
+      rhs.kind == XAIR_INDIRECT_REG_CONST) {
+    set_reg_const(context, dst, (lhs.value + rhs.value) & mask);
   } else if (lhs.kind == XAIR_INDIRECT_REG_CONST_PAIR &&
-             rhs.kind == XAIR_INDIRECT_REG_CONST &&
-             add_u64_checked(lhs.value, rhs.value, &value)) {
-    uint64_t second;
-    if (add_u64_checked(lhs.addend, rhs.value, &second))
-      set_reg_const_pair(context, dst, value, second);
-    else
-      set_reg_unknown(context, dst);
+             rhs.kind == XAIR_INDIRECT_REG_CONST) {
+    set_reg_const_pair(context, dst,
+                       (lhs.value + rhs.value) & mask,
+                       (lhs.addend + rhs.value) & mask);
   } else if (lhs.kind == XAIR_INDIRECT_REG_CONST &&
-             rhs.kind == XAIR_INDIRECT_REG_CONST_PAIR &&
-             add_u64_checked(lhs.value, rhs.value, &value)) {
-    uint64_t second;
-    if (add_u64_checked(lhs.value, rhs.addend, &second))
-      set_reg_const_pair(context, dst, value, second);
-    else
-      set_reg_unknown(context, dst);
+             rhs.kind == XAIR_INDIRECT_REG_CONST_PAIR) {
+    set_reg_const_pair(context, dst,
+                       (lhs.value + rhs.value) & mask,
+                       (lhs.value + rhs.addend) & mask);
   } else if (lhs.kind == XAIR_INDIRECT_REG_REL32_TABLE &&
              rhs.kind == XAIR_INDIRECT_REG_CONST) {
     set_reg_rel32_table(context, dst, lhs.value, rhs.value, lhs.index_reg);
@@ -1112,9 +1131,10 @@ static void update_context_for_inst(const xair_binary_view *binary,
     }
     break;
   case 0x63u:
-    if (arch == XAIR_ARCH_X86_64 && inst->has_modrm && !inst->mem_is_reg)
+    if (arch == XAIR_ARCH_X86_64 && inst->has_modrm &&
+        inst->operand_bits == 64u)
       modeled_reg = decoded_modrm_reg(arch, inst);
-    update_context_for_movsxd(arch, inst, context);
+    update_context_for_movsxd(binary, arch, inst, context);
     break;
   case 0x89u:
   case 0x8bu:
@@ -1148,7 +1168,8 @@ static void update_context_for_inst(const xair_binary_view *binary,
     update_context_for_mov_imm(arch, inst, context);
     break;
   case 0x8du:
-    if (full_width && inst->has_modrm && !inst->mem_is_reg)
+    if ((full_width || inst->operand_bits == 32u) &&
+        inst->has_modrm && !inst->mem_is_reg)
       modeled_reg = decoded_modrm_reg(arch, inst);
     update_context_for_lea(arch, inst, context);
     break;

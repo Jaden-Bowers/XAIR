@@ -2203,6 +2203,116 @@ static void test_indirect_jump_uses_branch_bound_for_relative_table(void) {
 #endif
 }
 
+static void assert_indirect_jump_uses_zero_extended_lea_table_base(
+    xair_cfg_decoder_backend decoder) {
+  uint8_t bytes[0x80];
+  xair_binary_segment segment;
+  xair_binary_view view;
+  xair_cfg_builder *builder = NULL;
+  xair_cfg_options options;
+  xair_error error;
+  xair_cfg_stats stats;
+  xair_cfg *cfg;
+  const xair_indirect_resolution *resolution;
+  const uint64_t *candidates;
+  size_t count = 0;
+
+  memset(bytes, 0xcc, sizeof(bytes));
+  bytes[0] = 0x83; bytes[1] = 0xe7; bytes[2] = 1; /* and edi, 1 */
+  bytes[3] = 0x8d; bytes[4] = 0x0d;              /* lea ecx, [rip+0x37] */
+  put_le32(bytes, 5, 0x37);
+  bytes[9] = 0x48; bytes[10] = 0x63; bytes[11] = 0x04; bytes[12] = 0xb9;
+  bytes[13] = 0x48; bytes[14] = 0x8d; bytes[15] = 0x0d;
+  put_le32(bytes, 16, 0x0c);                     /* lea rcx, [rip+0xc] */
+  bytes[20] = 0x48; bytes[21] = 0x01; bytes[22] = 0xc8;
+  bytes[23] = 0xff; bytes[24] = 0xe0;
+  bytes[0x30] = 0xc3; bytes[0x34] = 0xc3;
+  put_le32(bytes, 0x40, 0x10);
+  put_le32(bytes, 0x44, 0x14);
+  init_view(&view, &segment, bytes, sizeof(bytes), 0xe100, 0xe100);
+  memset(&options, 0, sizeof(options));
+  memset(&error, 0, sizeof(error));
+  options.arch = view.arch;
+  options.entry = view.entry;
+  options.flags = XAIR_CFG_BUILD_FAST_DIRECT;
+  options.decoder = decoder;
+  require_ok(xair_cfg_builder_create(&view, &options, &builder));
+  require_ok(xair_cfg_build(builder, &cfg, &stats, &error));
+  require_ok(xair_cfg_verify(cfg, &error));
+  assert(xair_cfg_indirect_count(cfg) == 1);
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL &&
+         resolution->method == XAIR_INDIRECT_METHOD_RELATIVE_TABLE);
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &count);
+  assert(candidates != NULL && count == 2);
+  assert(candidates[0] == 0xe130 && candidates[1] == 0xe134);
+  xair_cfg_destroy(cfg);
+  xair_cfg_builder_destroy(builder);
+}
+
+static void test_indirect_jump_uses_zero_extended_lea_table_base(void) {
+  assert_indirect_jump_uses_zero_extended_lea_table_base(
+      XAIR_CFG_DECODER_ZYDIS_MINI);
+#if XAIR_CFG_HAVE_ZYDIS
+  assert_indirect_jump_uses_zero_extended_lea_table_base(
+      XAIR_CFG_DECODER_ZYDIS);
+#endif
+}
+
+static void assert_indirect_jump_reads_concrete_signed_table_entry(
+    xair_cfg_decoder_backend decoder) {
+  uint8_t bytes[0x80];
+  xair_binary_segment segment;
+  xair_binary_view view;
+  xair_cfg_builder *builder = NULL;
+  xair_cfg_options options;
+  xair_error error;
+  xair_cfg_stats stats;
+  xair_cfg *cfg;
+  const xair_indirect_resolution *resolution;
+  const uint64_t *candidates;
+  size_t count = 0;
+
+  memset(bytes, 0xcc, sizeof(bytes));
+  bytes[0] = 0xb8; put_le32(bytes, 1, 1);        /* mov eax, 1 */
+  bytes[5] = 0x48; bytes[6] = 0x8d; bytes[7] = 0x0d;
+  put_le32(bytes, 8, 0x34);                    /* lea rcx, [rip+0x34] */
+  bytes[12] = 0x48; bytes[13] = 0x63; bytes[14] = 0x04; bytes[15] = 0x81;
+  bytes[16] = 0x48; bytes[17] = 0x8d; bytes[18] = 0x0d;
+  put_le32(bytes, 19, 0x49);                   /* lea rcx, [rip+0x49] */
+  bytes[23] = 0x48; bytes[24] = 0x01; bytes[25] = 0xc8;
+  bytes[26] = 0xff; bytes[27] = 0xe0;
+  bytes[0x30] = 0xc3;
+  put_le32(bytes, 0x40, 0);
+  put_le32(bytes, 0x44, UINT32_C(0xffffffd0));
+  init_view(&view, &segment, bytes, sizeof(bytes), 0xe200, 0xe200);
+  memset(&options, 0, sizeof(options));
+  memset(&error, 0, sizeof(error));
+  options.arch = view.arch;
+  options.entry = view.entry;
+  options.flags = XAIR_CFG_BUILD_FAST_DIRECT;
+  options.decoder = decoder;
+  require_ok(xair_cfg_builder_create(&view, &options, &builder));
+  require_ok(xair_cfg_build(builder, &cfg, &stats, &error));
+  require_ok(xair_cfg_verify(cfg, &error));
+  assert(xair_cfg_indirect_count(cfg) == 1);
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL && resolution->candidate_count == 1);
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &count);
+  assert(candidates != NULL && count == 1 && candidates[0] == 0xe230);
+  xair_cfg_destroy(cfg);
+  xair_cfg_builder_destroy(builder);
+}
+
+static void test_indirect_jump_reads_concrete_signed_table_entry(void) {
+  assert_indirect_jump_reads_concrete_signed_table_entry(
+      XAIR_CFG_DECODER_ZYDIS_MINI);
+#if XAIR_CFG_HAVE_ZYDIS
+  assert_indirect_jump_reads_concrete_signed_table_entry(
+      XAIR_CFG_DECODER_ZYDIS);
+#endif
+}
+
 static void assert_indirect_jump_uses_mask_bound_for_pointer_table(
     xair_cfg_decoder_backend decoder) {
   uint8_t bytes[0x60];
@@ -2529,7 +2639,7 @@ static void test_indirect_jump_reads_address_before_overwriting_base(void) {
   xair_cfg_destroy(cfg);
 }
 
-static void test_relative_table_preserves_base_with_known_index(void) {
+static void test_indexed_table_reads_only_known_entry(void) {
   uint8_t bytes[0x140];
   xair_binary_segment segment;
   xair_binary_view view;
@@ -2560,10 +2670,10 @@ static void test_relative_table_preserves_base_with_known_index(void) {
   cfg = build_default_from_roots(&view, NULL, 0, &stats);
   assert(xair_cfg_indirect_count(cfg) == 1);
   resolution = xair_cfg_get_indirect(cfg, 0);
-  assert(resolution != NULL && resolution->method == XAIR_INDIRECT_METHOD_RELATIVE_TABLE);
+  assert(resolution != NULL && resolution->candidate_count == 1);
   candidates = xair_cfg_indirect_candidates(cfg, 0, &candidate_count);
-  assert(candidates != NULL && candidate_count == 2);
-  assert(candidates[0] == 0x8100 && candidates[1] == 0x8110);
+  assert(candidates != NULL && candidate_count == 1);
+  assert(candidates[0] == 0x8110);
   xair_cfg_destroy(cfg);
 }
 
@@ -5181,13 +5291,15 @@ int main(void) {
   test_indirect_expansion_respects_confidence_mask();
   test_indirect_jump_uses_branch_bound_for_pointer_table();
   test_indirect_jump_uses_branch_bound_for_relative_table();
+  test_indirect_jump_uses_zero_extended_lea_table_base();
+  test_indirect_jump_reads_concrete_signed_table_entry();
   test_indirect_jump_uses_mask_bound_for_pointer_table();
   test_indirect_jump_invalidates_modified_index();
   test_indirect_jump_recovers_strided_range();
   test_indirect_jump_resolves_rex_extended_indexed_pointer_table();
   test_indirect_jump_resolves_register_based_pointer_table();
   test_indirect_jump_reads_address_before_overwriting_base();
-  test_relative_table_preserves_base_with_known_index();
+  test_indexed_table_reads_only_known_entry();
   test_indirect_call_uses_concrete_local_memory_store();
   test_indirect_call_join_keeps_memory_uncertain();
   test_indirect_jump_resolves_mov_imm_register_target();
