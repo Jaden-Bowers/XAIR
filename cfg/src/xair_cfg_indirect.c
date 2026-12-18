@@ -2271,6 +2271,91 @@ static xair_status recover_join_predecessor_candidates(
   return XAIR_OK;
 }
 
+/* Replay a short predecessor path instead of meeting all paths at a loop
+ * header. This only contributes possible targets: the caller must retain an
+ * open target set, since paths outside the search window may have others. */
+static xair_status recover_path_candidates(
+    const xair_binary_view *binary, const xair_cfg_import_index *imports,
+    const xair_cfg_decoder *decoder, const xair_cfg *cfg,
+    const xair_indirect_sparse_state *sparse,
+    const xair_cfg_edge_id *path, size_t depth, xair_cfg_node_id site,
+    xair_cfg_edge_kind indirect_kind, uint64_t **candidates,
+    size_t *candidate_count, size_t *candidate_cap) {
+  const xair_cfg_edge *earliest = &cfg->edges[path[depth - 1u]];
+  const xair_indirect_context *initial =
+      sparse->have_in[earliest->src] ? &sparse->in[earliest->src] : NULL;
+  xair_indirect_context current;
+  xair_cfg_decoded_inst terminal;
+  xair_cfg_decoded_inst indirect;
+  size_t i;
+  int indexed = 0, abstract = 0, external = 0;
+  uint64_t external_slot = 0;
+  if (initial != NULL) current = *initial;
+  else context_clear(&current);
+  for (i = depth; i != 0; --i) {
+    const xair_cfg_edge *edge = &cfg->edges[path[i - 1u]];
+    xair_indirect_context out;
+    if (decode_node_context_with_terminal(binary, imports, decoder,
+                                          &cfg->nodes[edge->src], &current,
+                                          &out, &terminal) != XAIR_OK ||
+        terminal.kind == XAIR_CFG_DECODE_DIRECT_CALL ||
+        terminal.kind == XAIR_CFG_DECODE_INDIRECT_CALL)
+      return XAIR_OK;
+    refine_context_for_edge(&out, &terminal, edge->kind, &current);
+  }
+  if (decode_terminal_indirect(binary, imports, decoder, &cfg->nodes[site],
+                               &current, indirect_kind, &indirect,
+                               &current) != XAIR_OK)
+    return XAIR_OK;
+  return recover_candidates_for_inst(
+      binary, imports, decoder->arch, &indirect, &current, candidates,
+      candidate_count, candidate_cap, &indexed, &abstract, &external,
+      &external_slot);
+}
+
+static xair_status recover_bounded_path_candidates(
+    const xair_binary_view *binary, const xair_cfg_import_index *imports,
+    const xair_cfg_decoder *decoder, const xair_cfg *cfg,
+    const xair_indirect_sparse_state *sparse,
+    const xair_indirect_incoming_index *incoming_index,
+    xair_cfg_node_id site, xair_cfg_node_id current,
+    xair_cfg_edge_kind indirect_kind, xair_cfg_edge_id path[4],
+    size_t depth, size_t *budget, size_t start, uint64_t **candidates,
+    size_t *candidate_count, size_t *candidate_cap) {
+  size_t i;
+  if (depth == 4u || *budget == 0 ||
+      *candidate_count - start >= XAIR_CFG_MAX_INDIRECT_CANDIDATES)
+    return XAIR_OK;
+  for (i = incoming_index->offsets[current];
+       i < incoming_index->offsets[current + 1u] && *budget != 0; ++i) {
+    const xair_cfg_edge_id edge_id = incoming_index->edge_ids[i];
+    const xair_cfg_edge *edge = &cfg->edges[edge_id];
+    size_t j;
+    int repeated = edge->src == site;
+    xair_status status;
+    if (edge->src >= cfg->node_count || edge->src == current)
+      continue;
+    for (j = 0; j < depth; ++j)
+      if (cfg->edges[path[j]].src == edge->src) repeated = 1;
+    if (repeated) continue;
+    path[depth] = edge_id;
+    --*budget;
+    status = recover_path_candidates(binary, imports, decoder, cfg, sparse,
+                                     path, depth + 1u, site, indirect_kind,
+                                     candidates, candidate_count,
+                                     candidate_cap);
+    if (status != XAIR_OK) return status;
+    if (*candidate_count - start >= XAIR_CFG_MAX_INDIRECT_CANDIDATES)
+      break;
+    status = recover_bounded_path_candidates(
+        binary, imports, decoder, cfg, sparse, incoming_index, site,
+        edge->src, indirect_kind, path, depth + 1u, budget, start,
+        candidates, candidate_count, candidate_cap);
+    if (status != XAIR_OK) return status;
+  }
+  return XAIR_OK;
+}
+
 static void finish_resolution(xair_indirect_resolution *resolution,
                               const uint64_t *candidates,
                               size_t candidate_start, size_t candidate_count,
@@ -2595,6 +2680,37 @@ xair_status xair_cfg_resolve_indirects(const xair_cfg_builder *builder,
             return status;
           }
           if (candidate_count != start) {
+            used_abstract = 1;
+            resolution->flags |= XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET;
+          }
+        }
+        if (candidate_count == start && !external_target &&
+            incoming_index.offsets != NULL &&
+            incoming_index.offsets[edge->src + 1u] >
+                incoming_index.offsets[edge->src]) {
+          xair_cfg_edge_id path[4];
+          size_t budget = 64u;
+          status = recover_bounded_path_candidates(
+              binary, imports, decoder, cfg, &sparse_state, &incoming_index,
+              edge->src, edge->src, edge->kind, path, 0u, &budget, start,
+              &candidates, &candidate_count, &candidate_cap);
+          if (status != XAIR_OK) {
+            free(candidates);
+            incoming_index_destroy(&incoming_index);
+            free(global_hints.items);
+            free(predecessors);
+            sparse_state_destroy(&sparse_state);
+            return status;
+          }
+          if (candidate_count != start) {
+            size_t read_i, write_i = start;
+            qsort(candidates + start, candidate_count - start,
+                  sizeof(*candidates), compare_candidate_u64);
+            for (read_i = start; read_i < candidate_count; ++read_i)
+              if (write_i == start ||
+                  candidates[read_i] != candidates[write_i - 1u])
+                candidates[write_i++] = candidates[read_i];
+            candidate_count = write_i;
             used_abstract = 1;
             resolution->flags |= XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET;
           }

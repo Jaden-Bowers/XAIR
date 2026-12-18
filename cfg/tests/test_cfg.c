@@ -1766,9 +1766,11 @@ static void test_indirect_call_keeps_known_join_path_open(void) {
   assert(candidates != NULL && count == 1 && candidates[0] == 0xd060);
   xair_cfg_destroy(cfg);
 
-  /* Replay each path when a merged block jumps to the call block. */
+  /* The known arm is three predecessor edges before the call. A global meet
+   * loses it because the other arm loads an external pointer. */
   bytes[0x30] = 0xeb; bytes[0x31] = 0x0e;
-  bytes[0x40] = 0xff; bytes[0x41] = 0xd0; bytes[0x42] = 0xc3;
+  bytes[0x40] = 0xeb; bytes[0x41] = 0x0e;
+  bytes[0x50] = 0xff; bytes[0x51] = 0xd0; bytes[0x52] = 0xc3;
   cfg = build_default_from_roots(&view, NULL, 0, &stats);
   assert(xair_cfg_indirect_count(cfg) == 1);
   resolution = xair_cfg_get_indirect(cfg, 0);
