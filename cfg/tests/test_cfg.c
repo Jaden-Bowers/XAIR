@@ -1725,6 +1725,48 @@ static void test_indirect_call_keeps_two_branch_targets(void) {
   xair_cfg_destroy(cfg);
 }
 
+static void test_indirect_call_keeps_known_join_path_open(void) {
+  uint8_t bytes[0x90];
+  xair_binary_symbol symbol;
+  xair_binary_segment segment;
+  xair_binary_view view;
+  xair_cfg_stats stats;
+  xair_cfg *cfg;
+  const xair_indirect_resolution *resolution;
+  const uint64_t *candidates;
+  size_t count = 0;
+
+  memset(bytes, 0xcc, sizeof(bytes));
+  memset(&symbol, 0, sizeof(symbol));
+  bytes[0] = 0x83; bytes[1] = 0xf9; bytes[2] = 0;
+  bytes[3] = 0x75; bytes[4] = 0x13;
+  bytes[5] = 0x48; bytes[6] = 0xb8;
+  put_le64(bytes, 7, 0xd060);
+  bytes[15] = 0xeb; bytes[16] = 0x1f;
+  bytes[0x18] = 0x48; bytes[0x19] = 0x8b; bytes[0x1a] = 0x05;
+  put_le32(bytes, 0x1b, 0x61);
+  bytes[0x1f] = 0xeb; bytes[0x20] = 0x0f;
+  bytes[0x30] = 0xff; bytes[0x31] = 0xd0; bytes[0x32] = 0xc3;
+  bytes[0x60] = 0xc3;
+  memset(bytes + 0x80, 0, 8);
+  init_view(&view, &segment, bytes, sizeof(bytes), 0xd000, 0xd000);
+  symbol.va = 0xd080;
+  symbol.size = 8;
+  symbol.flags = XAIR_BINARY_SYMBOL_IMPORT | XAIR_BINARY_SYMBOL_EXTERNAL;
+  symbol.name = "external_callback";
+  view.symbols = &symbol;
+  view.symbol_count = 1;
+  cfg = build_default_from_roots(&view, NULL, 0, &stats);
+  assert(xair_cfg_indirect_count(cfg) == 1);
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL &&
+         (resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0);
+  assert(resolution->abstract_target.kind == XAIR_ABS_TOP);
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &count);
+  assert(candidates != NULL && count == 1 && candidates[0] == 0xd060);
+  xair_cfg_destroy(cfg);
+}
+
 static void test_indirect_jump_resolves_absolute_indexed_pointer_table(void) {
   uint8_t bytes[0x140];
   xair_binary_segment segment;
@@ -1768,7 +1810,8 @@ static void test_indirect_jump_resolves_absolute_indexed_pointer_table(void) {
   assert(xair_cfg_indirect_count(cfg) == 1);
   resolution = xair_cfg_get_indirect(cfg, 0);
   assert(resolution != NULL);
-  assert(resolution->abstract_target.kind == XAIR_ABS_MEM_TABLE);
+  assert(resolution->abstract_target.kind == XAIR_ABS_TOP);
+  assert((resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0);
   candidates = xair_cfg_indirect_candidates(cfg, 0, &candidate_count);
   assert(candidates != NULL);
   assert(candidate_count == 3);
@@ -1824,23 +1867,44 @@ static void test_indirect_call_uses_observed_global_table_write(void) {
   assert(cfg->completeness.unresolved_indirects == 1);
   xair_cfg_destroy(cfg);
 
-  /* A second observed value makes the global write ambiguous. */
+  /* The loaded pointer can flow through a separate predecessor block. */
+  bytes[0x47] = 0xeb; bytes[0x48] = 0x02;
+  bytes[0x49] = 0xcc; bytes[0x4a] = 0xcc;
+  bytes[0x4b] = 0xff; bytes[0x4c] = 0x50; bytes[0x4d] = 0x18;
+  bytes[0x4e] = 0xc3;
+  cfg = build_default_from_roots(&view, roots, 2, &stats);
+  assert(xair_cfg_indirect_count(cfg) == 1);
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL &&
+         (resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0);
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &candidate_count);
+  assert(candidates != NULL && candidate_count == 1 &&
+         candidates[0] == 0x8070);
+  xair_cfg_destroy(cfg);
+
+  /* Distinct table writes retain both local targets in an open set. */
   bytes[0x80] = 0x48; bytes[0x81] = 0x8d; bytes[0x82] = 0x05;
   put_le32(bytes, 0x83, 0x99);
   bytes[0x87] = 0x48; bytes[0x88] = 0x89; bytes[0x89] = 0x05;
   put_le32(bytes, 0x8a, 0xf2);
   bytes[0x8e] = 0xc3;
+  bytes[0x71] = 0xc3;
+  put_le64(bytes, 0x138, 0x8071);
   cfg = build_default_from_roots(&view, roots, 3, &stats);
   assert(xair_cfg_indirect_count(cfg) == 1);
   resolution = xair_cfg_get_indirect(cfg, 0);
-  assert(resolution != NULL && resolution->candidate_count == 0);
-  assert((resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) == 0);
+  assert(resolution != NULL && resolution->candidate_count == 2);
+  assert((resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0);
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &candidate_count);
+  assert(candidates != NULL && candidate_count == 2);
+  assert((candidates[0] == 0x8070 && candidates[1] == 0x8071) ||
+         (candidates[0] == 0x8071 && candidates[1] == 0x8070));
   xair_cfg_destroy(cfg);
 }
 
 static void test_indirect_call_uses_observed_global_callback_write(void) {
   uint8_t bytes[0x100];
-  uint64_t roots[] = {0x9000, 0x9040};
+  uint64_t roots[] = {0x9000, 0x9040, 0x9020};
   xair_binary_segment segment;
   xair_binary_view view;
   xair_cfg_stats stats;
@@ -1871,6 +1935,24 @@ static void test_indirect_call_uses_observed_global_callback_write(void) {
   assert(resolution->abstract_target.kind == XAIR_ABS_TOP);
   candidates = xair_cfg_indirect_candidates(cfg, 0, &count);
   assert(candidates != NULL && count == 1 && candidates[0] == 0x9070);
+  xair_cfg_destroy(cfg);
+
+  /* Different observed callback writes are retained as an open set. */
+  bytes[0x20] = 0x48; bytes[0x21] = 0x8d; bytes[0x22] = 0x05;
+  put_le32(bytes, 0x23, 0x39);
+  bytes[0x27] = 0x48; bytes[0x28] = 0x89; bytes[0x29] = 0x05;
+  put_le32(bytes, 0x2a, 0x52);
+  bytes[0x2e] = 0xc3;
+  bytes[0x60] = 0xc3;
+  cfg = build_default_from_roots(&view, roots, 3, &stats);
+  assert(xair_cfg_indirect_count(cfg) == 1);
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL &&
+         (resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0);
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &count);
+  assert(candidates != NULL && count == 2);
+  assert((candidates[0] == 0x9060 && candidates[1] == 0x9070) ||
+         (candidates[0] == 0x9070 && candidates[1] == 0x9060));
   xair_cfg_destroy(cfg);
 
   /* The equivalent C7 immediate store also contributes a callback hint. */
@@ -1947,7 +2029,8 @@ static void assert_indexed_table_expansion_policy_skips(
   assert(xair_cfg_indirect_count(cfg) == 1);
   resolution = xair_cfg_get_indirect(cfg, 0);
   assert(resolution != NULL);
-  assert(resolution->abstract_target.kind == XAIR_ABS_MEM_TABLE);
+  assert(resolution->abstract_target.kind == XAIR_ABS_TOP);
+  assert((resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0);
   candidates = xair_cfg_indirect_candidates(cfg, 0, &candidate_count);
   assert(candidates != NULL);
   assert(candidate_count == 3);
@@ -2174,6 +2257,55 @@ static void test_indirect_jump_uses_mask_bound_for_pointer_table(void) {
 #endif
 }
 
+static void assert_indirect_jump_invalidates_modified_index(
+    xair_cfg_decoder_backend decoder) {
+  uint8_t bytes[0x60];
+  xair_binary_segment segment;
+  xair_binary_view view;
+  xair_cfg_builder *builder = NULL;
+  xair_cfg_options options;
+  xair_error error;
+  xair_cfg_stats stats;
+  xair_cfg *cfg;
+  const uint64_t *candidates;
+  size_t count = 0;
+
+  memset(bytes, 0xcc, sizeof(bytes));
+  bytes[0] = 0x83; bytes[1] = 0xe0; bytes[2] = 1; /* and eax, 1 */
+  bytes[3] = 0x89; bytes[4] = 0xc1;              /* mov ecx, eax */
+  bytes[5] = 0x83; bytes[6] = 0xc1; bytes[7] = 1; /* add ecx, 1 */
+  bytes[8] = 0xff; bytes[9] = 0x24; bytes[10] = 0xcd;
+  put_le32(bytes, 11, 0xd920);
+  put_le64(bytes, 0x20, 0xd940);
+  put_le64(bytes, 0x28, 0xd944);
+  put_le64(bytes, 0x30, 0xd948);
+  bytes[0x40] = 0xc3; bytes[0x44] = 0xc3; bytes[0x48] = 0xc3;
+  init_view(&view, &segment, bytes, sizeof(bytes), 0xd900, 0xd900);
+  memset(&options, 0, sizeof(options));
+  memset(&error, 0, sizeof(error));
+  options.arch = view.arch;
+  options.entry = view.entry;
+  options.flags = XAIR_CFG_BUILD_FAST_DIRECT;
+  options.decoder = decoder;
+  require_ok(xair_cfg_builder_create(&view, &options, &builder));
+  require_ok(xair_cfg_build(builder, &cfg, &stats, &error));
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &count);
+  /* The old index limit of two must not survive the addition. */
+  assert(candidates != NULL && count == 3);
+  assert((xair_cfg_get_indirect(cfg, 0)->flags &
+          XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0);
+  xair_cfg_destroy(cfg);
+  xair_cfg_builder_destroy(builder);
+}
+
+static void test_indirect_jump_invalidates_modified_index(void) {
+  assert_indirect_jump_invalidates_modified_index(
+      XAIR_CFG_DECODER_ZYDIS_MINI);
+#if XAIR_CFG_HAVE_ZYDIS
+  assert_indirect_jump_invalidates_modified_index(XAIR_CFG_DECODER_ZYDIS);
+#endif
+}
+
 static void
 test_indirect_jump_resolves_rex_extended_indexed_pointer_table(void) {
   uint8_t bytes[0x140];
@@ -2214,7 +2346,8 @@ test_indirect_jump_resolves_rex_extended_indexed_pointer_table(void) {
   assert(xair_cfg_indirect_count(cfg) == 1);
   resolution = xair_cfg_get_indirect(cfg, 0);
   assert(resolution != NULL);
-  assert(resolution->abstract_target.kind == XAIR_ABS_MEM_TABLE);
+  assert(resolution->abstract_target.kind == XAIR_ABS_TOP);
+  assert((resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0);
   candidates = xair_cfg_indirect_candidates(cfg, 0, &candidate_count);
   assert(candidates != NULL);
   assert(candidate_count == 2);
@@ -2262,7 +2395,8 @@ static void test_indirect_jump_resolves_register_based_pointer_table(void) {
   assert(xair_cfg_indirect_count(cfg) == 1);
   resolution = xair_cfg_get_indirect(cfg, 0);
   assert(resolution != NULL);
-  assert(resolution->abstract_target.kind == XAIR_ABS_MEM_TABLE);
+  assert(resolution->abstract_target.kind == XAIR_ABS_TOP);
+  assert((resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0);
   candidates = xair_cfg_indirect_candidates(cfg, 0, &candidate_count);
   assert(candidates != NULL);
   assert(candidate_count == 2);
@@ -2418,6 +2552,8 @@ static void test_indirect_call_join_keeps_memory_uncertain(void) {
   xair_binary_view view;
   xair_cfg_stats stats;
   xair_cfg *cfg;
+  const xair_indirect_resolution *resolution;
+  const uint64_t *candidates;
   size_t candidate_count = 0;
 
   memset(bytes, 0xcc, sizeof(bytes));
@@ -2438,8 +2574,13 @@ static void test_indirect_call_join_keeps_memory_uncertain(void) {
   init_view(&view, &segment, bytes, sizeof(bytes), 0x8000, 0x8000);
   cfg = build_default_from_roots(&view, NULL, 0, &stats);
   assert(xair_cfg_indirect_count(cfg) == 1);
-  (void)xair_cfg_indirect_candidates(cfg, 0, &candidate_count);
-  assert(candidate_count == 0);
+  resolution = xair_cfg_get_indirect(cfg, 0);
+  assert(resolution != NULL &&
+         (resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0);
+  candidates = xair_cfg_indirect_candidates(cfg, 0, &candidate_count);
+  assert(candidates != NULL && candidate_count == 2);
+  assert((candidates[0] == 0x8100 && candidates[1] == 0x8110) ||
+         (candidates[0] == 0x8110 && candidates[1] == 0x8100));
   xair_cfg_destroy(cfg);
 }
 
@@ -4960,6 +5101,7 @@ int main(void) {
   test_indirect_jump_uses_sparse_multiblock_register_state();
   test_indirect_call_rejects_ambiguous_predecessor_state();
   test_indirect_call_keeps_two_branch_targets();
+  test_indirect_call_keeps_known_join_path_open();
   test_indirect_jump_resolves_absolute_indexed_pointer_table();
   test_indirect_call_uses_observed_global_table_write();
   test_indirect_call_uses_observed_global_callback_write();
@@ -4969,6 +5111,7 @@ int main(void) {
   test_indirect_jump_uses_branch_bound_for_pointer_table();
   test_indirect_jump_uses_branch_bound_for_relative_table();
   test_indirect_jump_uses_mask_bound_for_pointer_table();
+  test_indirect_jump_invalidates_modified_index();
   test_indirect_jump_resolves_rex_extended_indexed_pointer_table();
   test_indirect_jump_resolves_register_based_pointer_table();
   test_indirect_jump_reads_address_before_overwriting_base();

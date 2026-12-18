@@ -287,6 +287,7 @@ typedef struct {
     uint8_t mem_index_reg;
     uint8_t mem_has_base;
     int64_t mem_disp;
+    uint16_t written_gpr_mask;
 } xair_cfg_decoded_inst;
 
 void xair_cfg_set_error(

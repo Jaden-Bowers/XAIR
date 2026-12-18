@@ -60,7 +60,8 @@ Each transfer counts once. The separate `truncated` count overlaps those
 groups and flags scans that reached a cap without a known bound or ended
 before the expected number of entries. Candidates may be speculative.
 `partial` counts candidate sets that remain open, including targets inferred
-from writes to writable globals; those transfers remain incomplete.
+from writes to writable globals and table scans without a proven index bound;
+those transfers remain incomplete.
 
 `unresolved_transfers` separates calls and jumps with no candidate. Its
 `calls_marked_external` count is a subset of calls. An external symbol

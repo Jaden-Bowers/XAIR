@@ -30,6 +30,14 @@ static uint8_t canonical_prefix_flags(uint64_t attributes) {
 
 static void canonical_operand_metadata(const xair_x86_decoded_inst *decoded, xair_cfg_decoded_inst *out) {
     size_t i;
+    for (i = 0; i < decoded->operand_count; ++i) {
+        const xair_x86_operand *operand = &decoded->operands[i];
+        if (operand->kind == XAIR_X86_OPERAND_REGISTER &&
+            operand->value.reg.reg_class == XAIR_X86_REG_CLASS_GPR &&
+            operand->value.reg.parent < 16u &&
+            (operand->actions & (XAIR_X86_ACTION_WRITE | XAIR_X86_ACTION_COND_WRITE)) != 0)
+            out->written_gpr_mask |= (uint16_t)(1u << operand->value.reg.parent);
+    }
     for (i = 0; i < decoded->visible_operand_count && i < decoded->operand_count; ++i) {
         const xair_x86_operand *operand = &decoded->operands[i];
         if (operand->kind == XAIR_X86_OPERAND_IMMEDIATE) {

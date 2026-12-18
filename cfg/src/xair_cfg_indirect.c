@@ -52,12 +52,16 @@ typedef struct {
   uint8_t *have_out;
 } xair_indirect_sparse_state;
 
+typedef struct {
+  size_t *offsets;
+  xair_cfg_edge_id *edge_ids;
+} xair_indirect_incoming_index;
+
 /* Observed stores to module globals. These are hints, since a caller or the
  * environment can change a writable slot before an indirect transfer. */
 typedef struct {
   uint64_t slot;
   uint64_t value;
-  uint8_t ambiguous;
 } xair_indirect_global_hint;
 
 typedef struct {
@@ -578,6 +582,26 @@ static void copy_reg_state(xair_indirect_context *context, uint8_t dst,
   }
 }
 
+static void copy_reg_state_for_width(xair_indirect_context *context,
+                                     xair_arch arch, uint8_t bits,
+                                     uint8_t dst, uint8_t src) {
+  if (bits == pointer_width(arch) * 8u) {
+    copy_reg_state(context, dst, src);
+  } else if (arch == XAIR_ARCH_X86_64 && bits == 32u &&
+             reg_index_valid(dst) && reg_index_valid(src)) {
+    xair_indirect_reg_state value = context->regs[src];
+    uint8_t have_limit = context->have_index_limit[src];
+    uint64_t limit = context->index_limits[src];
+    if (value.kind == XAIR_INDIRECT_REG_CONST)
+      set_reg_const(context, dst, (uint32_t)value.value);
+    else
+      set_reg_unknown(context, dst);
+    if (have_limit) set_index_limit(context, dst, limit);
+  } else {
+    set_reg_unknown(context, dst);
+  }
+}
+
 static void update_context_for_mov(const xair_binary_view *binary,
                                    const xair_cfg_import_index *imports,
                                    xair_arch arch,
@@ -593,7 +617,7 @@ static void update_context_for_mov(const xair_binary_view *binary,
     dst = decoded_modrm_reg(arch, inst);
     if (inst->mem_is_reg) {
       src = decoded_modrm_rm(arch, inst);
-      copy_reg_state(context, dst, src);
+      copy_reg_state_for_width(context, arch, inst->operand_bits, dst, src);
     } else {
       uint64_t address = 0;
       uint64_t table_address = 0;
@@ -624,19 +648,26 @@ static void update_context_for_mov(const xair_binary_view *binary,
                                          (size_t)inst->operand_bits / 8u,
                                          &value);
         if (stored > 0) {
-          set_reg_const(context, dst, value);
+          set_reg_const(context, dst, inst->operand_bits == 32u
+                                          ? (uint32_t)value : value);
         } else if (address_is_external_slot(imports, address)) {
           set_reg_external_slot(context, dst, address);
-        } else if (stored == 0 &&
-                   read_pointer(binary, arch, address, &value) == XAIR_OK) {
-          set_reg_const(context, dst, value);
+        } else if (stored == 0) {
+          if (arch == XAIR_ARCH_X86_64 && inst->operand_bits == 32u) {
+            int32_t read_value;
+            if (read_s32(binary, address, &read_value) == XAIR_OK)
+              set_reg_const(context, dst, (uint32_t)read_value);
+          } else if (inst->operand_bits == pointer_width(arch) * 8u &&
+                     read_pointer(binary, arch, address, &value) == XAIR_OK) {
+            set_reg_const(context, dst, value);
+          }
         }
       }
     }
   } else if (inst->opcode == 0x89u && inst->mem_is_reg) {
     dst = decoded_modrm_rm(arch, inst);
     src = decoded_modrm_reg(arch, inst);
-    copy_reg_state(context, dst, src);
+    copy_reg_state_for_width(context, arch, inst->operand_bits, dst, src);
   } else if (inst->opcode == 0x89u) {
     uint64_t address = 0;
     int valid = memory_address_from_context(inst, context, 0, &address, NULL);
@@ -865,24 +896,80 @@ static void update_context_for_cmp_imm(xair_arch arch,
   context->pending_cmp_imm = inst->imm;
 }
 
+/* The mini decoder has no operand action mask. Cover the common arithmetic
+ * writes that can otherwise leave a stale table index or pointer value. */
+static uint16_t arithmetic_written_gpr_mask(xair_arch arch,
+                                             const xair_cfg_decoded_inst *inst) {
+  uint8_t reg = UINT8_MAX;
+  if (inst->opcode_map != XAIR_CFG_OPCODE_MAP_ONE_BYTE) return 0;
+  if (inst->opcode == 0x2du) {
+    reg = XAIR_X86_RAX;
+  } else if (inst->has_modrm && inst->mem_is_reg) {
+    switch (inst->opcode) {
+    case 0x2bu:
+    case 0x69u:
+    case 0x6bu:
+      reg = decoded_modrm_reg(arch, inst);
+      break;
+    case 0x29u:
+    case 0xc1u:
+    case 0xd1u:
+    case 0xd3u:
+      reg = decoded_modrm_rm(arch, inst);
+      break;
+    case 0x81u:
+    case 0x83u:
+      if (raw_modrm_group(inst) != 7u)
+        reg = decoded_modrm_rm(arch, inst);
+      break;
+    case 0xf7u:
+      if (raw_modrm_group(inst) == 2u || raw_modrm_group(inst) == 3u)
+        reg = decoded_modrm_rm(arch, inst);
+      break;
+    case 0xffu:
+      if (raw_modrm_group(inst) <= 1u)
+        reg = decoded_modrm_rm(arch, inst);
+      break;
+    default:
+      break;
+    }
+  }
+  return reg_index_valid(reg) ? (uint16_t)(1u << reg) : 0;
+}
+
 static void update_context_for_inst(const xair_binary_view *binary,
                                     const xair_cfg_import_index *imports,
                                     xair_arch arch,
                                     const xair_cfg_decoded_inst *inst,
                                     xair_indirect_context *context) {
+  uint16_t modeled_writes = 0;
+  uint16_t unmodeled_writes;
+  uint8_t modeled_reg = UINT8_MAX;
+  int full_width = inst->operand_bits == pointer_width(arch) * 8u;
   context->have_pending_cmp = 0;
   context->pending_cmp_reg = 0;
   context->pending_cmp_imm = 0;
   switch (inst->opcode) {
   case 0x01u:
   case 0x03u:
+    if (full_width && inst->has_modrm && inst->mem_is_reg)
+      modeled_reg = inst->opcode == 0x01u
+                        ? decoded_modrm_rm(arch, inst)
+                        : decoded_modrm_reg(arch, inst);
     update_context_for_add(arch, inst, context);
     break;
   case 0x25u:
+    if (inst->operand_bits == 32u || full_width)
+      modeled_reg = XAIR_X86_RAX;
     update_context_for_and_imm(arch, inst, context);
     break;
   case 0x31u:
   case 0x33u:
+    if ((inst->operand_bits == 32u || full_width) &&
+        inst->has_modrm && inst->mem_is_reg)
+      modeled_reg = inst->opcode == 0x31u
+                        ? decoded_modrm_rm(arch, inst)
+                        : decoded_modrm_reg(arch, inst);
     update_context_for_xor(arch, inst, context);
     break;
   case 0x3du:
@@ -891,19 +978,34 @@ static void update_context_for_inst(const xair_binary_view *binary,
   case 0x81u:
   case 0x83u:
     if (inst->has_modrm && raw_modrm_group(inst) == 4u) {
+      if ((inst->operand_bits == 32u || full_width) &&
+          inst->mem_is_reg && inst->imm_size != 0)
+        modeled_reg = decoded_modrm_rm(arch, inst);
       update_context_for_and_imm(arch, inst, context);
     } else {
       update_context_for_cmp_imm(arch, inst, context);
     }
     break;
   case 0x63u:
+    if (arch == XAIR_ARCH_X86_64 && inst->has_modrm && !inst->mem_is_reg)
+      modeled_reg = decoded_modrm_reg(arch, inst);
     update_context_for_movsxd(arch, inst, context);
     break;
   case 0x89u:
   case 0x8bu:
+    if ((full_width || inst->operand_bits == 32u) &&
+        inst->has_modrm &&
+        (inst->opcode == 0x8bu || inst->mem_is_reg))
+      modeled_reg = inst->opcode == 0x8bu
+                        ? decoded_modrm_reg(arch, inst)
+                        : decoded_modrm_rm(arch, inst);
     update_context_for_mov(binary, imports, arch, inst, context);
     break;
   case 0xc7u:
+    if ((full_width || inst->operand_bits == 32u) &&
+        inst->has_modrm && inst->mem_is_reg &&
+        raw_modrm_group(inst) == 0u && inst->imm_size == 4u)
+      modeled_reg = decoded_modrm_rm(arch, inst);
     update_context_for_mov_rm_imm(arch, inst, context);
     break;
   case 0xb8u:
@@ -914,13 +1016,30 @@ static void update_context_for_inst(const xair_binary_view *binary,
   case 0xbdu:
   case 0xbeu:
   case 0xbfu:
+    if ((inst->operand_bits == 32u || full_width) && inst->imm_size != 0)
+      modeled_reg = decoded_reg_field(arch,
+                                     (uint8_t)(inst->opcode & 7u),
+                                     (uint8_t)(inst->rex & 1u));
     update_context_for_mov_imm(arch, inst, context);
     break;
   case 0x8du:
+    if (full_width && inst->has_modrm && !inst->mem_is_reg)
+      modeled_reg = decoded_modrm_reg(arch, inst);
     update_context_for_lea(arch, inst, context);
     break;
   default:
     break;
+  }
+  if (reg_index_valid(modeled_reg))
+    modeled_writes = (uint16_t)(1u << modeled_reg);
+  unmodeled_writes =
+      (inst->written_gpr_mask |
+       arithmetic_written_gpr_mask(arch, inst)) & (uint16_t)~modeled_writes;
+  while (unmodeled_writes != 0) {
+    uint8_t reg = 0;
+    while ((unmodeled_writes & (uint16_t)(1u << reg)) == 0) ++reg;
+    set_reg_unknown(context, reg);
+    unmodeled_writes &= (uint16_t)~(1u << reg);
   }
   if (inst->has_modrm && !inst->mem_is_reg &&
       inst->opcode != 0x03u && inst->opcode != 0x63u &&
@@ -1025,11 +1144,8 @@ static xair_status record_global_hint(xair_indirect_global_hints *hints,
                                       uint64_t slot, uint64_t value) {
   size_t i;
   for (i = 0; i < hints->count; ++i) {
-    if (hints->items[i].slot == slot) {
-      if (hints->items[i].value != value)
-        hints->items[i].ambiguous = 1;
+    if (hints->items[i].slot == slot && hints->items[i].value == value)
       return XAIR_OK;
-    }
   }
   if (hints->count == hints->capacity) {
     size_t next_capacity = hints->capacity == 0 ? 32u : hints->capacity * 2u;
@@ -1045,7 +1161,6 @@ static xair_status record_global_hint(xair_indirect_global_hints *hints,
   }
   hints->items[hints->count].slot = slot;
   hints->items[hints->count].value = value;
-  hints->items[hints->count].ambiguous = 0;
   ++hints->count;
   return XAIR_OK;
 }
@@ -1109,16 +1224,17 @@ static xair_status collect_global_hints(
   return XAIR_OK;
 }
 
-static int global_hint_value(const xair_indirect_global_hints *hints,
-                             uint64_t slot, uint64_t *out_value) {
+static size_t global_hint_values(const xair_indirect_global_hints *hints,
+                                 uint64_t slot, uint64_t out_values[2]) {
   size_t i;
+  size_t found = 0;
   for (i = 0; i < hints->count; ++i) {
-    if (hints->items[i].slot == slot && !hints->items[i].ambiguous) {
-      *out_value = hints->items[i].value;
-      return 1;
+    if (hints->items[i].slot == slot) {
+      if (found == 2u) return 0;
+      out_values[found++] = hints->items[i].value;
     }
   }
-  return 0;
+  return found;
 }
 
 static int global_slot_has_storage(const xair_binary_view *binary,
@@ -1129,6 +1245,61 @@ static int global_slot_has_storage(const xair_binary_view *binary,
                                           XAIR_BINARY_PERM_WRITE);
   return segment != NULL && slot - segment->va <= segment->mem_size &&
          width <= segment->mem_size - (slot - segment->va);
+}
+
+static void update_context_with_global_hints(
+    const xair_binary_view *binary, const xair_cfg_import_index *imports,
+    const xair_cfg_decoder *decoder, const xair_cfg_decoded_inst *inst,
+    const xair_indirect_global_hints *hints,
+    xair_indirect_context *context, int *out_used_hint) {
+  uint64_t slot = 0;
+  uint64_t values[2] = {0, 0};
+  uint64_t tracked_value = 0;
+  uint8_t dst = UINT8_MAX;
+  size_t hint_count = 0;
+  if (inst->opcode == 0x8bu && inst->has_modrm && !inst->mem_is_reg &&
+      inst->operand_bits == pointer_width(decoder->arch) * 8u &&
+      memory_address_from_context(inst, context, 0, &slot, NULL) &&
+      context_memory_read(context, slot, pointer_width(decoder->arch),
+                          &tracked_value) == 0 &&
+      global_slot_has_storage(binary, decoder->arch, slot)) {
+    dst = decoded_modrm_reg(decoder->arch, inst);
+    if (reg_index_valid(dst))
+      hint_count = global_hint_values(hints, slot, values);
+  }
+  update_context_for_inst(binary, imports, decoder->arch, inst, context);
+  if (hint_count != 0) {
+    if (hint_count == 1u) set_reg_const(context, dst, values[0]);
+    else set_reg_const_pair(context, dst, values[0], values[1]);
+    *out_used_hint = 1;
+  }
+}
+
+static xair_status decode_node_context_with_global_hints(
+    const xair_binary_view *binary, const xair_cfg_import_index *imports,
+    const xair_cfg_decoder *decoder, const xair_cfg_node *node,
+    const xair_indirect_context *initial_context,
+    const xair_indirect_global_hints *hints,
+    xair_indirect_context *out_context, int *out_used_hint) {
+  uint64_t pc = node->start;
+  *out_used_hint = 0;
+  if (initial_context != NULL) *out_context = *initial_context;
+  else context_clear(out_context);
+  while (pc < node->end) {
+    xair_cfg_decoded_inst inst;
+    xair_status status = xair_cfg_decoder_decode(decoder, binary, pc, &inst);
+    if (status != XAIR_OK || inst.length == 0 ||
+        inst.fallthrough <= pc || inst.fallthrough > node->end)
+      return XAIR_ERR_UNSUPPORTED;
+    if (inst.kind == XAIR_CFG_DECODE_DIRECT_CALL ||
+        inst.kind == XAIR_CFG_DECODE_INDIRECT_CALL)
+      return XAIR_ERR_UNSUPPORTED;
+    if (inst.kind == XAIR_CFG_DECODE_NORMAL)
+      update_context_with_global_hints(binary, imports, decoder, &inst,
+                                       hints, out_context, out_used_hint);
+    pc = inst.fallthrough;
+  }
+  return XAIR_OK;
 }
 
 static xair_status decode_terminal_with_global_hints(
@@ -1158,27 +1329,8 @@ static xair_status decode_terminal_with_global_hints(
       return XAIR_ERR_UNSUPPORTED;
     }
     if (inst.kind == XAIR_CFG_DECODE_NORMAL) {
-      uint64_t slot = 0;
-      uint64_t value = 0;
-      uint64_t tracked_value = 0;
-      uint8_t dst = UINT8_MAX;
-      int use_hint = 0;
-      if (inst.opcode == 0x8bu && inst.has_modrm && !inst.mem_is_reg &&
-          inst.operand_bits == pointer_width(decoder->arch) * 8u &&
-          memory_address_from_context(&inst, out_context, 0, &slot, NULL) &&
-          context_memory_read(out_context, slot, pointer_width(decoder->arch),
-                              &tracked_value) == 0 &&
-          global_slot_has_storage(binary, decoder->arch, slot) &&
-          global_hint_value(hints, slot, &value)) {
-        dst = decoded_modrm_reg(decoder->arch, &inst);
-        use_hint = reg_index_valid(dst);
-      }
-      update_context_for_inst(binary, imports, decoder->arch, &inst,
-                              out_context);
-      if (use_hint) {
-        set_reg_const(out_context, dst, value);
-        *out_used_hint = 1;
-      }
+      update_context_with_global_hints(binary, imports, decoder, &inst,
+                                       hints, out_context, out_used_hint);
     }
     pc = inst.fallthrough;
   }
@@ -1188,6 +1340,63 @@ static xair_status decode_terminal_with_global_hints(
 static int edge_preserves_register_state(xair_cfg_edge_kind kind) {
   return kind == XAIR_EDGE_FALLTHROUGH || kind == XAIR_EDGE_JUMP ||
          kind == XAIR_EDGE_CBRANCH_TRUE || kind == XAIR_EDGE_CBRANCH_FALSE;
+}
+
+static void incoming_index_destroy(xair_indirect_incoming_index *index) {
+  free(index->offsets);
+  free(index->edge_ids);
+  memset(index, 0, sizeof(*index));
+}
+
+static xair_status incoming_index_create(const xair_cfg *cfg,
+                                         xair_indirect_incoming_index *index) {
+  size_t i;
+  size_t count;
+  memset(index, 0, sizeof(*index));
+  if (cfg->node_count == SIZE_MAX) return XAIR_ERR_RANGE;
+  index->offsets = (size_t *)calloc(cfg->node_count + 1u,
+                                     sizeof(*index->offsets));
+  if (index->offsets == NULL) return XAIR_ERR_OOM;
+  for (i = 0; i < cfg->edge_count; ++i) {
+    const xair_cfg_edge *edge = &cfg->edges[i];
+    if (edge->src < cfg->node_count && edge->dst < cfg->node_count &&
+        edge_preserves_register_state(edge->kind))
+      ++index->offsets[edge->dst + 1u];
+  }
+  for (i = 1; i <= cfg->node_count; ++i) {
+    if (index->offsets[i] > SIZE_MAX - index->offsets[i - 1u]) {
+      incoming_index_destroy(index);
+      return XAIR_ERR_RANGE;
+    }
+    index->offsets[i] += index->offsets[i - 1u];
+  }
+  count = index->offsets[cfg->node_count];
+  if (count > SIZE_MAX / sizeof(*index->edge_ids)) {
+    incoming_index_destroy(index);
+    return XAIR_ERR_RANGE;
+  }
+  index->edge_ids = (xair_cfg_edge_id *)calloc(
+      count == 0 ? 1u : count, sizeof(*index->edge_ids));
+  if (index->edge_ids == NULL) {
+    incoming_index_destroy(index);
+    return XAIR_ERR_OOM;
+  }
+  for (i = 0; i < cfg->edge_count; ++i) {
+    const xair_cfg_edge *edge = &cfg->edges[i];
+    if (edge->src < cfg->node_count && edge->dst < cfg->node_count &&
+        edge_preserves_register_state(edge->kind)) {
+      if (i > (size_t)UINT32_MAX) {
+        incoming_index_destroy(index);
+        return XAIR_ERR_RANGE;
+      }
+      index->edge_ids[--index->offsets[edge->dst + 1u]] =
+          (xair_cfg_edge_id)i;
+    }
+  }
+  for (i = 0; i < cfg->node_count; ++i)
+    index->offsets[i] = index->offsets[i + 1u];
+  index->offsets[cfg->node_count] = count;
+  return XAIR_OK;
 }
 
 static int branch_is_unsigned_above(const xair_cfg_decoded_inst *terminal) {
@@ -1429,6 +1638,45 @@ find_single_state_predecessor(const xair_indirect_pred_summary *predecessors,
   return 1;
 }
 
+static int rebuild_predecessor_context_with_global_hints(
+    const xair_binary_view *binary, const xair_cfg_import_index *imports,
+    const xair_cfg_decoder *decoder, const xair_cfg *cfg,
+    const xair_indirect_pred_summary *predecessors,
+    const xair_indirect_sparse_state *sparse,
+    const xair_indirect_global_hints *hints, xair_cfg_node_id node,
+    xair_indirect_context *out_context) {
+  xair_cfg_node_id chain[8];
+  xair_cfg_node_id current = node;
+  size_t count = 0;
+  size_t i;
+  int used_hint = 0;
+  while (count < sizeof(chain) / sizeof(chain[0])) {
+    xair_cfg_node_id predecessor;
+    if (!find_single_state_predecessor(predecessors, current,
+                                       &predecessor))
+      break;
+    for (i = 0; i < count; ++i)
+      if (chain[i] == predecessor) return 0;
+    chain[count++] = predecessor;
+    current = predecessor;
+  }
+  if (count == 0) return 0;
+  if (sparse->have_in[chain[count - 1u]])
+    *out_context = sparse->in[chain[count - 1u]];
+  else context_clear(out_context);
+  for (i = count; i != 0; --i) {
+    xair_indirect_context next;
+    int step_used_hint = 0;
+    if (decode_node_context_with_global_hints(
+            binary, imports, decoder, &cfg->nodes[chain[i - 1u]],
+            out_context, hints, &next, &step_used_hint) != XAIR_OK)
+      return 0;
+    *out_context = next;
+    used_hint |= step_used_hint;
+  }
+  return used_hint;
+}
+
 static xair_status seed_context_from_single_predecessor(
     const xair_binary_view *binary, const xair_cfg_import_index *imports,
     const xair_cfg_decoder *decoder, const xair_cfg *cfg,
@@ -1595,6 +1843,37 @@ static xair_status recover_candidates_from_context(
   }
   if (!memory_address_from_context(inst, context, 1, &address,
                                    &unknown_index)) {
+    if (inst->mem_has_base && reg_index_valid(inst->mem_base_reg) &&
+        context->regs[inst->mem_base_reg].kind ==
+            XAIR_INDIRECT_REG_CONST_PAIR) {
+      uint64_t targets[2];
+      size_t j;
+      for (j = 0; j < 2u; ++j) {
+        xair_indirect_context variant = *context;
+        uint64_t variant_address;
+        int stored;
+        uint64_t base = j == 0 ? context->regs[inst->mem_base_reg].value
+                               : context->regs[inst->mem_base_reg].addend;
+        set_reg_const(&variant, inst->mem_base_reg, base);
+        if (!memory_address_from_context(inst, &variant, 0,
+                                         &variant_address, NULL) ||
+            address_is_external_slot(imports, variant_address))
+          return XAIR_OK;
+        stored = context_memory_read(context, variant_address,
+                                     pointer_width(arch), &targets[j]);
+        if (stored < 0 ||
+            (stored == 0 && read_pointer(binary, arch, variant_address,
+                                         &targets[j]) != XAIR_OK) ||
+            !target_is_executable(binary, targets[j]))
+          return XAIR_OK;
+      }
+      *out_used_abstract = 1;
+      status = append_candidate(candidates, candidate_count, candidate_cap,
+                                targets[0]);
+      if (status != XAIR_OK) return status;
+      return append_candidate(candidates, candidate_count, candidate_cap,
+                              targets[1]);
+    }
     return XAIR_OK;
   }
   if (unknown_index) {
@@ -1685,6 +1964,77 @@ static xair_status recover_candidates_for_inst(
   return append_candidate(candidates, candidate_count, candidate_cap, target);
 }
 
+static int compare_candidate_u64(const void *lhs, const void *rhs) {
+  uint64_t left = *(const uint64_t *)lhs;
+  uint64_t right = *(const uint64_t *)rhs;
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+static xair_status recover_join_predecessor_candidates(
+    const xair_binary_view *binary, const xair_cfg_import_index *imports,
+    const xair_cfg_decoder *decoder, const xair_cfg *cfg,
+    const xair_indirect_sparse_state *sparse,
+    const xair_indirect_incoming_index *incoming_index,
+    xair_cfg_node_id site,
+    xair_cfg_edge_kind indirect_kind, uint64_t **candidates,
+    size_t *candidate_count, size_t *candidate_cap) {
+  size_t start = *candidate_count;
+  size_t examined = 0;
+  size_t incoming_i;
+  for (incoming_i = incoming_index->offsets[site];
+       incoming_i < incoming_index->offsets[site + 1u] && examined < 64u;
+       ++incoming_i) {
+    const xair_cfg_edge *incoming =
+        &cfg->edges[incoming_index->edge_ids[incoming_i]];
+    xair_cfg_decoded_inst source_terminal;
+    xair_indirect_context source_context;
+    xair_cfg_decoded_inst inst;
+    xair_indirect_context context;
+    const xair_indirect_context *source_initial;
+    int indexed_table = 0;
+    int used_abstract = 0;
+    int external_target = 0;
+    uint64_t external_slot = 0;
+    xair_status status;
+    if (incoming->dst != site || incoming->src >= cfg->node_count ||
+        !edge_preserves_register_state(incoming->kind) ||
+        !sparse->have_out[incoming->src])
+      continue;
+    ++examined;
+    source_initial = sparse->have_in[incoming->src]
+                         ? &sparse->in[incoming->src] : NULL;
+    if (decode_node_context_with_terminal(
+            binary, imports, decoder, &cfg->nodes[incoming->src],
+            source_initial, &source_context, &source_terminal) != XAIR_OK ||
+        source_terminal.kind == XAIR_CFG_DECODE_DIRECT_CALL ||
+        source_terminal.kind == XAIR_CFG_DECODE_INDIRECT_CALL)
+      continue;
+    if (decode_terminal_indirect(binary, imports, decoder,
+                                 &cfg->nodes[site],
+                                 &sparse->out[incoming->src], indirect_kind,
+                                 &inst, &context) != XAIR_OK)
+      continue;
+    status = recover_candidates_for_inst(
+        binary, imports, decoder->arch, &inst, &context, candidates,
+        candidate_count, candidate_cap, &indexed_table, &used_abstract,
+        &external_target, &external_slot);
+    if (status != XAIR_OK) return status;
+  }
+  if (*candidate_count != start) {
+    size_t read_i;
+    size_t write_i = start;
+    qsort(*candidates + start, *candidate_count - start,
+          sizeof(**candidates), compare_candidate_u64);
+    for (read_i = start; read_i < *candidate_count; ++read_i) {
+      if (write_i == start ||
+          (*candidates)[read_i] != (*candidates)[write_i - 1u])
+        (*candidates)[write_i++] = (*candidates)[read_i];
+    }
+    *candidate_count = write_i;
+  }
+  return XAIR_OK;
+}
+
 static void finish_resolution(xair_indirect_resolution *resolution,
                               const uint64_t *candidates,
                               size_t candidate_start, size_t candidate_count,
@@ -1743,6 +2093,7 @@ xair_status xair_cfg_resolve_indirects(const xair_cfg_builder *builder,
   xair_indirect_pred_summary *predecessors = NULL;
   xair_indirect_sparse_state sparse_state;
   xair_indirect_global_hints global_hints;
+  xair_indirect_incoming_index incoming_index;
   size_t candidate_count = 0;
   size_t candidate_cap = 0;
   size_t count = 0;
@@ -1757,6 +2108,7 @@ xair_status xair_cfg_resolve_indirects(const xair_cfg_builder *builder,
   imports = &builder->import_index;
   memset(&sparse_state, 0, sizeof(sparse_state));
   memset(&global_hints, 0, sizeof(global_hints));
+  memset(&incoming_index, 0, sizeof(incoming_index));
   for (i = 0; i < cfg->edge_count; ++i) {
     if (edge_is_indirect_flow(cfg->edges[i].kind)) {
       ++count;
@@ -1800,11 +2152,17 @@ xair_status xair_cfg_resolve_indirects(const xair_cfg_builder *builder,
     xair_status hint_status = collect_global_hints(
         binary, imports, decoder, cfg, &sparse_state, &global_hints);
     if (hint_status != XAIR_OK) {
+      incoming_index_destroy(&incoming_index);
       free(global_hints.items);
       free(predecessors);
       sparse_state_destroy(&sparse_state);
       return hint_status;
     }
+  }
+  {
+    xair_status index_status = incoming_index_create(cfg, &incoming_index);
+    if (index_status != XAIR_OK)
+      incoming_index_destroy(&incoming_index);
   }
   cfg->indirect_count = count;
   for (i = 0; i < cfg->edge_count; ++i) {
@@ -1818,6 +2176,7 @@ xair_status xair_cfg_resolve_indirects(const xair_cfg_builder *builder,
       xair_cfg_set_error(error, XAIR_ERR_RANGE, XAIR_INVALID_ID,
                          XAIR_INVALID_ID, "indirect edge id is out of range");
       free(candidates);
+      incoming_index_destroy(&incoming_index);
       free(global_hints.items);
       free(predecessors);
       sparse_state_destroy(&sparse_state);
@@ -1850,6 +2209,7 @@ xair_status xair_cfg_resolve_indirects(const xair_cfg_builder *builder,
                      binary, imports, decoder, cfg, predecessors, edge->src,
                      &predecessor_context, &seeded) != XAIR_OK) {
         free(candidates);
+        incoming_index_destroy(&incoming_index);
         free(global_hints.items);
         free(predecessors);
         sparse_state_destroy(&sparse_state);
@@ -1868,6 +2228,7 @@ xair_status xair_cfg_resolve_indirects(const xair_cfg_builder *builder,
 
         if (status != XAIR_OK) {
           free(candidates);
+          incoming_index_destroy(&incoming_index);
           free(global_hints.items);
           free(predecessors);
           sparse_state_destroy(&sparse_state);
@@ -1876,26 +2237,33 @@ xair_status xair_cfg_resolve_indirects(const xair_cfg_builder *builder,
         if (candidate_count == start && !external_target &&
             inst.has_modrm && !inst.mem_is_reg && global_hints.count != 0) {
           uint64_t slot = 0;
-          uint64_t hinted_target = 0;
           uint64_t tracked_value = 0;
           if (memory_address_from_context(&inst, &context, 0, &slot, NULL) &&
               context_memory_read(&context, slot,
                                   pointer_width(decoder->arch),
                                   &tracked_value) == 0 &&
-              global_slot_has_storage(binary, decoder->arch, slot) &&
-              global_hint_value(&global_hints, slot, &hinted_target) &&
-              target_is_executable(binary, hinted_target)) {
-            status = append_candidate(&candidates, &candidate_count,
-                                      &candidate_cap, hinted_target);
-            if (status != XAIR_OK) {
-              free(candidates);
-              free(global_hints.items);
-              free(predecessors);
-              sparse_state_destroy(&sparse_state);
-              return status;
+              global_slot_has_storage(binary, decoder->arch, slot)) {
+            size_t hint_i;
+            for (hint_i = 0; hint_i < global_hints.count; ++hint_i) {
+              uint64_t hinted_target = global_hints.items[hint_i].value;
+              if (global_hints.items[hint_i].slot != slot ||
+                  !target_is_executable(binary, hinted_target))
+                continue;
+              status = append_candidate(&candidates, &candidate_count,
+                                        &candidate_cap, hinted_target);
+              if (status != XAIR_OK) {
+                free(candidates);
+                incoming_index_destroy(&incoming_index);
+                free(global_hints.items);
+                free(predecessors);
+                sparse_state_destroy(&sparse_state);
+                return status;
+              }
             }
-            used_abstract = 1;
-            resolution->flags |= XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET;
+            if (candidate_count != start) {
+              used_abstract = 1;
+              resolution->flags |= XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET;
+            }
           }
         }
         if (candidate_count == start && !external_target &&
@@ -1917,6 +2285,7 @@ xair_status xair_cfg_resolve_indirects(const xair_cfg_builder *builder,
                 &hinted_external, &hinted_slot);
             if (status != XAIR_OK) {
               free(candidates);
+              incoming_index_destroy(&incoming_index);
               free(global_hints.items);
               free(predecessors);
               sparse_state_destroy(&sparse_state);
@@ -1931,9 +2300,73 @@ xair_status xair_cfg_resolve_indirects(const xair_cfg_builder *builder,
             }
           }
         }
+        if (candidate_count == start && !external_target &&
+            global_hints.count != 0) {
+          xair_indirect_context predecessor_hint_context;
+          if (rebuild_predecessor_context_with_global_hints(
+                  binary, imports, decoder, cfg, predecessors,
+                  &sparse_state, &global_hints, edge->src,
+                  &predecessor_hint_context)) {
+            xair_cfg_decoded_inst hinted_inst;
+            xair_indirect_context hinted_context;
+            int current_hint_used = 0;
+            if (decode_terminal_with_global_hints(
+                    binary, imports, decoder, node,
+                    &predecessor_hint_context, edge->kind, &global_hints,
+                    &hinted_inst, &hinted_context,
+                    &current_hint_used) == XAIR_OK) {
+              int hinted_indexed = 0;
+              int hinted_abstract = 0;
+              int hinted_external = 0;
+              uint64_t hinted_slot = 0;
+              status = recover_candidates_for_inst(
+                  binary, imports, decoder->arch, &hinted_inst,
+                  &hinted_context, &candidates, &candidate_count,
+                  &candidate_cap, &hinted_indexed, &hinted_abstract,
+                  &hinted_external, &hinted_slot);
+              if (status != XAIR_OK) {
+                free(candidates);
+                incoming_index_destroy(&incoming_index);
+                free(global_hints.items);
+                free(predecessors);
+                sparse_state_destroy(&sparse_state);
+                return status;
+              }
+              if (candidate_count != start) {
+                inst = hinted_inst;
+                context = hinted_context;
+                indexed_table = hinted_indexed;
+                used_abstract = 1;
+                resolution->flags |= XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET;
+              }
+            }
+          }
+        }
+        if (candidate_count == start && !external_target &&
+            incoming_index.offsets != NULL &&
+            incoming_index.offsets[edge->src + 1u] -
+                incoming_index.offsets[edge->src] > 1u) {
+          status = recover_join_predecessor_candidates(
+              binary, imports, decoder, cfg, &sparse_state,
+              &incoming_index, edge->src, edge->kind, &candidates,
+              &candidate_count, &candidate_cap);
+          if (status != XAIR_OK) {
+            free(candidates);
+            incoming_index_destroy(&incoming_index);
+            free(global_hints.items);
+            free(predecessors);
+            sparse_state_destroy(&sparse_state);
+            return status;
+          }
+          if (candidate_count != start) {
+            used_abstract = 1;
+            resolution->flags |= XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET;
+          }
+        }
         if (candidate_count - start > (size_t)UINT32_MAX ||
             start > (size_t)UINT32_MAX) {
           free(candidates);
+          incoming_index_destroy(&incoming_index);
           free(global_hints.items);
           free(predecessors);
           sparse_state_destroy(&sparse_state);
@@ -1996,6 +2429,8 @@ xair_status xair_cfg_resolve_indirects(const xair_cfg_builder *builder,
                 candidate_count == start
                     ? -1
                     : (int64_t)(candidate_count - start - 1u);
+            if (candidate_count != start)
+              resolution->flags |= XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET;
             if (candidate_count - start == XAIR_CFG_MAX_INDIRECT_CANDIDATES)
               resolution->flags |= XAIR_INDIRECT_RESOLUTION_TRUNCATED;
           }
@@ -2025,6 +2460,7 @@ xair_status xair_cfg_resolve_indirects(const xair_cfg_builder *builder,
     }
   }
   free(predecessors);
+  incoming_index_destroy(&incoming_index);
   free(global_hints.items);
   sparse_state_destroy(&sparse_state);
   cfg->indirect_candidates = candidates;
