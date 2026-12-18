@@ -1525,6 +1525,124 @@ static void test_indirect_call_resolves_external_import_slot(void) {
   xair_cfg_destroy(cfg);
 }
 
+typedef struct {
+  uint64_t global_slot;
+  uint64_t global_target;
+  uint64_t table_slot;
+  uint64_t table_target;
+} indirect_snapshot;
+
+static xair_status read_indirect_snapshot(void *user, uint64_t address,
+                                          uint8_t *out_bytes, size_t count) {
+  const indirect_snapshot *snapshot = (const indirect_snapshot *)user;
+  uint64_t value;
+  size_t i;
+  if (count != 8u || snapshot == NULL || out_bytes == NULL)
+    return XAIR_ERR_BAD_ARG;
+  if (address == snapshot->global_slot)
+    value = snapshot->global_target;
+  else if (address == snapshot->table_slot)
+    value = snapshot->table_target;
+  else
+    return XAIR_ERR_INCOMPLETE;
+  for (i = 0; i < count; ++i)
+    out_bytes[i] = (uint8_t)(value >> (i * 8u));
+  return XAIR_OK;
+}
+
+static void test_indirect_snapshot_resolves_runtime_and_object_slots(void) {
+  uint8_t bytes[0x40];
+  uint64_t roots[4] = {0xe000, 0xe010, 0xe030, 0xe038};
+  xair_binary_segment segment;
+  xair_binary_view view;
+  xair_cfg_stats stats;
+  xair_cfg *cfg;
+  xair_cfg_indirect_bindings bindings;
+  xair_cfg_indirect_operand operand;
+  indirect_snapshot snapshot;
+  uint64_t target, address;
+  size_t global_i = SIZE_MAX, table_i = SIZE_MAX;
+  size_t indexed_i = SIZE_MAX, register_i = SIZE_MAX, i;
+
+  memset(bytes, 0xcc, sizeof(bytes));
+  bytes[0] = 0xff; bytes[1] = 0x15;
+  put_le32(bytes, 2, 0x1a); /* call qword ptr [rip+0x1a] */
+  bytes[6] = 0xc3;
+  bytes[0x10] = 0xff; bytes[0x11] = 0x50; bytes[0x12] = 0x18;
+  bytes[0x13] = 0xc3; /* call qword ptr [rax+0x18] */
+  bytes[0x30] = 0xff; bytes[0x31] = 0x54; bytes[0x32] = 0xd0;
+  bytes[0x33] = 0x18; bytes[0x34] = 0xc3;
+  bytes[0x38] = 0xff; bytes[0x39] = 0xd0; bytes[0x3a] = 0xc3;
+  memset(bytes + 0x20, 0, 8);
+  init_view(&view, &segment, bytes, sizeof(bytes), 0xe000, 0xe000);
+  cfg = build_default_from_roots(&view, roots, 4, &stats);
+  for (i = 0; i < xair_cfg_indirect_count(cfg); ++i) {
+    const xair_indirect_resolution *resolution = xair_cfg_get_indirect(cfg, i);
+    uint64_t start = cfg->nodes[cfg->edges[resolution->edge].src].start;
+    if (start == 0xe000) global_i = i;
+    if (start == 0xe010) table_i = i;
+    if (start == 0xe030) indexed_i = i;
+    if (start == 0xe038) register_i = i;
+  }
+  assert(global_i != SIZE_MAX && table_i != SIZE_MAX &&
+         indexed_i != SIZE_MAX && register_i != SIZE_MAX);
+  require_ok(xair_cfg_indirect_operand_get(cfg, &view, global_i, &operand));
+  assert(operand.is_memory && operand.rip_relative &&
+         operand.instruction_end == 0xe006 && operand.displacement == 0x1a);
+  require_ok(xair_cfg_indirect_operand_get(cfg, &view, table_i, &operand));
+  assert(operand.is_memory && operand.has_base &&
+         operand.base_register == XAIR_X86_RAX &&
+         operand.displacement == 0x18 && operand.pointer_bytes == 8);
+  require_ok(xair_cfg_indirect_operand_get(cfg, &view, indexed_i, &operand));
+  assert(operand.is_memory && operand.has_base && operand.has_index &&
+         operand.base_register == XAIR_X86_RAX &&
+         operand.index_register == XAIR_X86_RDX && operand.scale == 8);
+  require_ok(xair_cfg_indirect_operand_get(cfg, &view, register_i, &operand));
+  assert(!operand.is_memory && operand.base_register == XAIR_X86_RAX);
+
+  memset(&bindings, 0, sizeof(bindings));
+  memset(&snapshot, 0, sizeof(snapshot));
+  snapshot.global_slot = 0xe020;
+  snapshot.global_target = UINT64_C(0x1234567812345678);
+  snapshot.table_slot = 0x2018;
+  snapshot.table_target = UINT64_C(0x8765432187654321);
+  bindings.read_memory = read_indirect_snapshot;
+  bindings.user = &snapshot;
+  require_ok(xair_cfg_indirect_resolve_bound(cfg, &view, global_i, &bindings,
+                                             &target, &address));
+  assert(target == snapshot.global_target && address == snapshot.global_slot);
+  snapshot.global_target = UINT64_C(0x1111222233334444);
+  require_ok(xair_cfg_indirect_resolve_bound(cfg, &view, global_i, &bindings,
+                                             &target, &address));
+  assert(target == snapshot.global_target);
+  assert(xair_cfg_indirect_resolve_bound(cfg, &view, table_i, &bindings,
+                                         &target, &address) ==
+         XAIR_ERR_UNKNOWN_VALUE_REQUIRED);
+  bindings.known_register_mask = UINT32_C(1) << XAIR_X86_RAX;
+  bindings.registers[XAIR_X86_RAX] = 0x2000;
+  require_ok(xair_cfg_indirect_resolve_bound(cfg, &view, table_i, &bindings,
+                                             &target, &address));
+  assert(target == snapshot.table_target && address == snapshot.table_slot);
+  bindings.registers[XAIR_X86_RAX] = 0x3000;
+  assert(xair_cfg_indirect_resolve_bound(cfg, &view, table_i, &bindings,
+                                         &target, &address) == XAIR_ERR_INCOMPLETE);
+  bindings.registers[XAIR_X86_RAX] = 0x1ff0;
+  assert(xair_cfg_indirect_resolve_bound(cfg, &view, indexed_i, &bindings,
+                                         &target, &address) ==
+         XAIR_ERR_UNKNOWN_VALUE_REQUIRED);
+  bindings.known_register_mask |= UINT32_C(1) << XAIR_X86_RDX;
+  bindings.registers[XAIR_X86_RDX] = 2;
+  require_ok(xair_cfg_indirect_resolve_bound(cfg, &view, indexed_i,
+                                             &bindings, &target, &address));
+  assert(target == snapshot.table_target && address == snapshot.table_slot);
+  bindings.registers[XAIR_X86_RAX] = UINT64_C(0xfeedcafe);
+  bindings.read_memory = NULL;
+  require_ok(xair_cfg_indirect_resolve_bound(cfg, &view, register_i,
+                                             &bindings, &target, &address));
+  assert(target == bindings.registers[XAIR_X86_RAX] && address == 0);
+  xair_cfg_destroy(cfg);
+}
+
 static void test_indirect_call_uses_single_predecessor_register_state(void) {
   uint8_t bytes[0x30];
   xair_binary_symbol symbols[1];
@@ -5280,6 +5398,7 @@ int main(void) {
   test_indirect_jump_records_resolution_metadata();
   test_indirect_jump_resolves_rip_relative_memory_slot();
   test_indirect_call_resolves_external_import_slot();
+  test_indirect_snapshot_resolves_runtime_and_object_slots();
   test_indirect_call_uses_single_predecessor_register_state();
   test_indirect_jump_uses_sparse_multiblock_register_state();
   test_indirect_call_rejects_ambiguous_predecessor_state();

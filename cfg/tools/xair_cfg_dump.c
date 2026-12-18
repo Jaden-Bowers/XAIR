@@ -328,6 +328,7 @@ static void print_json_cfg(const xair_binary_view *binary,
   printf("  \"indirect_resolutions\": [\n");
   for (i = 0; i < xair_cfg_indirect_count(cfg); ++i) {
     const xair_indirect_resolution *resolution = xair_cfg_get_indirect(cfg, i);
+    xair_cfg_indirect_operand operand;
     const uint64_t *candidates;
     size_t candidate_count = 0;
     size_t j;
@@ -356,12 +357,31 @@ static void print_json_cfg(const xair_binary_view *binary,
     for (j = 0; j < candidate_count; ++j) {
       printf("%s%llu", j == 0 ? "" : ", ", (unsigned long long)candidates[j]);
     }
-    printf("], \"truncated\": %s, \"open_target_set\": %s}%s\n",
+    printf("], \"truncated\": %s, \"open_target_set\": %s",
            is_truncated(resolution) ? "true" : "false",
            resolution != NULL &&
                    (resolution->flags & XAIR_INDIRECT_RESOLUTION_OPEN_TARGET_SET) != 0
-               ? "true" : "false",
-           i + 1u == xair_cfg_indirect_count(cfg) ? "" : ",");
+               ? "true" : "false");
+    if (resolution != NULL && resolution->candidate_count == 0 &&
+        resolution->abstract_target.kind == XAIR_ABS_TOP &&
+        xair_cfg_indirect_operand_get(cfg, binary, i, &operand) == XAIR_OK) {
+      printf(", \"operand\": {\"memory\": %s, \"rip_relative\": %s, "
+             "\"has_base\": %s, \"base_register\": %u, "
+             "\"has_index\": %s, \"index_register\": %u, "
+             "\"scale\": %u, \"displacement\": %lld, "
+             "\"address_bits\": %u, \"pointer_bytes\": %u}",
+             operand.is_memory ? "true" : "false",
+             operand.rip_relative ? "true" : "false",
+             operand.has_base ? "true" : "false",
+             (unsigned)operand.base_register,
+             operand.has_index ? "true" : "false",
+             (unsigned)operand.index_register, (unsigned)operand.scale,
+             (long long)operand.displacement, (unsigned)operand.address_bits,
+             (unsigned)operand.pointer_bytes);
+    } else {
+      printf(", \"operand\": null");
+    }
+    printf("}%s\n", i + 1u == xair_cfg_indirect_count(cfg) ? "" : ",");
   }
   printf("  ],\n");
   printf(

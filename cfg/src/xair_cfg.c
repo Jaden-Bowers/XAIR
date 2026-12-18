@@ -527,6 +527,130 @@ const uint64_t *xair_cfg_indirect_candidates(const xair_cfg *cfg, size_t index,
   return &cfg->indirect_candidates[resolution->candidate_offset];
 }
 
+xair_status xair_cfg_indirect_operand_get(
+    const xair_cfg *cfg, const xair_binary_view *binary, size_t index,
+    xair_cfg_indirect_operand *out_operand) {
+  const xair_indirect_resolution *resolution;
+  const xair_cfg_edge *edge;
+  const xair_cfg_node *node;
+  xair_cfg_decoder decoder;
+  xair_cfg_decoded_inst inst;
+  xair_status status;
+  uint64_t pc;
+  if (out_operand != NULL) memset(out_operand, 0, sizeof(*out_operand));
+  if (cfg == NULL || binary == NULL || out_operand == NULL ||
+      index >= cfg->indirect_count)
+    return XAIR_ERR_BAD_ARG;
+  resolution = &cfg->indirects[index];
+  if (resolution->edge >= cfg->edge_count)
+    return XAIR_ERR_VERIFY;
+  edge = &cfg->edges[resolution->edge];
+  if (edge->src >= cfg->node_count ||
+      (edge->kind != XAIR_EDGE_INDIRECT_CALL &&
+       edge->kind != XAIR_EDGE_INDIRECT_JUMP))
+    return XAIR_ERR_VERIFY;
+  node = &cfg->nodes[edge->src];
+  if (node->end <= node->start) return XAIR_ERR_INCOMPLETE;
+  memset(&inst, 0, sizeof(inst));
+  status = xair_cfg_decoder_init(&decoder, binary, XAIR_CFG_DECODER_AUTO);
+  if (status != XAIR_OK) return status;
+  pc = node->start;
+  while (pc < node->end) {
+    status = xair_cfg_decoder_decode(&decoder, binary, pc, &inst);
+    if (status != XAIR_OK || inst.length == 0 ||
+        inst.fallthrough <= pc || inst.fallthrough > node->end) {
+      xair_cfg_decoder_destroy(&decoder);
+      return status == XAIR_OK ? XAIR_ERR_INCOMPLETE : status;
+    }
+    pc = inst.fallthrough;
+  }
+  xair_cfg_decoder_destroy(&decoder);
+  if (!inst.has_modrm ||
+      (edge->kind == XAIR_EDGE_INDIRECT_CALL &&
+       (inst.kind != XAIR_CFG_DECODE_INDIRECT_CALL ||
+        ((inst.modrm >> 3u) & 7u) != 2u)) ||
+      (edge->kind == XAIR_EDGE_INDIRECT_JUMP &&
+       (inst.kind != XAIR_CFG_DECODE_INDIRECT_JUMP ||
+        ((inst.modrm >> 3u) & 7u) != 4u)))
+    return XAIR_ERR_INCOMPLETE;
+  if (!inst.mem_is_reg &&
+      (inst.prefix_flags & XAIR_CFG_PREFIX_SEGMENT) != 0)
+    return XAIR_ERR_UNSUPPORTED;
+  out_operand->is_memory = inst.mem_is_reg ? 0u : 1u;
+  out_operand->has_base = inst.mem_is_reg ? 1u : inst.mem_has_base;
+  out_operand->base_register = inst.mem_is_reg
+      ? (uint8_t)((inst.modrm & 7u) |
+                  (binary->arch == XAIR_ARCH_X86_64 && (inst.rex & 1u)
+                       ? 8u : 0u))
+      : inst.mem_base_reg;
+  out_operand->has_index = inst.mem_is_reg ? 0u : inst.mem_has_index;
+  out_operand->index_register = inst.mem_index_reg;
+  out_operand->scale = inst.mem_scale;
+  out_operand->address_bits = inst.address_bits;
+  out_operand->pointer_bytes = binary->arch == XAIR_ARCH_X86_64 ? 8u : 4u;
+  out_operand->rip_relative = inst.mem_rip_relative;
+  out_operand->displacement = inst.mem_disp;
+  out_operand->instruction_end = inst.fallthrough;
+  return XAIR_OK;
+}
+
+xair_status xair_cfg_indirect_resolve_bound(
+    const xair_cfg *cfg, const xair_binary_view *binary, size_t index,
+    const xair_cfg_indirect_bindings *bindings, uint64_t *out_target,
+    uint64_t *out_memory_address) {
+  xair_cfg_indirect_operand operand;
+  xair_status status;
+  uint64_t address = 0;
+  uint8_t bytes[8];
+  size_t i;
+  if (out_target != NULL) *out_target = 0;
+  if (out_memory_address != NULL) *out_memory_address = 0;
+  if (bindings == NULL || out_target == NULL ||
+      (bindings->known_register_mask & ~UINT32_C(0xffff)) != 0)
+    return XAIR_ERR_BAD_ARG;
+  status = xair_cfg_indirect_operand_get(cfg, binary, index, &operand);
+  if (status != XAIR_OK) return status;
+  if (!operand.is_memory) {
+    if (operand.base_register >= XAIR_X86_REG_COUNT ||
+        (bindings->known_register_mask &
+         (UINT32_C(1) << operand.base_register)) == 0)
+      return XAIR_ERR_UNKNOWN_VALUE_REQUIRED;
+    *out_target = bindings->registers[operand.base_register];
+    return XAIR_OK;
+  }
+  if (bindings->read_memory == NULL || operand.pointer_bytes == 0 ||
+      operand.pointer_bytes > sizeof(bytes))
+    return XAIR_ERR_UNKNOWN_VALUE_REQUIRED;
+  if (operand.rip_relative) {
+    address = operand.instruction_end;
+  } else if (operand.has_base) {
+    if (operand.base_register >= XAIR_X86_REG_COUNT ||
+        (bindings->known_register_mask &
+         (UINT32_C(1) << operand.base_register)) == 0)
+      return XAIR_ERR_UNKNOWN_VALUE_REQUIRED;
+    address = bindings->registers[operand.base_register];
+  }
+  address += (uint64_t)operand.displacement;
+  if (operand.has_index) {
+    if (operand.index_register >= XAIR_X86_REG_COUNT ||
+        (bindings->known_register_mask &
+         (UINT32_C(1) << operand.index_register)) == 0 ||
+        operand.scale == 0)
+      return XAIR_ERR_UNKNOWN_VALUE_REQUIRED;
+    address += bindings->registers[operand.index_register] * operand.scale;
+  }
+  if (operand.address_bits == 32u) address = (uint32_t)address;
+  else if (operand.address_bits != 64u)
+    return XAIR_ERR_UNSUPPORTED;
+  if (out_memory_address != NULL) *out_memory_address = address;
+  status = bindings->read_memory(bindings->user, address, bytes,
+                                 operand.pointer_bytes);
+  if (status != XAIR_OK) return status;
+  for (i = 0; i < operand.pointer_bytes; ++i)
+    *out_target |= (uint64_t)bytes[i] << (8u * i);
+  return XAIR_OK;
+}
+
 size_t xair_cfg_call_site_count(const xair_cfg *cfg) {
   return cfg == NULL ? 0 : cfg->call_site_count;
 }

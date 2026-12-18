@@ -453,6 +453,43 @@ const xair_indirect_resolution *xair_cfg_get_indirect(const xair_cfg *cfg,
                                                       size_t index);
 const uint64_t *xair_cfg_indirect_candidates(const xair_cfg *cfg, size_t index,
                                              size_t *out_count);
+/* Describes the terminal operand of an indirect x86 transfer. Register
+ * indices use xair_x86_reg. A memory operand reads a pointer at the computed
+ * effective address; it does not make a writable slot globally constant. */
+typedef struct {
+  uint8_t is_memory;
+  uint8_t has_base;
+  uint8_t base_register;
+  uint8_t has_index;
+  uint8_t index_register;
+  uint8_t scale;
+  uint8_t address_bits;
+  uint8_t pointer_bytes;
+  uint8_t rip_relative;
+  int64_t displacement;
+  uint64_t instruction_end;
+} xair_cfg_indirect_operand;
+
+typedef xair_status (*xair_cfg_read_snapshot_memory)(
+    void *user, uint64_t address, uint8_t *out_bytes, size_t count);
+
+typedef struct {
+  uint32_t known_register_mask;
+  uint64_t registers[XAIR_X86_REG_COUNT];
+  xair_cfg_read_snapshot_memory read_memory;
+  void *user;
+} xair_cfg_indirect_bindings;
+
+xair_status xair_cfg_indirect_operand_get(
+    const xair_cfg *cfg, const xair_binary_view *binary, size_t index,
+    xair_cfg_indirect_operand *out_operand);
+/* Resolve one transfer under caller-supplied state. Memory is read only through
+ * the callback, including module globals. The result is exact for that state,
+ * not an assertion about all possible executions. */
+xair_status xair_cfg_indirect_resolve_bound(
+    const xair_cfg *cfg, const xair_binary_view *binary, size_t index,
+    const xair_cfg_indirect_bindings *bindings, uint64_t *out_target,
+    uint64_t *out_memory_address);
 size_t xair_cfg_call_site_count(const xair_cfg *cfg);
 const xair_cfg_call_site *xair_cfg_get_call_site(const xair_cfg *cfg,
                                                  size_t index);
