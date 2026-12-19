@@ -35,6 +35,9 @@ struct Values {
   // image slot keeps the overall target set open.
   std::vector<uint64_t> supported_numbers;
   std::vector<xair_flow_fact> facts;
+  // For a memory query, at least one traced path still reaches the image's
+  // initial bytes without a definite write to the queried address.
+  bool initial_memory_possible = false;
   bool open = false;
   bool budget_limited = false;
 };
@@ -79,6 +82,7 @@ void add_supported_number(Values &values, uint64_t number) {
 }
 
 void merge(Values &dst, const Values &src) {
+  dst.initial_memory_possible |= src.initial_memory_possible;
   dst.open |= src.open;
   dst.budget_limited |= src.budget_limited;
   for (uint64_t number : src.numbers) add_number(dst, number);
@@ -880,6 +884,8 @@ class Tracer {
             for (size_t i = 0; i < bytes; ++i)
               loaded |= static_cast<uint64_t>(raw[i]) << (i * 8u);
             add_number(at, loaded);
+            if (at.initial_memory_possible)
+              add_supported_number(at, loaded);
           }
         }
       }
@@ -895,6 +901,7 @@ class Tracer {
         merge(result, at);
       } else result.open = true;
     }
+    result.initial_memory_possible = false;
     return result;
   }
 
@@ -993,7 +1000,11 @@ class Tracer {
     if (owner.block == XAIR_INVALID_ID ||
         owner.block >= analysis_.predecessors.size()) return unknown();
     const auto &predecessors = analysis_.predecessors[owner.block];
-    if (predecessors.empty()) return unknown();
+    if (predecessors.empty()) {
+      Values initial = unknown();
+      initial.initial_memory_possible = true;
+      return initial;
+    }
     if (predecessors.size() > kMaxPredecessors) return limited();
     Values joined;
     for (xair_block_id predecessor : predecessors) {
@@ -1057,6 +1068,32 @@ class Tracer {
       for (const auto &fact : condition.facts) add_fact(result, fact);
       return result;
     }
+    if (view.opcode == XAIR_OP_SEXT && count >= 1) {
+      Values result = trace(inputs[0]);
+      const xair_type source = xair_value_type(analysis_.module, inputs[0]);
+      const xair_type target = xair_value_type(analysis_.module, value);
+      if (source.bits == 0 || source.bits > 64 ||
+          target.bits < source.bits || target.bits > 64) {
+        result.numbers.clear();
+        result.supported_numbers.clear();
+        result.open = true;
+        return result;
+      }
+      const uint64_t source_mask = source.bits == 64 ? UINT64_MAX :
+          (UINT64_C(1) << source.bits) - 1;
+      const uint64_t sign_bit = UINT64_C(1) << (source.bits - 1);
+      const uint64_t target_mask = target.bits == 64 ? UINT64_MAX :
+          (UINT64_C(1) << target.bits) - 1;
+      auto extend = [&](uint64_t number) {
+        number &= source_mask;
+        if (number & sign_bit) number |= ~source_mask;
+        return number & target_mask;
+      };
+      for (uint64_t &number : result.numbers) number = extend(number);
+      for (uint64_t &number : result.supported_numbers)
+        number = extend(number);
+      return result;
+    }
     if ((view.opcode == XAIR_OP_INT_TO_ADDR ||
          view.opcode == XAIR_OP_ADDR_TO_INT || view.opcode == XAIR_OP_ZEXT ||
          view.opcode == XAIR_OP_TRUNC) && count >= 1) {
@@ -1094,8 +1131,7 @@ class Tracer {
       }
       const uint64_t mask = result_type.bits < 64 ?
           (UINT64_C(1) << result_type.bits) - 1 : UINT64_MAX;
-      for (uint64_t left : lhs.numbers) for (uint64_t right : rhs.numbers) {
-        if (inputs[0] == inputs[1] && left != right) continue;
+      auto combine = [&](uint64_t left, uint64_t right) {
         uint64_t value_out = 0;
         switch (view.opcode) {
           case XAIR_OP_ADD: case XAIR_OP_ADDR_ADD: value_out = left + right; break;
@@ -1103,8 +1139,20 @@ class Tracer {
           case XAIR_OP_AND: value_out = left & right; break;
           default: value_out = left | right; break;
         }
-        add_number(result, value_out & mask);
+        return value_out & mask;
+      };
+      for (uint64_t left : lhs.numbers) for (uint64_t right : rhs.numbers) {
+        if (inputs[0] == inputs[1] && left != right) continue;
+        add_number(result, combine(left, right));
       }
+      // A value read from an unmodified image slot remains a possible
+      // result when combined with a single proven constant.
+      if (!rhs.open && rhs.numbers.size() == 1)
+        for (uint64_t left : lhs.supported_numbers)
+          add_supported_number(result, combine(left, rhs.numbers[0]));
+      if (!lhs.open && lhs.numbers.size() == 1)
+        for (uint64_t right : rhs.supported_numbers)
+          add_supported_number(result, combine(lhs.numbers[0], right));
       return result;
     }
     if (view.opcode == XAIR_OP_LOAD && count >= 2) {

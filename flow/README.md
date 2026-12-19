@@ -11,6 +11,9 @@ may alias keep the target set open. For direct internal calls, it also records
 callee stores through matched pointer arguments as possible writers.
 An exact store traced to a mutable image slot can supply a candidate while
 the result remains open to other changes to that slot.
+Initial bytes from a readable image segment can supply candidates when the
+memory trace leaves that initial value possible. This includes signed relative
+table entries; a definite preceding store supersedes the image bytes.
 For x86 and x86-64 CFG returns, the first lifted return argument is the
 architectural EAX or RAX value used by direct-call summaries.
 
