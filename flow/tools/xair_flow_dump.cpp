@@ -47,10 +47,14 @@ const char *fact_name(xair_flow_fact_kind kind) {
 }  // namespace
 
 int main(int argc, char **argv) {
-  if (argc != 2) {
-    std::fprintf(stderr, "usage: xair_flow_dump <binary>\n");
+  const bool exhaustive = argc == 3 &&
+      std::strcmp(argv[1], "--exhaustive") == 0;
+  if ((argc != 2 && !exhaustive) ||
+      (argc == 2 && std::strcmp(argv[1], "--exhaustive") == 0)) {
+    std::fprintf(stderr, "usage: xair_flow_dump [--exhaustive] <binary>\n");
     return 2;
   }
+  const char *path = argv[exhaustive ? 2 : 1];
   xair_binary_view binary{};
   xair_binary_load_options load_options{};
   xair_analysis_result load_result{};
@@ -64,16 +68,16 @@ int main(int argc, char **argv) {
   int rc = 1;
   xair_binary_load_options_init(&load_options);
   xair_status status = xair_binary_view_load_path_ex(
-      argv[1], &load_options, &binary, &load_result, &diagnostic);
+      path, &load_options, &binary, &load_result, &diagnostic);
   if (status != XAIR_OK) {
     std::fprintf(stderr, "load failed: %s (%s)\n",
                  xair_status_name(status), diagnostic.message);
     goto done;
   }
-  xair_cfg_options_init(&options, XAIR_CFG_PROFILE_BALANCED);
+  xair_cfg_options_init(&options, exhaustive ? XAIR_CFG_PROFILE_EXHAUSTIVE
+                                            : XAIR_CFG_PROFILE_BALANCED);
   options.arch = binary.arch;
   options.entry = binary.entry;
-  options.flags |= XAIR_CFG_BUILD_BINARY_WIDE_RECURSIVE;
   status = xair_cfg_builder_create(&binary, &options, &builder);
   if (status == XAIR_OK) status = xair_cfg_build(builder, &cfg, &stats, &error);
   if (status != XAIR_OK) {
@@ -81,13 +85,15 @@ int main(int argc, char **argv) {
                  xair_status_name(status), error.message);
     goto done;
   }
-  status = xair_flow_analysis_create(cfg, &binary, &analysis);
+  status = exhaustive ? xair_flow_analysis_create_with_budget(
+      cfg, &binary, 4194304u, &analysis)
+                      : xair_flow_analysis_create(cfg, &binary, &analysis);
   if (status != XAIR_OK) {
     std::fprintf(stderr, "flow creation failed: %s\n", xair_status_name(status));
     goto done;
   }
   std::printf("{\"schema\":1,\"binary\":");
-  json_string(argv[1]);
+  json_string(path);
   std::printf(",\"indirect_count\":%llu,\"sites\":[",
               static_cast<unsigned long long>(xair_cfg_indirect_count(cfg)));
   for (size_t i = 0; i < xair_cfg_indirect_count(cfg); ++i) {
@@ -108,9 +114,10 @@ int main(int argc, char **argv) {
     std::printf("{\"index\":%llu,\"edge\":%u,\"site_va\":",
                 static_cast<unsigned long long>(i), resolution->edge);
     json_address(node ? node->end : 0);
-    std::printf(",\"kind\":\"%s\",\"cfg_candidate_count\":%llu,"
+    std::printf(",\"kind\":\"%s\",\"cfg_flags\":%u,\"cfg_candidate_count\":%llu,"
                 "\"open\":%s,\"budget_limited\":%s,\"candidates\":[",
                 edge && edge->kind == XAIR_EDGE_INDIRECT_CALL ? "call" : "jump",
+                resolution->flags,
                 static_cast<unsigned long long>(old_count),
                 result->has_unknown_remainder ? "true" : "false",
                 result->budget_limited ? "true" : "false");

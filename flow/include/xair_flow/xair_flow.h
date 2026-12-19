@@ -59,6 +59,11 @@ typedef struct {
 xair_status xair_flow_analysis_create(const xair_cfg *cfg,
                                        const xair_binary_view *binary,
                                        xair_flow_analysis **out_analysis);
+/* Work units bound a single indirect-site trace. A larger budget may recover
+ * more evidence but does not change the meaning of an open target set. */
+xair_status xair_flow_analysis_create_with_budget(
+    const xair_cfg *cfg, const xair_binary_view *binary,
+    size_t max_trace_steps, xair_flow_analysis **out_analysis);
 void xair_flow_analysis_destroy(xair_flow_analysis *analysis);
 xair_status xair_flow_query_indirect(xair_flow_analysis *analysis,
                                      size_t site_index,

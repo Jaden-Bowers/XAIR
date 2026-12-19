@@ -7,7 +7,8 @@ whether other targets remain possible. An open result is not an exhaustive
 target set.
 The memory trace follows SSA memory values across basic blocks and can match
 stores and loads through the same symbolic address. Intervening writes that
-may alias keep the target set open.
+may alias keep the target set open. For direct internal calls, it also records
+callee stores through matched pointer arguments as possible writers.
 For x86 and x86-64 CFG returns, the first lifted return argument is the
 architectural EAX or RAX value used by direct-call summaries.
 
@@ -16,13 +17,16 @@ The C API is in [`xair_flow.h`](include/xair_flow/xair_flow.h). Create an
 `xair_flow_query_indirect` with an index below `xair_cfg_indirect_count`. The CFG
 and binary view must remain alive until the analysis is destroyed. Results are
 owned by the analysis. `budget_limited` distinguishes a bounded trace from
-other unknowns. The implementation is C++17 and exposes a C interface.
+other unknowns. `xair_flow_analysis_create_with_budget` permits a larger trace
+budget when more analysis time is available. The implementation is C++17 and
+exposes a C interface.
 
 `xair_flow_dump <binary>` prints one JSON result per indirect transfer. It
-builds a balanced, binary-wide CFG with IR. Symbolic facts can identify a
-function-entry register, a writer to a memory slot, an imported return, a
-named dynamic lookup, or a module table. A fact about a writer is evidence of
-a possible source; it does not prove that write reaches every use.
+builds a balanced, binary-wide CFG with IR; `--exhaustive` selects the CFG's
+exhaustive discovery profile and a larger trace budget. Symbolic facts can
+identify a function-entry register, a writer to a memory slot, an imported
+return, a named dynamic lookup, or a module table. A fact about a writer is
+evidence of a possible source; it does not prove that write reaches every use.
 
 For a path state at the transfer, pass `result->candidates` and
 `result->candidate_count` to `xair_sym_check_cfg_indirect_targets`. The final
