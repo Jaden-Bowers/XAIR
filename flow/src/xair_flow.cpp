@@ -195,6 +195,26 @@ class Tracer {
   };
   std::unordered_set<MemoryKey, MemoryKeyHash> active_memory_;
   std::unordered_map<MemoryKey, Values, MemoryKeyHash> memory_memo_;
+  struct ConcreteMemoryKey {
+    xair_value_id memory;
+    uint64_t address;
+    size_t bytes;
+    bool operator==(const ConcreteMemoryKey &other) const {
+      return memory == other.memory && address == other.address &&
+             bytes == other.bytes;
+    }
+  };
+  struct ConcreteMemoryKeyHash {
+    size_t operator()(const ConcreteMemoryKey &key) const {
+      size_t hash = static_cast<size_t>(key.memory);
+      hash = hash * 1315423911u + static_cast<size_t>(key.address);
+      return hash * 1315423911u + key.bytes;
+    }
+  };
+  std::unordered_set<ConcreteMemoryKey, ConcreteMemoryKeyHash>
+      active_concrete_memory_;
+  std::unordered_map<ConcreteMemoryKey, Values, ConcreteMemoryKeyHash>
+      concrete_memory_memo_;
   using Binding = std::pair<xair_value_id, uint32_t>;
   std::vector<std::unordered_map<std::string, Binding>> frames_;
   std::vector<xair_block_id> frame_entry_blocks_;
@@ -865,10 +885,20 @@ class Tracer {
     if (depth_ >= 2048u) return limited();
     DepthGuard guard(depth_);
     if (++steps_ > max_steps_) return limited();
-    if (!active_.insert(memory).second) {
+    const ConcreteMemoryKey query{memory, location, bytes};
+    if (!active_concrete_memory_.insert(query).second) {
       ++cycle_count_;
       return unknown();
     }
+    const bool cacheable_context = frames_.empty() && active_calls_.empty();
+    if (cacheable_context) {
+      auto cached = concrete_memory_memo_.find(query);
+      if (cached != concrete_memory_memo_.end()) {
+        active_concrete_memory_.erase(query);
+        return cached->second;
+      }
+    }
+    const size_t cycles_before = cycle_count_;
     xair_op_id op = XAIR_INVALID_ID;
     Values result = unknown();
     if (xair_value_definition(analysis_.module, memory, &op) == XAIR_OK &&
@@ -885,7 +915,7 @@ class Tracer {
           xair_op_attributes store_attributes{};
           if (xair_op_attributes_get(analysis_.module, op,
                                      &store_attributes) != XAIR_OK) {
-            active_.erase(memory);
+            active_concrete_memory_.erase(query);
             return unknown();
           }
           const size_t store_bytes = store_attributes.width_bits / 8u;
@@ -928,7 +958,11 @@ class Tracer {
         }
       }
     }
-    active_.erase(memory);
+    active_concrete_memory_.erase(query);
+    if (cacheable_context && cycles_before == cycle_count_ &&
+        !result.budget_limited && result.facts.size() <= 16u &&
+        result.numbers.size() <= 16u && concrete_memory_memo_.size() < 8192u)
+      concrete_memory_memo_.emplace(query, result);
     return result;
   }
 
