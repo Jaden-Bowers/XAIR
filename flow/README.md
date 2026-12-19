@@ -9,6 +9,8 @@ The memory trace follows SSA memory values across basic blocks and can match
 stores and loads through the same symbolic address. Intervening writes that
 may alias keep the target set open. For direct internal calls, it also records
 callee stores through matched pointer arguments as possible writers.
+An exact store traced to a mutable image slot can supply a candidate while
+the result remains open to other changes to that slot.
 For x86 and x86-64 CFG returns, the first lifted return argument is the
 architectural EAX or RAX value used by direct-call summaries.
 

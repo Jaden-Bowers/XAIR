@@ -31,6 +31,9 @@ xair_flow_fact empty_fact() {
 
 struct Values {
   std::vector<uint64_t> numbers;
+  // Store-derived values may still be useful candidates when a mutable
+  // image slot keeps the overall target set open.
+  std::vector<uint64_t> supported_numbers;
   std::vector<xair_flow_fact> facts;
   bool open = false;
   bool budget_limited = false;
@@ -64,10 +67,22 @@ void add_number(Values &values, uint64_t number) {
   values.numbers.push_back(number);
 }
 
+void add_supported_number(Values &values, uint64_t number) {
+  if (std::find(values.supported_numbers.begin(), values.supported_numbers.end(),
+                number) != values.supported_numbers.end()) return;
+  if (values.supported_numbers.size() == kMaxValues) {
+    values.open = true;
+    values.budget_limited = true;
+    return;
+  }
+  values.supported_numbers.push_back(number);
+}
+
 void merge(Values &dst, const Values &src) {
   dst.open |= src.open;
   dst.budget_limited |= src.budget_limited;
   for (uint64_t number : src.numbers) add_number(dst, number);
+  for (uint64_t number : src.supported_numbers) add_supported_number(dst, number);
   for (const auto &fact : src.facts) add_fact(dst, fact);
 }
 
@@ -849,8 +864,12 @@ class Tracer {
         slot_fact.evidence_va = evidence(load_op);
         add_fact(result, slot_fact);
       }
-      if (segment && (segment->perms & XAIR_BINARY_PERM_WRITE))
+      if (segment && (segment->perms & XAIR_BINARY_PERM_WRITE)) {
+        if (!at.open && !at.budget_limited)
+          for (uint64_t number : at.numbers)
+            add_supported_number(at, number);
         at.open = true;
+      }
       if (at.open) {
         if (segment && (segment->perms & XAIR_BINARY_PERM_READ) &&
             !(segment->perms & XAIR_BINARY_PERM_WRITE)) {
@@ -1046,6 +1065,7 @@ class Tracer {
       if (type.bits > 0 && type.bits < 64) {
         const uint64_t mask = (UINT64_C(1) << type.bits) - 1;
         for (uint64_t &number : result.numbers) number &= mask;
+        for (uint64_t &number : result.supported_numbers) number &= mask;
       }
       return result;
     }
@@ -1254,6 +1274,15 @@ void build_result(xair_flow_analysis &analysis, size_t index,
     else open = true;
     for (uint64_t target : traced.numbers) {
       if (traced.open || !all_executable) continue;
+      if (!executable(analysis.binary, target)) continue;
+      storage.add_candidate(target);
+      xair_flow_fact fact = empty_fact();
+      fact.kind = XAIR_FLOW_FACT_CONCRETE;
+      fact.address = target;
+      fact.evidence_va = address;
+      storage.facts.push_back(fact);
+    }
+    if (traced.open) for (uint64_t target : traced.supported_numbers) {
       if (!executable(analysis.binary, target)) continue;
       storage.add_candidate(target);
       xair_flow_fact fact = empty_fact();

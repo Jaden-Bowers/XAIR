@@ -11,7 +11,7 @@ void put_u32(uint8_t *bytes, size_t offset, uint32_t value) {
     bytes[offset + i] = static_cast<uint8_t>(value >> (i * 8u));
 }
 
-void test_store_load_indirect_call() {
+void test_store_load_indirect_call(bool possible_alias = false) {
   uint8_t code[0x100];
   uint8_t global[8]{};
   std::memset(code, 0xcc, sizeof(code));
@@ -20,9 +20,17 @@ void test_store_load_indirect_call() {
       0x48, 0x89, 0x05, 0, 0, 0, 0,
       0x48, 0x8b, 0x05, 0, 0, 0, 0,
       0xff, 0xd0, 0xc3};
-  std::memcpy(code, program, sizeof(program));
+  const uint8_t alias_program[] = {
+      0x48, 0xb8, 0x80, 0x00, 0x01, 0x00, 0, 0, 0, 0,
+      0x48, 0x89, 0x05, 0, 0, 0, 0,
+      0x48, 0x89, 0x11,  // mov [rcx],rdx may overwrite the global slot
+      0x48, 0x8b, 0x05, 0, 0, 0, 0,
+      0xff, 0xd0, 0xc3};
+  std::memcpy(code, possible_alias ? alias_program : program,
+              possible_alias ? sizeof(alias_program) : sizeof(program));
   put_u32(code, 13, 0x11000u - 0x10011u);
-  put_u32(code, 20, 0x11000u - 0x10018u);
+  put_u32(code, possible_alias ? 23 : 20,
+          0x11000u - (possible_alias ? 0x1001bu : 0x10018u));
   code[0x80] = 0xc3;
 
   xair_binary_segment segments[2]{};
@@ -71,17 +79,21 @@ void test_store_load_indirect_call() {
   assert(xair_flow_analysis_create_with_budget(cfg, &binary, 1048576u,
                                                &analysis) == XAIR_OK);
   bool found_writer = false;
+  bool found_target = false;
   bool saw_open = false;
   for (size_t i = 0; i < xair_cfg_indirect_count(cfg); ++i) {
     const xair_flow_result *result = nullptr;
     assert(xair_flow_query_indirect(analysis, i, &result) == XAIR_OK);
     saw_open |= result->has_unknown_remainder != 0;
+    for (size_t j = 0; j < result->candidate_count; ++j)
+      found_target |= result->candidates[j] == 0x10080u;
     for (size_t j = 0; j < result->fact_count; ++j)
       found_writer |= result->facts[j].kind == XAIR_FLOW_FACT_STORE_WRITER &&
                       result->facts[j].evidence_va != 0;
   }
 #if XAIR_HAVE_ZYDIS
   assert(found_writer);
+  assert(found_target != possible_alias);
 #endif
   assert(saw_open);
   xair_flow_analysis_destroy(analysis);
@@ -567,6 +579,7 @@ void test_callback_stack_argument_is_not_target() {
 
 int main() {
   test_store_load_indirect_call();
+  test_store_load_indirect_call(true);
   test_symbolic_stack_slot(false);
   test_symbolic_stack_slot(true);
   test_symbolic_stack_slot(false, true);
