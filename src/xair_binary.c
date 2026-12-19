@@ -663,6 +663,57 @@ static xair_status parse_pe_exports(
     return XAIR_OK;
 }
 
+/* The handler RVA follows the aligned unwind payload in versions 1-3.
+ * Chained records refer to the primary unwind record instead. */
+static int pe_unwind_handler(
+    const uint8_t *bytes, size_t size, const xair_binary_view *view,
+    const xair_pe_section_record *sections, size_t section_count,
+    uint32_t unwind_rva, uint64_t *out_handler, size_t *out_file_offset,
+    uint8_t *out_flags) {
+    uint32_t seen[16];
+    size_t depth;
+    for (depth = 0; depth < 16u; ++depth) {
+        size_t off, last_off, tail, span, i;
+        uint8_t version, flags;
+        uint32_t next_rva;
+        uint64_t handler;
+        for (i = 0; i < depth; ++i) if (seen[i] == unwind_rva) return 0;
+        seen[depth] = unwind_rva;
+        if (unwind_rva == 0 || (unwind_rva & 3u) != 0 ||
+            !pe_rva_to_file(sections, section_count, unwind_rva, &off) ||
+            !range_ok(size, off, 4u)) return 0;
+        version = bytes[off] & 7u;
+        flags = bytes[off] >> 3u;
+        if (version == 1u || version == 2u)
+            tail = 4u + (size_t)((bytes[off + 2u] + 1u) & ~1u) * 2u;
+        else if (version == 3u)
+            tail = 4u + (size_t)bytes[off + 2u] * 2u;
+        else return 0;
+        if ((flags & (version == 3u ? 0x10u : 0x18u)) != 0 ||
+            ((flags & 4u) != 0 && (flags & 3u) != 0)) return 0;
+        tail = (tail + 3u) & ~(size_t)3u;
+        span = tail + ((flags & 4u) != 0 ? 12u : 4u);
+        if (unwind_rva > UINT32_MAX - (uint32_t)(span - 1u) ||
+            !range_ok(size, off, span) ||
+            !pe_rva_to_file(sections, section_count,
+                            unwind_rva + (uint32_t)(span - 1u), &last_off) ||
+            last_off != off + span - 1u) return 0;
+        if ((flags & 4u) != 0) {
+            next_rva = read_le32(bytes, off + tail + 8u);
+            unwind_rva = next_rva;
+            continue;
+        }
+        if ((flags & 3u) == 0) return 0;
+        if (!pe_rva_to_va(view, read_le32(bytes, off + tail), &handler) ||
+            !view_va_is_executable(view, handler)) return 0;
+        *out_handler = handler;
+        *out_file_offset = off + tail;
+        *out_flags = flags;
+        return 1;
+    }
+    return 0;
+}
+
 static xair_status parse_pe_pdata(
     const uint8_t *bytes,
     size_t size,
@@ -712,6 +763,29 @@ static xair_status parse_pe_pdata(
             ".pdata");
         if (status != XAIR_OK) {
             return status;
+        }
+        {
+            uint64_t handler;
+            size_t handler_off;
+            uint8_t unwind_flags;
+            if (pe_unwind_handler(bytes, size, view, sections, section_count,
+                                  unwind_rva, &handler, &handler_off,
+                                  &unwind_flags)) {
+                uint32_t flags = 0;
+                if ((unwind_flags & 1u) != 0) flags |= XAIR_BINARY_META_UNWIND_EHANDLER;
+                if ((unwind_flags & 2u) != 0) flags |= XAIR_BINARY_META_UNWIND_UHANDLER;
+                status = append_metadata(
+                    view, XAIR_BINARY_META_UNWIND_HANDLER,
+                    XAIR_BINARY_META_SOURCE_PE_DIRECTORY,
+                    XAIR_BINARY_CONFIDENCE_EXACT, flags,
+                    section_for_va(view, handler), handler, 0, handler_off,
+                    begin, 0, "unwind_handler", NULL, NULL);
+                if (status != XAIR_OK) return status;
+                status = append_symbol(view, handler, 0,
+                    XAIR_BINARY_SYMBOL_FUNCTION | XAIR_BINARY_SYMBOL_UNWIND,
+                    ".xdata");
+                if (status != XAIR_OK) return status;
+            }
         }
     }
     return XAIR_OK;
@@ -2462,7 +2536,7 @@ const char *xair_binary_metadata_kind_name(xair_binary_metadata_kind kind) {
     static const char *const names[] = {
         "section", "import", "export", "relocation", "function_range", "tls_callback",
         "entry_point", "load_config", "guard_cf_target", "initializer", "overlay",
-        "resource_bounds", "security_bounds", "anomaly"
+        "resource_bounds", "security_bounds", "anomaly", "unwind_handler"
     };
     return (unsigned)kind < sizeof(names) / sizeof(names[0]) ? names[kind] : "unknown";
 }

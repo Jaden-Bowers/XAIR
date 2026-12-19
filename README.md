@@ -6,7 +6,8 @@ it across function calls, and check whether a program can reach a particular sta
 
 ## Capabilities
 
-- Read PE and ELF binaries and recover [control-flow graphs](cfg/README.md).
+- Read PE and ELF binaries, including x64 PE unwind handler metadata, and
+  recover [control-flow graphs](cfg/README.md).
 - Trace indirect call and jump targets with [XAIR Flow](flow/README.md),
   including pointer origins, direct-call effects, and open target sets.
 - Parse C and C++ with Clang and export [program graphs](python/README.md) for

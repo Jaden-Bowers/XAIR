@@ -34,7 +34,8 @@ typedef enum {
     XAIR_BINARY_META_OVERLAY,
     XAIR_BINARY_META_RESOURCE_BOUNDS,
     XAIR_BINARY_META_SECURITY_BOUNDS,
-    XAIR_BINARY_META_ANOMALY
+    XAIR_BINARY_META_ANOMALY,
+    XAIR_BINARY_META_UNWIND_HANDLER
 } xair_binary_metadata_kind;
 
 typedef enum {
@@ -59,6 +60,10 @@ typedef enum {
 #define XAIR_BINARY_META_OVERLAP 16u
 #define XAIR_BINARY_META_DUPLICATE 32u
 #define XAIR_BINARY_META_ZERO_SIZED 64u
+#define XAIR_BINARY_META_UNWIND_EHANDLER 256u
+#define XAIR_BINARY_META_UNWIND_UHANDLER 512u
+/* UNWIND_HANDLER metadata uses va for the handler address, auxiliary for the
+ * covered function's start VA, and file_offset for the encoded handler RVA. */
 #define XAIR_BINARY_FLAG_POSITION_INDEPENDENT 1u
 
 typedef struct {

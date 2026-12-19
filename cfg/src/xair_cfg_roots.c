@@ -286,6 +286,7 @@ static xair_status add_metadata_roots(xair_cfg_builder *builder) {
       flags |= XAIR_CFG_ROOT_DETAIL_EXPORT;
       break;
     case XAIR_BINARY_META_FUNCTION_RANGE:
+    case XAIR_BINARY_META_UNWIND_HANDLER:
       flags |= XAIR_CFG_ROOT_DETAIL_UNWIND;
       break;
     case XAIR_BINARY_META_TLS_CALLBACK:

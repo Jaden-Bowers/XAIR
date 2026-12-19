@@ -40,7 +40,7 @@ static void make_pe64(unsigned char *b, size_t size, int malformed_resource) {
     memcpy(b + sections + 40u, ".rdata", 6u); put32(b, sections + 48u, 0x800u);
     put32(b, sections + 52u, 0x2000u); put32(b, sections + 56u, 0x800u);
     put32(b, sections + 60u, 0x600u); put32(b, sections + 76u, 0x40000040u);
-    b[0x400] = 0xc3u;
+    b[0x400] = 0xc3u; b[0x410u] = 0xc3u;
 
     directory(b, optional, 0u, 0x2300u, 0x100u);
     directory(b, optional, 1u, 0x2000u, 40u);
@@ -68,6 +68,8 @@ static void make_pe64(unsigned char *b, size_t size, int malformed_resource) {
 
     put32(b, 0xa00u, 0x1000u); put32(b, 0xa04u, 12u); put16(b, 0xa08u, 0xa008u);
     put32(b, 0xa20u, 0x1000u); put32(b, 0xa24u, 0x1010u); put32(b, 0xa28u, 0x2450u);
+    b[0xa50u] = 0x09u; /* V1, EHANDLER, no unwind codes. */
+    put32(b, 0xa54u, 0x1010u);
     put64(b, 0xa98u, base + 0x24c0u); put64(b, 0xac0u, base + 0x1000u);
 
     put32(b, 0xb00u, 152u); put64(b, 0xb80u, base + 0x25a0u);
@@ -208,6 +210,10 @@ int main(void) {
     assert(item != NULL && item->ordinal == 10u);
     assert(find_meta(&view, XAIR_BINARY_META_RELOCATION, NULL) != NULL);
     assert(find_meta(&view, XAIR_BINARY_META_FUNCTION_RANGE, ".pdata") != NULL);
+    item = find_meta(&view, XAIR_BINARY_META_UNWIND_HANDLER, "unwind_handler");
+    assert(item != NULL && item->va == UINT64_C(0x140001010) &&
+        item->auxiliary == UINT64_C(0x140001000) &&
+        (item->flags & XAIR_BINARY_META_UNWIND_EHANDLER) != 0);
     assert(find_meta(&view, XAIR_BINARY_META_TLS_CALLBACK, "tls_callback") != NULL);
     assert(find_meta(&view, XAIR_BINARY_META_LOAD_CONFIG, "load_config") != NULL);
     assert(find_meta(&view, XAIR_BINARY_META_GUARD_CF_TARGET, "guard_cf") != NULL);
@@ -218,6 +224,31 @@ int main(void) {
     assert(xair_binary_view_serialize_json(&view, &json2, &size2) == XAIR_OK);
     assert(size1 == size2 && memcmp(json1, json2, size1) == 0);
     xair_binary_serialized_destroy(json1); xair_binary_serialized_destroy(json2);
+    xair_binary_view_destroy(&view);
+
+    make_pe64(bytes, sizeof(bytes), 0);
+    bytes[0xa50u] = 0x0bu; /* V3, EHANDLER, one payload word. */
+    bytes[0xa52u] = 1u;
+    put32(bytes, 0xa58u, 0x1010u);
+    assert(xair_binary_view_load_bytes(bytes, sizeof(bytes), &view) == XAIR_OK);
+    assert(find_meta(&view, XAIR_BINARY_META_UNWIND_HANDLER, NULL) != NULL);
+    xair_binary_view_destroy(&view);
+
+    make_pe64(bytes, sizeof(bytes), 0);
+    put32(bytes, 0xa54u, 0x2500u); /* Data is not an executable handler. */
+    assert(xair_binary_view_load_bytes(bytes, sizeof(bytes), &view) == XAIR_OK);
+    assert(find_meta(&view, XAIR_BINARY_META_UNWIND_HANDLER, NULL) == NULL);
+    xair_binary_view_destroy(&view);
+
+    make_pe64(bytes, sizeof(bytes), 0);
+    bytes[0xa50u] = 0x21u; /* V1, CHAININFO. */
+    put32(bytes, 0xa54u, 0x1000u);
+    put32(bytes, 0xa58u, 0x1010u);
+    put32(bytes, 0xa5cu, 0x2460u);
+    bytes[0xa60u] = 0x09u;
+    put32(bytes, 0xa64u, 0x1010u);
+    assert(xair_binary_view_load_bytes(bytes, sizeof(bytes), &view) == XAIR_OK);
+    assert(find_meta(&view, XAIR_BINARY_META_UNWIND_HANDLER, NULL) != NULL);
     xair_binary_view_destroy(&view);
 
     {
