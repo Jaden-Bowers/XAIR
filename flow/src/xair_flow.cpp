@@ -1094,6 +1094,29 @@ class Tracer {
         number = extend(number);
       return result;
     }
+    if (view.opcode == XAIR_OP_EXTRACT && count >= 1) {
+      Values result = trace(inputs[0]);
+      const xair_type source = xair_value_type(analysis_.module, inputs[0]);
+      const xair_type target = xair_value_type(analysis_.module, value);
+      uint64_t offset = 0, high = 0;
+      if (source.bits == 0 || source.bits > 64 || target.bits == 0 ||
+          target.bits > 64 ||
+          xair_op_immediate_wide(analysis_.module, op, &offset, &high) !=
+              XAIR_OK || high != 0 || offset > source.bits ||
+          target.bits > source.bits - offset) {
+        result.numbers.clear();
+        result.supported_numbers.clear();
+        result.open = true;
+        return result;
+      }
+      const uint64_t mask = target.bits == 64 ? UINT64_MAX :
+          (UINT64_C(1) << target.bits) - 1;
+      for (uint64_t &number : result.numbers)
+        number = (number >> offset) & mask;
+      for (uint64_t &number : result.supported_numbers)
+        number = (number >> offset) & mask;
+      return result;
+    }
     if ((view.opcode == XAIR_OP_INT_TO_ADDR ||
          view.opcode == XAIR_OP_ADDR_TO_INT || view.opcode == XAIR_OP_ZEXT ||
          view.opcode == XAIR_OP_TRUNC) && count >= 1) {
@@ -1108,7 +1131,12 @@ class Tracer {
     }
     if ((view.opcode == XAIR_OP_ADD || view.opcode == XAIR_OP_SUB ||
          view.opcode == XAIR_OP_ADDR_ADD || view.opcode == XAIR_OP_ADDR_SUB ||
-         view.opcode == XAIR_OP_AND || view.opcode == XAIR_OP_OR) && count >= 2) {
+         view.opcode == XAIR_OP_AND || view.opcode == XAIR_OP_OR ||
+         view.opcode == XAIR_OP_XOR || view.opcode == XAIR_OP_MUL ||
+         view.opcode == XAIR_OP_SHL || view.opcode == XAIR_OP_LSHR ||
+         view.opcode == XAIR_OP_ASHR || view.opcode == XAIR_OP_ROL ||
+         view.opcode == XAIR_OP_ROR || view.opcode == XAIR_OP_CONCAT) &&
+        count >= 2) {
       Values lhs = trace(inputs[0]);
       Values rhs = trace(inputs[1]);
       Values result;
@@ -1129,15 +1157,58 @@ class Tracer {
         result.open = true;
         return result;
       }
+      const xair_type left_type = xair_value_type(analysis_.module, inputs[0]);
+      const xair_type right_type = xair_value_type(analysis_.module, inputs[1]);
+      if (view.opcode == XAIR_OP_CONCAT &&
+          (left_type.bits == 0 || right_type.bits == 0 ||
+           right_type.bits >= 64 ||
+           left_type.bits + right_type.bits != result_type.bits)) {
+        result.open = true;
+        return result;
+      }
       const uint64_t mask = result_type.bits < 64 ?
           (UINT64_C(1) << result_type.bits) - 1 : UINT64_MAX;
       auto combine = [&](uint64_t left, uint64_t right) {
+        left &= mask;
         uint64_t value_out = 0;
         switch (view.opcode) {
           case XAIR_OP_ADD: case XAIR_OP_ADDR_ADD: value_out = left + right; break;
           case XAIR_OP_SUB: case XAIR_OP_ADDR_SUB: value_out = left - right; break;
           case XAIR_OP_AND: value_out = left & right; break;
-          default: value_out = left | right; break;
+          case XAIR_OP_OR: value_out = left | right; break;
+          case XAIR_OP_XOR: value_out = left ^ right; break;
+          case XAIR_OP_MUL: value_out = left * right; break;
+          case XAIR_OP_CONCAT:
+            value_out = ((left & ((UINT64_C(1) << left_type.bits) - 1))
+                         << right_type.bits) |
+                (right & ((UINT64_C(1) << right_type.bits) - 1));
+            break;
+          case XAIR_OP_SHL:
+            value_out = right >= result_type.bits ? 0 : left << right;
+            break;
+          case XAIR_OP_LSHR:
+            value_out = right >= result_type.bits ? 0 : left >> right;
+            break;
+          case XAIR_OP_ASHR: {
+            const bool negative =
+                (left & (UINT64_C(1) << (result_type.bits - 1))) != 0;
+            if (right >= result_type.bits) value_out = negative ? mask : 0;
+            else if (right == 0) value_out = left;
+            else value_out = (left >> right) |
+                (negative ? mask << (result_type.bits - right) : 0);
+            break;
+          }
+          case XAIR_OP_ROL: case XAIR_OP_ROR: {
+            const uint64_t shift = right % result_type.bits;
+            if (shift == 0) value_out = left;
+            else if (view.opcode == XAIR_OP_ROL)
+              value_out = (left << shift) |
+                  (left >> (result_type.bits - shift));
+            else value_out = (left >> shift) |
+                (left << (result_type.bits - shift));
+            break;
+          }
+          default: break;
         }
         return value_out & mask;
       };
