@@ -5,6 +5,9 @@ memory operations, and direct internal calls. It returns concrete candidate
 addresses and evidence about where a pointer may come from. Each result says
 whether other targets remain possible. An open result is not an exhaustive
 target set.
+The memory trace follows SSA memory values across basic blocks and can match
+stores and loads through the same symbolic address. Intervening writes that
+may alias keep the target set open.
 For x86 and x86-64 CFG returns, the first lifted return argument is the
 architectural EAX or RAX value used by direct-call summaries.
 

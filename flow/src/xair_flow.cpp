@@ -19,7 +19,7 @@
 namespace {
 
 constexpr size_t kMaxValues = 64;
-constexpr size_t kMaxSteps = 4096;
+constexpr size_t kMaxSteps = 65536;
 constexpr size_t kMaxPredecessors = 256;
 
 xair_flow_fact empty_fact() {
@@ -119,12 +119,20 @@ struct xair_flow_analysis {
 namespace {
 
 class Tracer {
+  struct DepthGuard {
+    explicit DepthGuard(size_t &depth) : depth_(depth) { ++depth_; }
+    ~DepthGuard() { --depth_; }
+    size_t &depth_;
+  };
+
  public:
   explicit Tracer(const xair_flow_analysis &analysis) : analysis_(analysis) {}
 
   Values trace(xair_value_id value) {
     if (!analysis_.module || value == XAIR_INVALID_ID ||
         value >= xair_module_value_count(analysis_.module)) return unknown();
+    if (depth_ >= 2048u) return limited();
+    DepthGuard guard(depth_);
     if (++steps_ > kMaxSteps) return limited();
     if (!active_.insert(value).second) return unknown();
     Values result = trace_impl(value);
@@ -135,8 +143,34 @@ class Tracer {
  private:
   const xair_flow_analysis &analysis_;
   size_t steps_ = 0;
+  size_t depth_ = 0;
   std::unordered_set<xair_value_id> active_;
   std::unordered_set<uint64_t> active_calls_;
+  struct AddressKey {
+    xair_value_id root = XAIR_INVALID_ID;
+    int64_t offset = 0;
+    uint16_t bits = 0;
+  };
+  struct MemoryKey {
+    xair_value_id memory;
+    AddressKey address;
+    size_t bytes;
+    bool operator==(const MemoryKey &other) const {
+      return memory == other.memory && address.root == other.address.root &&
+             address.offset == other.address.offset &&
+             address.bits == other.address.bits && bytes == other.bytes;
+    }
+  };
+  struct MemoryKeyHash {
+    size_t operator()(const MemoryKey &key) const {
+      size_t hash = static_cast<size_t>(key.memory);
+      hash = hash * 1315423911u + key.address.root;
+      hash = hash * 1315423911u + static_cast<size_t>(key.address.offset);
+      hash = hash * 1315423911u + key.address.bits;
+      return hash * 1315423911u + key.bytes;
+    }
+  };
+  std::unordered_set<MemoryKey, MemoryKeyHash> active_memory_;
   using Binding = std::pair<xair_value_id, uint32_t>;
   std::vector<std::unordered_map<std::string, Binding>> frames_;
   std::vector<xair_block_id> frame_entry_blocks_;
@@ -411,8 +445,12 @@ class Tracer {
             constant_view.opcode != XAIR_OP_CONST_U64) continue;
         uint64_t constant = 0, high = 0;
         if (xair_op_immediate_wide(analysis_.module, constant_op, &constant,
-                                   &high) != XAIR_OK) continue;
-        const int64_t signed_constant = static_cast<int64_t>(constant);
+                                  &high) != XAIR_OK || high != 0) continue;
+        const xair_type type = xair_value_type(analysis_.module, value);
+        if (type.bits == 32u && constant > UINT32_MAX) continue;
+        const int64_t signed_constant = type.bits == 32u
+            ? static_cast<int32_t>(static_cast<uint32_t>(constant))
+            : static_cast<int64_t>(constant);
         if (signed_constant < -1048576 || signed_constant > 1048576) continue;
         int64_t base_offset = 0;
         uint8_t base_register = UINT8_MAX;
@@ -429,6 +467,195 @@ class Tracer {
       }
     }
     return false;
+  }
+
+  // A root is one SSA value, not a guessed object identity. Equal roots with
+  // equal offsets name the same address even when the root's value is unknown.
+  // Different roots may still alias and must remain open.
+  bool address_key(xair_value_id value, AddressKey &key, unsigned depth = 0) {
+    if (depth > 16 || value == XAIR_INVALID_ID ||
+        value >= xair_module_value_count(analysis_.module)) return false;
+    const xair_type type = xair_value_type(analysis_.module, value);
+    if (type.bits != 32u && type.bits != 64u) return false;
+    xair_op_id op = XAIR_INVALID_ID;
+    if (xair_value_definition(analysis_.module, value, &op) != XAIR_OK)
+      return false;
+    if (op != XAIR_INVALID_ID) {
+      xair_op_view_v3 view{};
+      const xair_value_id *inputs = nullptr;
+      size_t count = 0;
+      if (xair_module_get_op_v3(analysis_.module, op, &view) != XAIR_OK ||
+          xair_op_inputs(analysis_.module, op, &inputs, &count) != XAIR_OK)
+        return false;
+      if ((view.opcode == XAIR_OP_INT_TO_ADDR ||
+           view.opcode == XAIR_OP_ADDR_TO_INT) && count >= 1 &&
+          xair_value_type(analysis_.module, inputs[0]).bits == type.bits)
+        return address_key(inputs[0], key, depth + 1);
+      if ((view.opcode == XAIR_OP_ADD || view.opcode == XAIR_OP_SUB ||
+           view.opcode == XAIR_OP_ADDR_ADD || view.opcode == XAIR_OP_ADDR_SUB) &&
+          count >= 2) {
+        for (size_t side = 0; side < 2; ++side) {
+          if (side == 0 && (view.opcode == XAIR_OP_SUB ||
+                            view.opcode == XAIR_OP_ADDR_SUB)) continue;
+          xair_op_id constant_op = XAIR_INVALID_ID;
+          if (xair_value_definition(analysis_.module, inputs[side],
+                                    &constant_op) != XAIR_OK ||
+              constant_op == XAIR_INVALID_ID) continue;
+          xair_op_view_v3 constant_view{};
+          uint64_t number = 0, high = 0;
+          if (xair_module_get_op_v3(analysis_.module, constant_op,
+                                    &constant_view) != XAIR_OK ||
+              constant_view.opcode != XAIR_OP_CONST_U64 ||
+              xair_op_immediate_wide(analysis_.module, constant_op,
+                                     &number, &high) != XAIR_OK || high != 0)
+            continue;
+          if (type.bits == 32u && number > UINT32_MAX) continue;
+          const int64_t delta = type.bits == 32u
+              ? static_cast<int32_t>(static_cast<uint32_t>(number))
+              : static_cast<int64_t>(number);
+          if (delta < -1048576 || delta > 1048576) continue;
+          AddressKey base{};
+          if (!address_key(inputs[1 - side], base, depth + 1) ||
+              base.bits != type.bits) continue;
+          const int64_t signed_delta =
+              (view.opcode == XAIR_OP_SUB || view.opcode == XAIR_OP_ADDR_SUB)
+                  ? -delta : delta;
+          if (base.offset + signed_delta < -1048576 ||
+              base.offset + signed_delta > 1048576) continue;
+          key = {base.root, base.offset + signed_delta, base.bits};
+          return true;
+        }
+      }
+    }
+    key = {value, 0, type.bits};
+    return true;
+  }
+
+  enum class Alias { NO, MUST, MAY };
+  static Alias alias(const AddressKey &left, size_t left_bytes,
+                     const AddressKey &right, size_t right_bytes) {
+    if (left.root != right.root || left.bits != right.bits) return Alias::MAY;
+    if (left.offset == right.offset && left_bytes == right_bytes)
+      return Alias::MUST;
+    const int64_t left_end = left.offset + static_cast<int64_t>(left_bytes);
+    const int64_t right_end = right.offset + static_cast<int64_t>(right_bytes);
+    if (left_end <= right.offset || right_end <= left.offset)
+      return Alias::NO;
+    return Alias::MAY;
+  }
+
+  Values trace_memory_symbolic(xair_value_id memory, AddressKey location,
+                               size_t bytes) {
+    if (memory == XAIR_INVALID_ID ||
+        memory >= xair_module_value_count(analysis_.module)) return unknown();
+    if (depth_ >= 2048u) return limited();
+    DepthGuard guard(depth_);
+    if (++steps_ > kMaxSteps) return limited();
+    const MemoryKey query{memory, location, bytes};
+    if (!active_memory_.insert(query).second) return unknown();
+    Values result = unknown();
+    xair_op_id op = XAIR_INVALID_ID;
+    if (xair_value_definition(analysis_.module, memory, &op) == XAIR_OK) {
+      if (op == XAIR_INVALID_ID) {
+        if (memory < analysis_.parameters.size()) {
+          const auto owner = analysis_.parameters[memory];
+          if (owner.block != XAIR_INVALID_ID &&
+              owner.block < analysis_.predecessors.size()) {
+            const auto &predecessors = analysis_.predecessors[owner.block];
+            if (predecessors.size() > kMaxPredecessors) result = limited();
+            else if (!predecessors.empty()) {
+              result = Values{};
+              for (xair_block_id predecessor : predecessors) {
+                xair_term_view term{};
+                if (xair_block_terminator(analysis_.module, predecessor,
+                                          &term) != XAIR_OK) {
+                  result.open = true;
+                  continue;
+                }
+                auto follow = [&](const xair_value_id *arguments, size_t count) {
+                  if (owner.index >= count) { result.open = true; return; }
+                  AddressKey translated = location;
+                  if (location.root < analysis_.parameters.size() &&
+                      analysis_.parameters[location.root].block == owner.block) {
+                    const auto root_index =
+                        analysis_.parameters[location.root].index;
+                    AddressKey incoming{};
+                    if (root_index >= count ||
+                        !address_key(arguments[root_index], incoming) ||
+                        incoming.bits != location.bits ||
+                        incoming.offset + location.offset < -1048576 ||
+                        incoming.offset + location.offset > 1048576) {
+                      result.open = true;
+                      return;
+                    }
+                    translated = {incoming.root,
+                                  incoming.offset + location.offset,
+                                  incoming.bits};
+                  }
+                  merge(result, trace_memory_symbolic(
+                      arguments[owner.index], translated, bytes));
+                };
+                bool matched = false;
+                if (term.true_target == owner.block) {
+                  follow(term.true_args, term.true_arg_count);
+                  matched = true;
+                }
+                if (term.kind == XAIR_TERM_VIEW_CBRANCH &&
+                    term.false_target == owner.block) {
+                  follow(term.false_args, term.false_arg_count);
+                  matched = true;
+                }
+                if (!matched) result.open = true;
+              }
+            }
+          }
+        }
+      } else {
+        xair_op_view_v3 view{};
+        const xair_value_id *inputs = nullptr;
+        size_t count = 0;
+        if (xair_module_get_op_v3(analysis_.module, op, &view) == XAIR_OK &&
+            xair_op_inputs(analysis_.module, op, &inputs, &count) == XAIR_OK) {
+          if (view.opcode == XAIR_OP_STORE && count >= 3) {
+            xair_op_attributes attributes{};
+            AddressKey store{};
+            if (xair_op_attributes_get(analysis_.module, op, &attributes) ==
+                    XAIR_OK && address_key(inputs[1], store) &&
+                attributes.width_bits != 0u &&
+                attributes.width_bits % 8u == 0u) {
+              const size_t store_bytes = attributes.width_bits / 8u;
+              const Alias relation = alias(store, store_bytes,
+                                           location, bytes);
+              if (relation == Alias::MUST) {
+                result = trace(inputs[2]);
+                xair_flow_fact fact = empty_fact();
+                fact.kind = XAIR_FLOW_FACT_STORE_WRITER;
+                fact.evidence_va = evidence(op);
+                add_fact(result, fact);
+              } else if (relation == Alias::NO) {
+                result = trace_memory_symbolic(inputs[0], location, bytes);
+              } else {
+                result = trace_memory_symbolic(inputs[0], location, bytes);
+                result.open = true;
+              }
+            }
+          } else if (view.opcode == XAIR_OP_MEMORY_BARRIER && count >= 1) {
+            result = trace_memory_symbolic(inputs[0], location, bytes);
+          } else if (view.opcode == XAIR_OP_CALL) {
+            for (size_t i = 0; i < count; ++i) {
+              if (xair_value_type(analysis_.module, inputs[i]).kind ==
+                  XAIR_TYPE_MEM) {
+                result = trace_memory_symbolic(inputs[i], location, bytes);
+                break;
+              }
+            }
+            result.open = true;
+          }
+        }
+      }
+    }
+    active_memory_.erase(query);
+    return result;
   }
 
   Values trace_load(xair_op_id load_op, xair_value_id memory, xair_value_id address,
@@ -482,13 +709,24 @@ class Tracer {
       }
       merge(result, at);
     }
-    if (addresses.numbers.empty()) result.open = true;
+    if (addresses.numbers.empty()) {
+      AddressKey location{};
+      if (address_key(address, location)) {
+        Values at = trace_memory_symbolic(memory, location, bytes);
+        // The address need not be concrete to prove a store/load pair using
+        // the same SSA root and offset. Any intervening alias remains open.
+        result.open = at.open;
+        merge(result, at);
+      } else result.open = true;
+    }
     return result;
   }
 
   Values trace_memory(xair_value_id memory, uint64_t location, size_t bytes) {
     if (memory == XAIR_INVALID_ID ||
         memory >= xair_module_value_count(analysis_.module)) return unknown();
+    if (depth_ >= 2048u) return limited();
+    DepthGuard guard(depth_);
     if (++steps_ > kMaxSteps) return limited();
     if (!active_.insert(memory).second) return unknown();
     xair_op_id op = XAIR_INVALID_ID;
