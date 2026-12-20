@@ -435,7 +435,7 @@ void test_callee_symbolic_store(bool possible_alias) {
   assert(xair_cfg_build(builder, &cfg, &stats, &error) == XAIR_OK);
   xair_flow_analysis *analysis = nullptr;
   assert(xair_flow_analysis_create(cfg, &binary, &analysis) == XAIR_OK);
-  bool saw_site = false, saw_writer = false;
+  bool saw_site = false, saw_writer = false, saw_flow_candidate = false;
   for (size_t i = 0; i < xair_cfg_indirect_count(cfg); ++i) {
     const auto *resolution = xair_cfg_get_indirect(cfg, i);
     const auto *edge = xair_cfg_get_edge(cfg, resolution->edge);
@@ -444,16 +444,22 @@ void test_callee_symbolic_store(bool possible_alias) {
     saw_site = true;
     const xair_flow_result *result = nullptr;
     assert(xair_flow_query_indirect(analysis, i, &result) == XAIR_OK);
-    for (size_t j = 0; j < result->fact_count; ++j)
+    for (size_t j = 0; j < result->fact_count; ++j) {
       saw_writer |= result->facts[j].kind == XAIR_FLOW_FACT_STORE_WRITER &&
                     result->facts[j].evidence_va == 0x10040u;
+      saw_flow_candidate |= result->facts[j].kind == XAIR_FLOW_FACT_CONCRETE &&
+          result->facts[j].address == 0x10080u &&
+          result->facts[j].evidence_va == 0x10018u;
+    }
     assert(result->has_unknown_remainder != 0);
   }
 #if XAIR_HAVE_ZYDIS
   assert(saw_site && (saw_writer != possible_alias));
+  assert(saw_flow_candidate != possible_alias);
 #else
   (void)saw_site;
   (void)saw_writer;
+  (void)saw_flow_candidate;
   (void)possible_alias;
 #endif
   xair_flow_analysis_destroy(analysis);
