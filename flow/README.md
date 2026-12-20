@@ -9,6 +9,10 @@ The memory trace follows SSA memory values across basic blocks and can match
 stores and loads through the same symbolic address. Intervening writes that
 may alias keep the target set open. For direct internal calls, it also records
 callee stores through matched pointer arguments as possible writers.
+For a complete straight-line internal callee with one exact store and no
+other memory effects, that store replaces the prior memory value. Other
+callee stores remain possible-writer evidence even when their values are
+unknown.
 An exact store traced to a mutable image slot can supply a candidate while
 the result remains open to other changes to that slot.
 Initial bytes from a readable image segment can supply candidates when the

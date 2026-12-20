@@ -429,44 +429,90 @@ class Tracer {
         analysis_.cfg, static_cast<xair_function_id>(function_index),
         &node_count);
     Values joined;
-    joined.open = true;  // A callee write is only a may-effect here.
+    joined.open = true;
+    bool must_write = nodes && node_count == 1 &&
+        analysis_.function_incomplete[function_index] == 0 &&
+        analysis_.function_entry_blocks[function_index] != XAIR_INVALID_ID &&
+        analysis_.function_returns[function_index].size() == 1 &&
+        analysis_.function_returns[function_index][0] ==
+            analysis_.function_entry_blocks[function_index];
+    size_t write_count = 0;
+    Values definite_write;
     if (node_count > max_steps_) joined.budget_limited = true;
     if (nodes && node_count <= max_steps_) for (size_t i = 0; i < node_count; ++i) {
       const xair_cfg_node *node = xair_cfg_get_node(analysis_.cfg, nodes[i]);
-      if (!node || node->ir_block == XAIR_INVALID_ID) continue;
+      if (!node || node->ir_block == XAIR_INVALID_ID) {
+        must_write = false;
+        continue;
+      }
+      if (must_write && node->ir_block !=
+          analysis_.function_entry_blocks[function_index])
+        must_write = false;
       const xair_op_id *ops = nullptr;
       size_t op_count = 0;
       if (xair_block_ops(analysis_.module, node->ir_block, &ops, &op_count) !=
-          XAIR_OK) continue;
+          XAIR_OK) {
+        must_write = false;
+        continue;
+      }
       for (size_t j = 0; j < op_count && ++steps_ <= max_steps_; ++j) {
         xair_op_view_v3 view{};
         const xair_value_id *inputs = nullptr;
         size_t count = 0;
-        if (xair_module_get_op_v3(analysis_.module, ops[j], &view) != XAIR_OK ||
-            view.opcode != XAIR_OP_STORE ||
-            xair_op_inputs(analysis_.module, ops[j], &inputs, &count) !=
-                XAIR_OK || count < 3)
+        if (xair_module_get_op_v3(analysis_.module, ops[j], &view) != XAIR_OK) {
+          must_write = false;
           continue;
+        }
+        if (view.opcode != XAIR_OP_STORE) {
+          if (view.opcode == XAIR_OP_CALL ||
+              view.opcode == XAIR_OP_MEMORY_BARRIER ||
+              view.opcode == XAIR_OP_OPAQUE_EFFECT ||
+              view.opcode == XAIR_OP_UNKNOWN ||
+              view.opcode == XAIR_OP_INTRINSIC)
+            must_write = false;
+          continue;
+        }
+        ++write_count;
+        if (write_count != 1) must_write = false;
+        if (xair_op_inputs(analysis_.module, ops[j], &inputs, &count) !=
+                XAIR_OK || count < 3) {
+          must_write = false;
+          continue;
+        }
         Values addresses = trace(inputs[1]);
         xair_op_attributes store_attributes{};
         if (xair_op_attributes_get(analysis_.module, ops[j],
-                                   &store_attributes) != XAIR_OK) continue;
-        if (store_attributes.width_bits / 8u != bytes) continue;
+                                   &store_attributes) != XAIR_OK ||
+            store_attributes.width_bits != bytes * 8u) {
+          must_write = false;
+          continue;
+        }
         if (!addresses.open && addresses.numbers.size() == 1 &&
             addresses.numbers[0] == location) {
           Values data = trace(inputs[2]);
-          if (!data.open && !data.numbers.empty()) {
-            merge(joined, data);
-            xair_flow_fact fact = empty_fact();
-            fact.kind = XAIR_FLOW_FACT_STORE_WRITER;
-            fact.slot_address = location;
-            fact.evidence_va = evidence(ops[j]);
-            add_fact(joined, fact);
-          }
-        }
+          xair_flow_fact fact = empty_fact();
+          fact.kind = XAIR_FLOW_FACT_STORE_WRITER;
+          fact.slot_address = location;
+          fact.evidence_va = evidence(ops[j]);
+          add_fact(data, fact);
+          merge(joined, data);
+          if (must_write && !data.open && !data.budget_limited &&
+              !data.numbers.empty())
+            definite_write = std::move(data);
+          else must_write = false;
+        } else must_write = false;
       }
     }
-    if (steps_ > max_steps_) joined.budget_limited = true;
+    if (steps_ > max_steps_) {
+      joined.budget_limited = true;
+      must_write = false;
+    }
+    if (must_write && write_count == 1 &&
+        !definite_write.open && !definite_write.budget_limited &&
+        !definite_write.numbers.empty())
+      joined = std::move(definite_write);
+    else
+      joined.supported_numbers.clear();
     frames_.pop_back();
     frame_entry_blocks_.pop_back();
     active_calls_.erase(attributes.direct_target);
@@ -973,14 +1019,16 @@ class Tracer {
           result = trace_memory(inputs[0], location, bytes);
         } else if (view.opcode == XAIR_OP_CALL && count >= 1) {
           result = trace_call_store(op, location, bytes);
-          for (size_t input = 0; input < count; ++input) {
-            if (xair_value_type(analysis_.module, inputs[input]).kind ==
-                XAIR_TYPE_MEM) {
-              merge(result, trace_memory(inputs[input], location, bytes));
-              break;
+          if (result.open || result.budget_limited || result.numbers.empty()) {
+            for (size_t input = 0; input < count; ++input) {
+              if (xair_value_type(analysis_.module, inputs[input]).kind ==
+                  XAIR_TYPE_MEM) {
+                merge(result, trace_memory(inputs[input], location, bytes));
+                break;
+              }
             }
+            result.open = true;
           }
-          result.open = true;
         }
       }
     }

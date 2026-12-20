@@ -465,7 +465,8 @@ void check_cross_call_program(const uint8_t *code, size_t code_size,
                               uint64_t expected,
                               xair_flow_fact_kind expected_provenance,
                               bool expect_concrete,
-                              bool require_caller_open = false) {
+                              bool require_caller_open = false,
+                              int flow_candidate_expectation = -1) {
   uint8_t global[8]{};
   xair_binary_segment segments[2]{};
   segments[0].va = 0x10000;
@@ -503,6 +504,7 @@ void check_cross_call_program(const uint8_t *code, size_t code_size,
   bool found_provenance = false;
   bool saw_open = false;
   bool caller_open = false;
+  bool found_flow_candidate = false;
   for (size_t i = 0; i < xair_cfg_indirect_count(cfg); ++i) {
     const xair_flow_result *result = nullptr;
     assert(xair_flow_query_indirect(analysis, i, &result) == XAIR_OK);
@@ -514,6 +516,8 @@ void check_cross_call_program(const uint8_t *code, size_t code_size,
       caller_open |= result->has_unknown_remainder != 0;
     for (size_t j = 0; j < result->fact_count; ++j) {
       const auto &fact = result->facts[j];
+      found_flow_candidate |= fact.kind == XAIR_FLOW_FACT_CONCRETE &&
+          fact.address == expected && fact.evidence_va != 0;
       if (fact.kind != expected_provenance) continue;
       if (expected_provenance == XAIR_FLOW_FACT_PARAMETER_ORIGIN)
         found_provenance |= fact.argument_index == 0;
@@ -533,6 +537,8 @@ void check_cross_call_program(const uint8_t *code, size_t code_size,
   }
   assert(found_provenance);
   if (require_caller_open) assert(caller_open);
+  if (flow_candidate_expectation >= 0)
+    assert(found_flow_candidate == (flow_candidate_expectation != 0));
 #else
   // The bootstrap frontend leaves this indirect transfer opaque.
   (void)expect_concrete;
@@ -556,7 +562,7 @@ void test_cross_call_return() {
                            XAIR_FLOW_FACT_CALL_RETURN, true);
 }
 
-void test_cross_call_global_store() {
+void test_cross_call_global_store(bool conditional = false) {
   uint8_t code[0x100];
   std::memset(code, 0xcc, sizeof(code));
   const uint8_t caller[] = {
@@ -567,13 +573,41 @@ void test_cross_call_global_store() {
       0x48, 0xb8, 0xc0, 0x00, 0x01, 0x00, 0, 0, 0, 0,
       0x48, 0x89, 0x05, 0, 0, 0, 0,
       0xc3};
+  const uint8_t conditional_callee[] = {
+      0x85, 0xc9, 0x74, 0x11,  // test ecx,ecx; je return
+      0x48, 0xb8, 0xc0, 0x00, 0x01, 0x00, 0, 0, 0, 0,
+      0x48, 0x89, 0x05, 0, 0, 0, 0,
+      0xc3};
+  std::memcpy(code, caller, sizeof(caller));
+  std::memcpy(code + 0x80,
+              conditional ? conditional_callee : callee,
+              conditional ? sizeof(conditional_callee) : sizeof(callee));
+  put_u32(code, 8, 0x11000u - 0x1000cu);
+  put_u32(code, conditional ? 0x91 : 0x8d,
+          0x11000u - (conditional ? 0x10095u : 0x10091u));
+  code[0xc0] = 0xc3;
+  check_cross_call_program(code, sizeof(code), 0x100c0,
+                           XAIR_FLOW_FACT_STORE_WRITER, !conditional,
+                           false, conditional ? 0 : 1);
+}
+
+void test_cross_call_unknown_global_store() {
+  uint8_t code[0x100];
+  std::memset(code, 0xcc, sizeof(code));
+  const uint8_t caller[] = {
+      0xe8, 0x7b, 0, 0, 0,
+      0x48, 0x8b, 0x05, 0, 0, 0, 0,
+      0xff, 0xd0, 0xc3};
+  const uint8_t callee[] = {
+      0x48, 0x89, 0x0d, 0, 0, 0, 0,  // mov [global],rcx
+      0xc3};
   std::memcpy(code, caller, sizeof(caller));
   std::memcpy(code + 0x80, callee, sizeof(callee));
   put_u32(code, 8, 0x11000u - 0x1000cu);
-  put_u32(code, 0x8d, 0x11000u - 0x10091u);
+  put_u32(code, 0x83, 0x11000u - 0x10087u);
   code[0xc0] = 0xc3;
   check_cross_call_program(code, sizeof(code), 0x100c0,
-                           XAIR_FLOW_FACT_STORE_WRITER, false);
+                           XAIR_FLOW_FACT_STORE_WRITER, false, false, 0);
 }
 
 void test_bound_caller_argument() {
@@ -745,6 +779,8 @@ int main() {
   test_callee_symbolic_store(true);
   test_cross_call_return();
   test_cross_call_global_store();
+  test_cross_call_global_store(true);
+  test_cross_call_unknown_global_store();
   test_bound_caller_argument();
   test_unbound_entry_register();
   test_non_rax_callee_write_is_not_return();
